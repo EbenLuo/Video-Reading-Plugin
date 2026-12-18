@@ -458,32 +458,34 @@ def search_in_video(
     if not terms:
         return "请输入有效的搜索关键词。"
 
-    hits: list[str] = []
+    scored_hits: list[tuple[int, str]] = []
     for i, cue in enumerate(cues):
         txt_low = cue["text"].lower()
-        if any(term in txt_low for term in terms):
+        matched_count = sum(1 for term in terms if term in txt_low)
+        if matched_count > 0:
             prev_txt = cues[i - 1]["text"] if i > 0 else ""
             next_txt = cues[i + 1]["text"] if i + 1 < len(cues) else ""
             ts_lbl = format_timestamp(cue["start"])
             link = build_timestamp_url(target, cue["start"])
             context = " / ".join(x for x in (prev_txt, f"**{cue['text']}**", next_txt) if x)
-            hits.append(f"- [`{ts_lbl}`]({link}) {context}")
-            if len(hits) >= max(1, int(max_hits)):
-                break
+            scored_hits.append((matched_count, f"- [`{ts_lbl}`]({link}) {context}"))
 
-    if not hits:
+    if not scored_hits:
         return f"在 `{video_key}` 全片逐字稿中未找到包含 `{keyword}` 的片段。"
 
-    return f"# 视频内检索 `{keyword}`（命中 {len(hits)} 处）\n\n" + "\n".join(hits)
+    # Rank multi-term full matches (AND) ahead of partial matches (OR)
+    scored_hits.sort(key=lambda x: x[0], reverse=True)
+    hits = [line for _, line in scored_hits[: max(1, int(max_hits))]]
+    return f"# 视频内检索 `{keyword}`（命中 {len(hits)} 处，优先展示多词全匹配）\n\n" + "\n".join(hits)
 
 
 @mcp.tool()
 def inspect_video_frames(
     url_or_id: str,
     timestamps: str = "",
-    start_sec: float = -1.0,
-    end_sec: float = -1.0,
-    interval_sec: float = 5.0,
+    start_sec: int = 0,
+    end_sec: int = 0,
+    interval_sec: int = 5,
     part: int = 1,
     cookies_from_browser: str = "",
     cookie_file: str = "",
@@ -495,8 +497,8 @@ def inspect_video_frames(
     Args:
         url_or_id: 视频链接、BV 号或 YouTube ID
         timestamps: 逗号分隔的时间点列表，支持秒数或 MM:SS / HH:MM:SS（如 "02:15, 05:40, 12:08"）
-        start_sec: 可选，连续高频抽帧的起始秒数（配合 `end_sec` 使用）
-        end_sec: 可选，连续高频抽帧的结束秒数
+        start_sec: 可选，连续高频抽帧的起始秒数（配合 `end_sec > start_sec` 使用）
+        end_sec: 可选，连续高频抽帧的结束秒数（设为 0 表示不启用连续区间抽帧）
         interval_sec: 连续抽帧间隔秒数（默认每 5 秒一帧）
         part: Bilibili 分P序号（默认 1）
         cookies_from_browser: 可选浏览器 Cookie 来源
@@ -512,9 +514,9 @@ def inspect_video_frames(
             if tok:
                 ts_list.append(parse_timestamp_str(tok))
 
-    if start_sec >= 0 and end_sec >= start_sec:
-        step = max(1.0, float(interval_sec or 5.0))
-        cur = float(start_sec)
+    if end_sec > 0 and end_sec >= max(0, start_sec):
+        step = max(1.0, float(interval_sec or 5))
+        cur = float(max(0, start_sec))
         while cur <= float(end_sec) and len(ts_list) < 24:
             ts_list.append(round(cur, 2))
             cur += step

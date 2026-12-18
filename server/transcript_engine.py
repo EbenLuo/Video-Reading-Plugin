@@ -93,9 +93,9 @@ def deduplicate_and_compact_cues(raw_cues: list[dict[str, Any]]) -> list[dict[st
             gap = cue["start"] - prev["end"]
             duration_span = cue["end"] - prev["start"]
             if (
-                gap <= 1.0
-                and duration_span <= 14.0
-                and len(prev["text"]) + len(cue["text"]) <= 90
+                gap <= 0.8
+                and duration_span <= 6.0
+                and len(prev["text"]) + len(cue["text"]) <= 55
                 and not prev["text"].endswith(("。", "！", "？", ".", "!", "?"))
             ):
                 sep = "" if re.search(r"[\u4e00-\u9fff]$", prev["text"]) else " "
@@ -355,10 +355,51 @@ def _try_ytdlp_subtitles(
         return cues, "ytdlp_subtitle", detected_lang
 
 
+def _decode_audio_to_16k_mono(audio_path: Path) -> Any:
+    """Decodes any media file to 16kHz mono float32 numpy array via PyAV (compatible with all PyAV versions)."""
+    import av
+    import numpy as np
+
+    resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
+    chunks: list[np.ndarray] = []
+    with av.open(str(audio_path), mode="r") as container:
+        audio_streams = [s for s in container.streams if s.type == "audio"]
+        if not audio_streams:
+            return np.zeros(0, dtype=np.float32)
+        stream = audio_streams[0]
+        for frame in container.decode(stream):
+            resampled = resampler.resample(frame)
+            if not isinstance(resampled, list):
+                resampled = [resampled]
+            for rframe in resampled:
+                if rframe is None:
+                    continue
+                arr = rframe.to_ndarray()
+                if arr.ndim > 1:
+                    arr = arr[0]
+                chunks.append(arr.astype(np.float32, copy=False))
+        # Flush resampler
+        flushed = resampler.resample(None)
+        if flushed:
+            if not isinstance(flushed, list):
+                flushed = [flushed]
+            for rframe in flushed:
+                if rframe is None:
+                    continue
+                arr = rframe.to_ndarray()
+                if arr.ndim > 1:
+                    arr = arr[0]
+                chunks.append(arr.astype(np.float32, copy=False))
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks)
+
+
 def _transcribe_with_local_whisper(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
     whisper_model: str = "base",
+    context_hint: str = "",
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> tuple[list[dict[str, Any]], str, str]:
@@ -370,7 +411,7 @@ def _transcribe_with_local_whisper(
         return [], "", ""
 
     media_cache_dir.mkdir(parents=True, exist_ok=True)
-    existing_audio = list(media_cache_dir.glob("audio.*"))
+    existing_audio = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part")]
     audio_path: Path | None = existing_audio[0] if existing_audio else None
 
     if audio_path is None or audio_path.stat().st_size == 0:
@@ -399,13 +440,43 @@ def _transcribe_with_local_whisper(
         audio_path = downloaded[0]
 
     logger.info("Running offline faster-whisper (%s) on %s ...", whisper_model, audio_path.name)
-    model = WhisperModel(whisper_model or "base", device="auto", compute_type="int8")
-    segments_iter, info = model.transcribe(
-        str(audio_path),
-        beam_size=3,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
+    audio_input: Any
+    try:
+        audio_input = _decode_audio_to_16k_mono(audio_path)
+    except Exception as dec_exc:
+        logger.warning("Custom PyAV decode fallback to file path (%s)", dec_exc)
+        audio_input = str(audio_path)
+
+    import os
+
+    cpu_threads = min(16, max(4, os.cpu_count() or 4))
+    # Prefer fast int8 CPU execution by default to avoid CUDA/cuDNN hangs on desktop GPUs
+    # (users can opt into CUDA explicitly via VIDEO_READER_WHISPER_DEVICE=cuda).
+    whisper_device = os.environ.get("VIDEO_READER_WHISPER_DEVICE", "cpu").strip() or "cpu"
+    compute_type = "float16" if whisper_device == "cuda" else "int8"
+    model = WhisperModel(
+        whisper_model or "base",
+        device=whisper_device,
+        compute_type=compute_type,
+        cpu_threads=cpu_threads,
     )
+    hint_snippet = f" 视频主题与术语参考：{context_hint[:140]}。" if context_hint else ""
+    transcribe_kwargs: dict[str, Any] = {
+        "beam_size": 2,
+        "condition_on_previous_text": False,
+        "initial_prompt": f"以下是普通话简体中文或英文的技术教程、公开课与知识讲解内容，请准确保留英文专业术语与缩写。{hint_snippet}",
+    }
+    try:
+        segments_iter, info = model.transcribe(
+            audio_input,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            **transcribe_kwargs,
+        )
+    except Exception as vad_exc:
+        logger.warning("Whisper VAD unavailable (%s), retrying without vad_filter...", vad_exc)
+        segments_iter, info = model.transcribe(audio_input, vad_filter=False, **transcribe_kwargs)
+
     raw_cues: list[dict[str, Any]] = []
     for seg in segments_iter:
         txt = (seg.text or "").strip()
@@ -455,6 +526,7 @@ def extract_full_transcript(
                 target,
                 media_cache_dir=media_cache_dir,
                 whisper_model=whisper_model,
+                context_hint=str(metadata.get("title") or ""),
                 cookies_from_browser=cookies_from_browser,
                 cookie_file=cookie_file,
             )

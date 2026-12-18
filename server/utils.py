@@ -71,10 +71,10 @@ class ResolvedVideoTarget:
 
 
 def format_timestamp(seconds: float | int | None) -> str:
-    """Formats seconds into MM:SS or HH:MM:SS."""
+    """Formats seconds into MM:SS or HH:MM:SS (uses int truncation consistent with deep-link ?t=)."""
     if seconds is None or seconds < 0:
         return "00:00"
-    total = int(round(float(seconds)))
+    total = int(float(seconds))
     hrs, rem = divmod(total, 3600)
     mins, secs = divmod(rem, 60)
     if hrs > 0:

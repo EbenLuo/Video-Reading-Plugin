@@ -28,11 +28,12 @@ def ensure_video_stream(
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> Path | None:
-    """Downloads a compact video stream (no external ffmpeg muxing needed) for visual frame extraction."""
+    """Downloads a compact video stream isolated by resolution tier (no external ffmpeg muxing needed)."""
     media_cache_dir.mkdir(parents=True, exist_ok=True)
+    tier = f"video_{max_height}p"
     existing = [
         p
-        for p in media_cache_dir.glob("video.*")
+        for p in media_cache_dir.glob(f"{tier}.*")
         if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
     ]
     if existing:
@@ -53,7 +54,7 @@ def ensure_video_stream(
         "noprogress": True,
         "format": fmt,
         "noplaylist": True,
-        "outtmpl": str(media_cache_dir / "video.%(ext)s"),
+        "outtmpl": str(media_cache_dir / f"{tier}.%(ext)s"),
         "logger": StderrYtdlpLogger(),
     }
     opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
@@ -71,7 +72,7 @@ def ensure_video_stream(
 
     candidates = [
         p
-        for p in media_cache_dir.glob("video.*")
+        for p in media_cache_dir.glob(f"{tier}.*")
         if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
     ]
     return candidates[0] if candidates else None
@@ -273,7 +274,7 @@ def extract_smart_keyframes(
     prev_sig: np.ndarray | None = None
     last_kept_ts = -999.0
 
-    for ts, rgb in decoded:
+    for idx_dec, (ts, rgb) in enumerate(decoded):
         sig, brightness = _frame_signature(rgb)
         # Skip near-black fade frames unless nothing else is kept
         if brightness < 10.0 and len(decoded) > 5:
@@ -289,11 +290,23 @@ def extract_smart_keyframes(
         mad = float(np.mean(np.abs(sig - prev_sig)))
         elapsed = ts - last_kept_ts
 
-        if (is_anchor and elapsed >= 4.0) or (mad >= diff_threshold and elapsed >= min_gap) or (elapsed >= max_gap):
+        # Skip visually identical static screens (mad < 3.0) so static backgrounds don't spam storyboards
+        if (is_anchor and elapsed >= 4.0 and mad >= 2.0) or (mad >= diff_threshold and elapsed >= min_gap) or (elapsed >= max_gap and mad >= 3.5):
             reason = "chapter" if is_anchor else ("scene_change" if mad >= diff_threshold else "interval")
-            selected.append((ts, rgb, reason))
-            prev_sig = sig
-            last_kept_ts = ts
+            chosen_ts, chosen_rgb, chosen_sig = ts, rgb, sig
+            # If triggered by a scene change, peek one step ahead to avoid mid-fade PPT transitions
+            if reason == "scene_change" and idx_dec + 1 < len(decoded):
+                nxt_ts, nxt_rgb = decoded[idx_dec + 1]
+                if (nxt_ts - ts) <= 4.5:
+                    nxt_sig, nxt_bright = _frame_signature(nxt_rgb)
+                    cur_edges = float(np.mean(np.abs(cv2.Laplacian(sig, cv2.CV_32F))))
+                    nxt_edges = float(np.mean(np.abs(cv2.Laplacian(nxt_sig, cv2.CV_32F))))
+                    if nxt_bright >= 12.0 and nxt_edges > cur_edges * 1.15:
+                        chosen_ts, chosen_rgb, chosen_sig = nxt_ts, nxt_rgb, nxt_sig
+
+            selected.append((chosen_ts, chosen_rgb, reason))
+            prev_sig = chosen_sig
+            last_kept_ts = chosen_ts
 
     # Downsample evenly if scene changes exceeded max_keyframes
     if len(selected) > max_keyframes:
