@@ -36,7 +36,7 @@ import video_reader_mcp
 def test_manifests() -> None:
     plugin_manifest = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_manifest["name"] == "video-reading-plugin"
-    assert plugin_manifest["version"] == "1.3.0"
+    assert plugin_manifest["version"] == "1.3.1"
     assert (ROOT_DIR / plugin_manifest["logo"]).exists()
 
     mcp_manifest = json.loads((ROOT_DIR / "mcp_config.json").read_text(encoding="utf-8"))
@@ -98,31 +98,32 @@ Transformer 架构精讲。今天我们推导自注意力公式。
     assert len(split_cues) >= 3
     assert all((c["end"] - c["start"]) <= 12.0 for c in split_cues)
 
-    # Test adaptive Whisper model selection
+    # Test adaptive Whisper model selection (including English-only title under default "zh,en"!)
     assert choose_adaptive_whisper_model("auto", "en,zh", 900.0, "12 Principles of Animation") == "base.en"
+    assert choose_adaptive_whisper_model("auto", "zh,en", 900.0, "12 Principles of Animation") == "base.en"
     assert choose_adaptive_whisper_model("auto", "zh,en", 220.0, "人物侧面跳跃示范") == "small"
     assert choose_adaptive_whisper_model("auto", "zh,en", 1500.0, "长视频动画精讲") == "base"
     assert choose_adaptive_whisper_model("tiny", "zh,en", 220.0, "手动覆盖") == "tiny"
 
 
 def test_dark_ide_tiled_detection_and_sprite_slicing() -> None:
-    # Dark Blender UI simulation: 90% screen stays dark gray (30), only bottom-right console tile changes
-    bg = np.full((72, 128), 30.0, dtype=np.float32)
+    # Dark Blender UI simulation at 256x144: 90% screen stays dark gray (30), only bottom-right console tile changes
+    bg = np.full((144, 256), 30.0, dtype=np.float32)
     edited = bg.copy()
-    edited[54:72, 96:128] = 210.0  # Only 1 of 16 tiles changed!
+    edited[108:144, 192:256] = 210.0  # Only 1 of 16 tiles changed!
     g_mad, local_top2, _local_edge = compute_visual_diff_metrics(bg, edited)
     assert g_mad < 13.0, f"Expected low global MAD on dark IDE, got {g_mad}"
     assert local_top2 >= 20.0, f"Expected high local tile MAD on dark IDE console edit, got {local_top2}"
 
-    # White-canvas thin-line sketch simulation (like hand-drawn animation tutorials)
-    canvas = np.full((72, 128), 245.0, dtype=np.float32)
+    # White-canvas thin-line sketch simulation at 256x144 matching production scene-change threshold (>= 22.0)
+    canvas = np.full((144, 256), 245.0, dtype=np.float32)
     sketched = canvas.copy()
-    cv2.line(sketched, (16, 12), (56, 60), 25.0, 1)
-    cv2.line(sketched, (56, 14), (18, 58), 25.0, 1)
-    cv2.circle(sketched, (36, 36), 14, 25.0, 1)
+    cv2.line(sketched, (28, 22), (108, 118), 25.0, 2)
+    cv2.line(sketched, (108, 26), (32, 114), 25.0, 2)
+    cv2.circle(sketched, (72, 72), 28, 25.0, 2)
     w_global, _w_local, w_edge = compute_visual_diff_metrics(canvas, sketched)
     assert w_global < 12.0, f"Expected small global MAD on thin white-canvas drawing, got {w_global}"
-    assert w_edge >= 18.0, f"Expected strong Sobel local edge delta on white-canvas sketch, got {w_edge}"
+    assert w_edge >= 22.0, f"Expected Sobel edge delta >= production threshold 22.0, got {w_edge}"
 
     # Synthetic YouTube 3x3 storyboard sprite sheet slicing
     sheet = Image.new("RGB", (960, 540), (60, 90, 140))
@@ -183,10 +184,14 @@ def test_knowledge_vault_history_and_cjk_search() -> None:
         assert len(hits) == 1
         assert hits[0]["note_id"] == rec1["note_id"]
 
-    # Deterministic note linter tests
-    bad_note = "正文 [21:38](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=1300) 无图无题"
+    # Deterministic note linter tests (including labeled links, ?t=...&p=1 order, ### subheadings & nested sub-lists)
+    bad_note = (
+        "正文 [21:38](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=1300) "
+        "与 [05:24 某图](https://www.bilibili.com/video/BV16b411c7bH/?t=325&p=1) 无图无题"
+    )
     bad_warnings = lint_study_note(bad_note)
     assert any("1298" in w and "1300" in w for w in bad_warnings), f"Expected timestamp math warning: {bad_warnings}"
+    assert any("324" in w and "325" in w for w in bad_warnings), f"Expected labeled/reordered link warning: {bad_warnings}"
     assert any("Mermaid" in w for w in bad_warnings)
     assert any("费曼" in w for w in bad_warnings)
     assert any("行动项" in w for w in bad_warnings)
@@ -198,16 +203,39 @@ flowchart LR
 ```
 正文引用 [21:38](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=1298) 准确无误。
 ## 费曼自测题
+### 基础巩固
 1. 问题一？
-   - *参考要点*：答案一。回看 [01:05](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=65)。
+   - *参考要点*：答案一。
+     1. 子步骤一不应误算成题目
+     2. 子步骤二不应误算成题目
+   回看 [01:05 原图](https://www.bilibili.com/video/BV16b411c7bH/?t=65&p=1)。
 2. 问题二？
    - *参考要点*：答案二。回看 [02:10](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=130)。
+### 进阶迁移
 3. 问题三？
    - *参考要点*：答案三。回看 [03:00](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=180)。
 ## 实践行动项（Action Items）
 - [ ] 完成练习。
 """
     assert lint_study_note(good_note) == [], f"Unexpected lint warnings: {lint_study_note(good_note)}"
+
+    # Verify indented sub-lists inside a 1-question Feynman block cannot spoof >=3 questions
+    spoof_note = """# 伪装测试
+```mermaid
+flowchart LR
+  A --> B
+```
+## 费曼自测题
+1. 唯一的一道题？
+   - *参考要点*：
+     1. 嵌套项 1
+     2. 嵌套项 2
+   回看 [01:00](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=60)。
+## 实践行动项
+- [ ] 练习
+"""
+    spoof_warnings = lint_study_note(spoof_note)
+    assert any("仅 1 道" in w for w in spoof_warnings), f"Expected spoof detection: {spoof_warnings}"
 
 
 def test_mcp_stdio_handshake() -> None:

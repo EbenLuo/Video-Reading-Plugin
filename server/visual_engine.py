@@ -203,8 +203,8 @@ def _decode_frames_at_timestamps(video_path: Path, timestamps: list[float]) -> l
 
 
 def _frame_signature(rgb: np.ndarray) -> tuple[np.ndarray, float]:
-    """Computes a 128x72 grayscale signature + mean brightness for 4x4 tiled & global change detection."""
-    small = cv2.resize(rgb, (128, 72), interpolation=cv2.INTER_AREA)
+    """Computes a 256x144 grayscale signature + mean brightness for 4x4 tiled & Sobel edge change detection."""
+    small = cv2.resize(rgb, (256, 144), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float32)
     brightness = float(np.mean(gray))
     return gray, brightness

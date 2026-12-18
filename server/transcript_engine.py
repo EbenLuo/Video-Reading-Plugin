@@ -470,6 +470,14 @@ def split_long_asr_segment(
     return out
 
 
+def _looks_english_only(text: str) -> bool:
+    """Returns True when text has Latin words and zero CJK characters."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    return (not re.search(r"[\u4e00-\u9fff]", s)) and bool(re.search(r"[A-Za-z]{3,}", s))
+
+
 def choose_adaptive_whisper_model(
     requested_model: str,
     preferred_langs: str,
@@ -482,8 +490,9 @@ def choose_adaptive_whisper_model(
         return req
 
     has_cjk_title = bool(re.search(r"[\u4e00-\u9fff]", title or ""))
+    en_only_title = _looks_english_only(title)
     pref_first = (preferred_langs or "zh,en").split(",")[0].strip().lower()
-    if pref_first.startswith("en") and not has_cjk_title:
+    if en_only_title or (pref_first.startswith("en") and not has_cjk_title):
         return "base.en"
     if 0 < duration_sec <= 600:
         return "small"
@@ -579,17 +588,19 @@ def _transcribe_with_local_whisper(
 
     hint_snippet = f" 视频主题与术语参考：{context_hint[:200]}。" if context_hint else ""
     pref_first = (preferred_langs or "zh,en").split(",")[0].strip().lower()
-    if selected_model.endswith(".en"):
+    has_cjk_hint = bool(re.search(r"[\u4e00-\u9fff]", context_hint or ""))
+    en_only_hint = _looks_english_only(context_hint)
+    if selected_model.endswith(".en") or en_only_hint:
         init_prompt = (
             f"Technical tutorial and educational presentation with accurate domain terminology. "
             f"Topic: {context_hint[:180]}"
         )
-    elif pref_first.startswith("zh"):
+    elif has_cjk_hint or (not (context_hint or "").strip() and pref_first.startswith("zh")):
         init_prompt = (
             f"以下是标准普通话简体中文教学视频，请全程使用简体中文和规范中文标点符号，并准确保留英文专业术语与代码符号。{hint_snippet}"
         )
     else:
-        init_prompt = f"以下是技术教程与公开课内容，请使用规范标点并准确保留专业术语。{hint_snippet}"
+        init_prompt = f"Technical educational lecture with accurate punctuation and terminology. {context_hint[:180]}"
 
     transcribe_kwargs: dict[str, Any] = {
         "beam_size": 2,

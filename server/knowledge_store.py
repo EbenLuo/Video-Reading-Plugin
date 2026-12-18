@@ -11,7 +11,9 @@ from typing import Any
 
 from utils import parse_timestamp_str, slugify
 
-_TS_LINK_RE = re.compile(r"\[`?(\d{1,2}:\d{2}(?::\d{2})?)`?\]\((https?://[^)\s]+?[?&]t=(\d+)s?)\)")
+_TS_LINK_RE = re.compile(
+    r"\[`?(\d{1,2}:\d{2}(?::\d{2})?)(?:`?\s+[^\]\n]*)?`?\]\((https?://[^)\s]+?[?&]t=(\d+)s?(?:[&#][^)\s]*)?)\)"
+)
 
 
 def lint_study_note(markdown_content: str) -> list[str]:
@@ -33,13 +35,17 @@ def lint_study_note(markdown_content: str) -> list[str]:
     if "```mermaid" not in text.lower():
         warnings.append("缺少 Mermaid 知识拓扑/架构图（建议包含 `flowchart TD` 或 `flowchart LR`）。")
 
-    # 3. Feynman self-test count (>= 3) & reference answer markers & review links
-    feynman_match = re.search(r"##+[^\n]*费曼[^\n]*\n(.*?)(?=\n##+\s|\Z)", text, flags=re.S)
-    if not feynman_match:
+    # 3. Feynman self-test count (>= 3 top-level questions) & reference answer markers & review links
+    feynman_hdr = re.search(r"^(#{2,4})[^\n]*费曼[^\n]*\n", text, flags=re.M)
+    if not feynman_hdr:
         warnings.append("缺少「费曼自测题」章节。")
     else:
-        feynman_block = feynman_match.group(1)
-        q_count = len(re.findall(r"^\s*\d+\.\s+\S", feynman_block, flags=re.M))
+        hdr_level = len(feynman_hdr.group(1))
+        rest = text[feynman_hdr.end() :]
+        next_hdr = re.search(rf"^#{{1,{hdr_level}}}\s+", rest, flags=re.M)
+        feynman_block = rest[: next_hdr.start()] if next_hdr else rest
+        # Only count top-level numbered items (no leading whitespace) so indented answer sub-lists don't inflate count
+        q_count = len(re.findall(r"^\d+\.\s+\S", feynman_block, flags=re.M))
         ans_count = len(re.findall(r"(?:参考要点|参考答案|解析要点)", feynman_block))
         ts_count = len(_TS_LINK_RE.findall(feynman_block))
         if q_count < 3:
