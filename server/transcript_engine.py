@@ -505,11 +505,20 @@ def _transcribe_with_local_whisper(
                 ydl.download([target.canonical_url])
         except Exception as exc:
             if cookies_from_browser:
-                with yt_dlp.YoutubeDL(base_opts) as ydl:
-                    ydl.download([target.canonical_url])
-            else:
+                try:
+                    with yt_dlp.YoutubeDL(base_opts) as ydl:
+                        ydl.download([target.canonical_url])
+                except Exception:
+                    pass
+            elif target.platform != "bilibili":
                 raise exc
         downloaded = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part")]
+        if not downloaded and target.platform == "bilibili":
+            from providers import download_bilibili_public_stream
+
+            bili_audio = download_bilibili_public_stream(target, media_cache_dir=media_cache_dir, kind="audio")
+            if bili_audio is not None:
+                downloaded = [bili_audio]
         if not downloaded:
             return [], "", ""
         audio_path = downloaded[0]

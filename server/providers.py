@@ -321,6 +321,89 @@ def fetch_bilibili_api_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
         }
 
 
+def download_bilibili_public_stream(
+    target: ResolvedVideoTarget,
+    media_cache_dir: Any,
+    kind: str = "video",
+    max_height: int = 720,
+) -> Any:
+    """Downloads Bilibili public DASH video or audio stream via standard playurl API (avoids yt-dlp 412)."""
+    from pathlib import Path
+
+    if target.platform != "bilibili" or not target.video_id.startswith("BV"):
+        return None
+    out_dir = Path(media_cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    headers = {
+        **DEFAULT_HEADERS,
+        "Referer": "https://www.bilibili.com/",
+    }
+    try:
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=20.0) as client:
+            client.get("https://www.bilibili.com/")
+            v_resp = client.get(
+                "https://api.bilibili.com/x/web-interface/view",
+                params={"bvid": target.video_id},
+            ).json()
+            if v_resp.get("code") != 0 or not v_resp.get("data"):
+                return None
+            vdata = v_resp["data"]
+            pages = vdata.get("pages") or []
+            cid = vdata.get("cid")
+            for p in pages:
+                if int(p.get("page") or 1) == target.part:
+                    cid = p.get("cid")
+                    break
+            if not cid:
+                return None
+
+            qn = 80 if max_height >= 1080 else 64
+            p_resp = client.get(
+                "https://api.bilibili.com/x/player/playurl",
+                params={"bvid": target.video_id, "cid": cid, "qn": qn, "fnval": 16},
+            ).json()
+            if p_resp.get("code") != 0:
+                return None
+            dash = (p_resp.get("data") or {}).get("dash") or {}
+
+            stream_url = ""
+            if kind == "audio":
+                audios = dash.get("audio") or []
+                if not audios:
+                    return None
+                audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
+                stream_url = audios[0].get("baseUrl") or audios[0].get("base_url") or ""
+                out_path = out_dir / "audio.m4s"
+            else:
+                videos = dash.get("video") or []
+                if not videos:
+                    return None
+                # Prefer H.264/avc <= max_height for fastest PyAV/OpenCV seeking
+                fit = [v for v in videos if int(v.get("height") or 9999) <= max_height] or videos
+                avc_fit = [v for v in fit if "avc" in str(v.get("codecs") or "").lower()]
+                pool = avc_fit or fit
+                pool.sort(key=lambda v: (int(v.get("height") or 0), int(v.get("bandwidth") or 0)), reverse=True)
+                stream_url = pool[0].get("baseUrl") or pool[0].get("base_url") or ""
+                out_path = out_dir / f"video_{max_height}p.m4s"
+
+            if not stream_url:
+                return None
+            tmp_path = out_path.with_suffix(".part")
+            with client.stream("GET", stream_url) as r:
+                if r.status_code not in (200, 206):
+                    return None
+                with tmp_path.open("wb") as f:
+                    for chunk in r.iter_bytes(chunk_size=131072):
+                        if chunk:
+                            f.write(chunk)
+            if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                tmp_path.replace(out_path)
+                return out_path
+    except Exception as exc:
+        logger.warning("Bilibili direct public stream (%s) fallback failed: %s", kind, exc)
+    return None
+
+
 def fetch_video_metadata(
     target: ResolvedVideoTarget,
     cookies_from_browser: str = "",

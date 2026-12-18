@@ -108,6 +108,16 @@ def ensure_video_stream(
         if candidates:
             return candidates[0], ""
 
+    # Bilibili direct public DASH stream fallback when yt-dlp webpage hits HTTP 412
+    if target.platform == "bilibili":
+        from providers import download_bilibili_public_stream
+
+        bili_path = download_bilibili_public_stream(
+            target, media_cache_dir=media_cache_dir, kind="video", max_height=max_height
+        )
+        if bili_path is not None:
+            return bili_path, ""
+
     return None, last_error or "Unable to download a direct video stream."
 
 
