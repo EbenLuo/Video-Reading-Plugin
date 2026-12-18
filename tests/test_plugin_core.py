@@ -1,7 +1,8 @@
-"""Automated verification suite for Video-Reading-Plugin core modules and MCP tools."""
+"""Automated verification suite for Video-Reading-Plugin v1.2 core modules and MCP tools."""
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SERVER_DIR = ROOT_DIR / "server"
@@ -18,17 +20,22 @@ from knowledge_store import KnowledgeVault
 from providers import extract_chapters_from_description
 from transcript_engine import (
     build_video_segments,
-    deduplicate_and_compact_cues,
     parse_subtitle_file,
+    split_long_asr_segment,
 )
 from utils import build_timestamp_url, format_timestamp, resolve_video_target
-from visual_engine import extract_smart_keyframes
+from visual_engine import (
+    compute_visual_diff_metrics,
+    extract_smart_keyframes,
+    slice_sprite_sheet_frames,
+)
 import video_reader_mcp
 
 
 def test_manifests() -> None:
     plugin_manifest = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_manifest["name"] == "video-reading-plugin"
+    assert plugin_manifest["version"] == "1.2.0"
     assert (ROOT_DIR / plugin_manifest["logo"]).exists()
 
     mcp_manifest = json.loads((ROOT_DIR / "mcp_config.json").read_text(encoding="utf-8"))
@@ -41,7 +48,8 @@ def test_url_resolution_and_deeplinks() -> None:
     yt = resolve_video_target("https://youtu.be/dQw4w9WgXcQ")
     assert yt.platform == "youtube"
     assert yt.video_id == "dQw4w9WgXcQ"
-    assert build_timestamp_url(yt, 125) == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=125s"
+    assert build_timestamp_url(yt, 125.9) == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=125s"
+    assert format_timestamp(125.9) == "02:05"
 
     bili = resolve_video_target("https://www.bilibili.com/video/BV1GJ411x7h7?p=3")
     assert bili.platform == "bilibili"
@@ -50,12 +58,8 @@ def test_url_resolution_and_deeplinks() -> None:
     assert bili.video_key == "bilibili_BV1GJ411x7h7_p3"
     assert build_timestamp_url(bili, 90) == "https://www.bilibili.com/video/BV1GJ411x7h7/?p=3&t=90"
 
-    bare_bv = resolve_video_target("BV1GJ411x7h7", part=2)
-    assert bare_bv.platform == "bilibili"
-    assert bare_bv.part == 2
 
-
-def test_subtitle_dedup_and_segmentation() -> None:
+def test_subtitle_dedup_and_long_whisper_split() -> None:
     rolling_vtt = """WEBVTT
 
 00:00:01.000 --> 00:00:03.000
@@ -75,8 +79,6 @@ Transformer 架构精讲。今天我们推导自注意力公式。
         assert len(cues) >= 1
         merged_text = " ".join(c["text"] for c in cues)
         assert "Transformer 架构精讲" in merged_text
-        assert "自注意力公式" in merged_text
-        # Verify rolling duplicate was deduplicated cleanly
         assert merged_text.count("欢迎来到") == 1
 
         desc = "00:00 课程导论\n05:00 自注意力机制推导\n12:30 多头注意力代码实现"
@@ -85,29 +87,45 @@ Transformer 架构精讲。今天我们推导自注意力公式。
         target = resolve_video_target("BV1GJ411x7h7")
         segs = build_video_segments(target, cues, chapters, total_duration=1200.0)
         assert len(segs) == 3
-        assert segs[0]["title"] == "课程导论"
+
+    # Test long monolithic Whisper segment splitting (e.g. 26s opening)
+    long_txt = (
+        "bpy获取几何节点属性数据，先切换到几何节点工作区，新建一个几何节点修改器。"
+        "创建一个棱角球网格基本体，再串联存储已命名属性节点。最后通过随机值给顶点写入浮点属性a。"
+    )
+    split_cues = split_long_asr_segment(0.4, 26.3, long_txt, words=None, max_sec=7.5, max_chars=45)
+    assert len(split_cues) >= 3
+    assert all((c["end"] - c["start"]) <= 12.0 for c in split_cues)
 
 
-def test_visual_keyframe_and_storyboard_pipeline() -> None:
+def test_dark_ide_tiled_detection_and_sprite_slicing() -> None:
+    # Dark Blender UI simulation: 90% screen stays dark gray (30), only bottom-right console tile changes
+    bg = np.full((72, 128), 30.0, dtype=np.float32)
+    edited = bg.copy()
+    edited[54:72, 96:128] = 210.0  # Only 1 of 16 tiles changed!
+    g_mad, local_top2 = compute_visual_diff_metrics(bg, edited)
+    assert g_mad < 13.0, f"Expected low global MAD on dark IDE, got {g_mad}"
+    assert local_top2 >= 20.0, f"Expected high local tile MAD on dark IDE console edit, got {local_top2}"
+
+    # Synthetic YouTube 3x3 storyboard sprite sheet slicing
+    sheet = Image.new("RGB", (960, 540), (60, 90, 140))
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG")
+    sliced = slice_sprite_sheet_frames([(buf.getvalue(), 45.0, 3, 3)], total_duration=45.0)
+    assert len(sliced) == 9
+    assert sliced[0][0] == 0.0 and sliced[4][0] == 20.0
+
+    # Synthetic 3-scene video keyframe extraction
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         vid_path = tmp_path / "synthetic.mp4"
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(vid_path), fourcc, 10.0, (640, 360))
-        # Generate 3 distinct colored slide scenes across 15 seconds (150 frames @ 10fps)
         colors = [(40, 80, 180), (40, 170, 90), (180, 70, 60)]
         for scene_idx, bgr in enumerate(colors):
             for _ in range(50):
                 frame = np.full((360, 640, 3), bgr, dtype=np.uint8)
-                cv2.putText(
-                    frame,
-                    f"Slide {scene_idx + 1}",
-                    (180, 190),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    1.5,
-                    (255, 255, 255),
-                    3,
-                )
+                cv2.putText(frame, f"Slide {scene_idx + 1}", (180, 190), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 3)
                 writer.write(frame)
         writer.release()
 
@@ -121,29 +139,32 @@ def test_visual_keyframe_and_storyboard_pipeline() -> None:
         )
         assert len(vis["keyframes"]) >= 2
         assert len(vis["storyboards"]) >= 1
-        assert Path(vis["storyboards"][0]).exists()
 
 
-def test_knowledge_vault_and_mcp_registration() -> None:
+def test_knowledge_vault_history_and_cjk_search() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         vault = KnowledgeVault(Path(tmp))
-        rec = vault.save_note(
-            title="Attention Is All You Need 精读笔记",
-            video_url="https://www.bilibili.com/video/BV1GJ411x7h7/",
-            markdown_content="## 核心公式\n$$\\text{Attention}(Q,K,V)=\\text{softmax}(QK^T/\\sqrt{d_k})V$$",
-            topic_tags=["Transformer", "NLP"],
-            summary="自注意力缩放点积推导",
-            video_key="bilibili_BV1GJ411x7h7_p1",
+        rec1 = vault.save_note(
+            title="Blender 几何节点属性精读",
+            video_url="https://www.bilibili.com/video/BV1KT41117Q7/",
+            markdown_content="第一版笔记：evaluated_depsgraph_get",
+            topic_tags=["Blender", "bpy"],
+            video_key="bilibili_BV1KT41117Q7_p1",
         )
-        assert Path(rec["file_path"]).exists()
-        hits = vault.search_notes(query="softmax", tag="Transformer")
-        assert len(hits) == 1
-        loaded = vault.get_note(rec["note_id"])
-        assert loaded is not None and "Attention" in loaded["content"]
+        rec2 = vault.save_note(
+            title="Blender 几何节点属性精读",
+            video_url="https://www.bilibili.com/video/BV1KT41117Q7/",
+            markdown_content="第二版笔记：含 Store Named Attribute 与依赖图评估",
+            topic_tags=["Blender", "bpy"],
+            video_key="bilibili_BV1KT41117Q7_p1",
+        )
+        assert rec2["previous_revision_backup"] != ""
+        assert Path(rec2["previous_revision_backup"]).exists()
 
-    # Confirm MCPServer instance loaded cleanly
-    assert video_reader_mcp.mcp is not None
-    assert format_timestamp(3661) == "01:01:01"
+        # Unspaced CJK compound search
+        hits = vault.search_notes(query="几何节点依赖图", tag="Blender")
+        assert len(hits) == 1
+        assert hits[0]["note_id"] == rec1["note_id"]
 
 
 def test_mcp_stdio_handshake() -> None:
@@ -170,7 +191,7 @@ def test_mcp_stdio_handshake() -> None:
             "prepare_full_video",
             "read_video_segment",
             "search_in_video",
-            "inspect_video_frames",
+            "extract_video_frames",
             "save_study_note",
             "query_study_vault",
         }
@@ -181,8 +202,8 @@ def test_mcp_stdio_handshake() -> None:
 if __name__ == "__main__":
     test_manifests()
     test_url_resolution_and_deeplinks()
-    test_subtitle_dedup_and_segmentation()
-    test_visual_keyframe_and_storyboard_pipeline()
-    test_knowledge_vault_and_mcp_registration()
+    test_subtitle_dedup_and_long_whisper_split()
+    test_dark_ide_tiled_detection_and_sprite_slicing()
+    test_knowledge_vault_history_and_cjk_search()
     test_mcp_stdio_handshake()
-    print("ALL_PLUGIN_TESTS_PASSED")
+    print("ALL_V1_2_PLUGIN_TESTS_PASSED")

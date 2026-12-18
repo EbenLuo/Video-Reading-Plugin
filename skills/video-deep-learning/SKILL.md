@@ -49,7 +49,7 @@ description: >-
    - **超长公开课（如 > 60 分钟或多P连读）加速技巧**：在读完目录与故事板后，也可使用 `invoke_subagent` 并行派发多个分析子智能体分别精读不同分段区间并汇报详细知识点与时间戳，再由你统一交叉核对与整合。
 
 3. **第三步：视觉放大镜精读关键帧**：
-   - 当故事板中某张幻灯片字号较小，或逐字稿讲到“看这里的代码/公式/曲线”时，调用 `inspect_video_frames(url_or_id, timestamps="MM:SS, MM:SS")`（或传入 `start_sec` / `end_sec` 连续抽帧），随后用 `read_file` 查看 1080p 原画帧，把屏幕上的公式、代码与图表细节一字不差地提取出来。
+   - 当故事板中某张幻灯片字号较小，或逐字稿讲到“看这里的代码/公式/曲线”时，调用 `extract_video_frames(url_or_id, timestamps="MM:SS, MM:SS")` 或 `read_video_segment(video_key, start_segment=..., zoom_timestamps="MM:SS, MM:SS")`（也支持区间 `"120-140:5"`），随后用 `read_file` 查看 1080p 原画帧，把屏幕上的公式、代码与图表细节一字不差地提取出来。
 
 ---
 
@@ -80,4 +80,4 @@ description: >-
 ## 阶段五：沉淀归档与持续伴学 (Vault Archiving)
 
 1. 完成复盘后，调用 `save_study_note(title=..., video_url=..., markdown_content=..., topic_tags=..., summary=..., video_key=...)` 将结构化笔记存入本地知识库，并向用户提供已保存笔记的本地文件链接。
-2. 告知用户随时可以针对视频任意细节继续追问（可用 `search_in_video` 秒级定位原话，或用 `inspect_video_frames` 回看任意秒数画面）。
+2. 告知用户随时可以针对视频任意细节继续追问（可用 `search_in_video` 秒级定位原话，或用 `extract_video_frames` 回看任意秒数画面）。

@@ -395,6 +395,81 @@ def _decode_audio_to_16k_mono(audio_path: Path) -> Any:
     return np.concatenate(chunks)
 
 
+def split_long_asr_segment(
+    start: float,
+    end: float,
+    text: str,
+    words: list[Any] | None = None,
+    max_sec: float = 7.5,
+    max_chars: int = 65,
+) -> list[dict[str, Any]]:
+    """Splits overly long ASR segments (> 7.5s or > 65 chars) into crisp timestamped sub-cues."""
+    clean_txt = (text or "").strip()
+    if not clean_txt:
+        return []
+    span = max(0.0, float(end) - float(start))
+    if span <= max_sec and len(clean_txt) <= max_chars:
+        return [{"start": round(float(start), 2), "end": round(float(end), 2), "text": clean_txt}]
+
+    # Path 1: Accurate word-level timestamps from faster-whisper (word_timestamps=True)
+    if words:
+        chunks: list[dict[str, Any]] = []
+        buf_words: list[str] = []
+        buf_start: float | None = None
+        buf_end: float = float(start)
+        for w in words:
+            w_txt = str(getattr(w, "word", "") if not isinstance(w, dict) else w.get("word", ""))
+            if not w_txt.strip():
+                continue
+            w_st = float(getattr(w, "start", buf_end) if not isinstance(w, dict) else w.get("start", buf_end))
+            w_et = float(getattr(w, "end", w_st + 0.2) if not isinstance(w, dict) else w.get("end", w_st + 0.2))
+            if buf_start is None:
+                buf_start = w_st
+            buf_words.append(w_txt)
+            buf_end = max(buf_end, w_et)
+            joined = "".join(buf_words).strip()
+            hit_punct = joined.endswith(("。", "！", "？", "；", "，", ".", "!", "?", ";", ","))
+            cur_span = buf_end - buf_start
+            if (cur_span >= max_sec or len(joined) >= max_chars) or (hit_punct and cur_span >= 3.5):
+                chunks.append({"start": round(buf_start, 2), "end": round(buf_end, 2), "text": joined})
+                buf_words = []
+                buf_start = None
+        if buf_words and buf_start is not None:
+            joined = "".join(buf_words).strip()
+            if joined:
+                chunks.append({"start": round(buf_start, 2), "end": round(buf_end, 2), "text": joined})
+        if chunks:
+            return chunks
+
+    # Path 2: Proportional interpolation respecting BOTH max_chars AND max_sec duration
+    effective_char_budget = max_chars
+    if span > max_sec > 0:
+        time_based_budget = max(14, int(len(clean_txt) * (max_sec / span)))
+        effective_char_budget = min(max_chars, time_based_budget)
+
+    parts = [p.strip() for p in re.split(r"(?<=[。！？；，.!?;,])\s*", clean_txt) if p.strip()]
+    if len(parts) <= 1:
+        step = max(16, effective_char_budget)
+        parts = [clean_txt[i : i + step].strip() for i in range(0, len(clean_txt), step)]
+
+    merged_parts: list[str] = []
+    for p in parts:
+        if merged_parts and len(merged_parts[-1]) + len(p) <= effective_char_budget:
+            merged_parts[-1] += p
+        else:
+            merged_parts.append(p)
+
+    total_len = max(1, sum(len(p) for p in merged_parts))
+    out: list[dict[str, Any]] = []
+    cursor = float(start)
+    for p in merged_parts:
+        frac = len(p) / total_len
+        p_end = min(float(end), cursor + span * frac)
+        out.append({"start": round(cursor, 2), "end": round(max(cursor + 0.5, p_end), 2), "text": p})
+        cursor = p_end
+    return out
+
+
 def _transcribe_with_local_whisper(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -460,11 +535,12 @@ def _transcribe_with_local_whisper(
         compute_type=compute_type,
         cpu_threads=cpu_threads,
     )
-    hint_snippet = f" 视频主题与术语参考：{context_hint[:140]}。" if context_hint else ""
+    hint_snippet = f" 视频主题与术语参考：{context_hint[:200]}。" if context_hint else ""
     transcribe_kwargs: dict[str, Any] = {
         "beam_size": 2,
         "condition_on_previous_text": False,
-        "initial_prompt": f"以下是普通话简体中文或英文的技术教程、公开课与知识讲解内容，请准确保留英文专业术语与缩写。{hint_snippet}",
+        "word_timestamps": True,
+        "initial_prompt": f"以下是普通话简体中文或英文的技术教程、公开课与知识讲解内容，请准确保留英文专业术语、代码符号与缩写。{hint_snippet}",
     }
     try:
         segments_iter, info = model.transcribe(
@@ -474,14 +550,22 @@ def _transcribe_with_local_whisper(
             **transcribe_kwargs,
         )
     except Exception as vad_exc:
-        logger.warning("Whisper VAD unavailable (%s), retrying without vad_filter...", vad_exc)
+        logger.warning("Whisper VAD/word_timestamps fallback (%s), retrying minimal...", vad_exc)
+        transcribe_kwargs["word_timestamps"] = False
         segments_iter, info = model.transcribe(audio_input, vad_filter=False, **transcribe_kwargs)
 
     raw_cues: list[dict[str, Any]] = []
     for seg in segments_iter:
         txt = (seg.text or "").strip()
-        if txt:
-            raw_cues.append({"start": round(seg.start, 2), "end": round(seg.end, 2), "text": txt})
+        if not txt:
+            continue
+        sub_cues = split_long_asr_segment(
+            start=float(seg.start),
+            end=float(seg.end),
+            text=txt,
+            words=getattr(seg, "words", None),
+        )
+        raw_cues.extend(sub_cues)
 
     cues = deduplicate_and_compact_cues(raw_cues)
     lang = getattr(info, "language", "auto") or "auto"
@@ -522,11 +606,13 @@ def extract_full_transcript(
     # Tier 4: Offline Whisper ASR fallback for videos with NO subtitles
     if not cues and enable_asr_fallback:
         try:
+            desc_hint = str(metadata.get("description") or "").replace("\n", " ")[:120]
+            full_hint = f"{metadata.get('title') or ''} {desc_hint}".strip()
             cues, source, lang = _transcribe_with_local_whisper(
                 target,
                 media_cache_dir=media_cache_dir,
                 whisper_model=whisper_model,
-                context_hint=str(metadata.get("title") or ""),
+                context_hint=full_hint,
                 cookies_from_browser=cookies_from_browser,
                 cookie_file=cookie_file,
             )

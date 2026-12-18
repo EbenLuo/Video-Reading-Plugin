@@ -22,8 +22,8 @@
    - 按章节/时间窗口切分为无损段落（`1..N`），确保数小时公开课也能 **100% 完整精读**。
 
 3. **音画同步多模态阅读（看懂 PPT、屏幕代码与架构图）**
-   - 基于场景突变检测（Scene-Change Detection）自动捕捉 PPT 翻页、代码切屏与图表切换，生成带 `[MM:SS]` 时间戳角标的关键帧与 **`3x3` 故事板拼图（Storyboard Contact Sheets）**。
-   - 配备 **`inspect_video_frames` 视觉放大镜**：针对任意指定秒数或区间即时抽取 **1080p 原画帧**，让 AI 看清每一行公式与屏幕代码。
+   - 基于 4×4 分块局部变化检测（适配暗色 IDE / 3D 软件录屏）与全局场景突变检测自动捕捉 PPT 翻页、控制台代码输入与节点图变化，生成带 `[MM:SS]` 角标的关键帧与 **`3x3` 故事板拼图**；当 YouTube 视频流受限时自动无缝回退至 **YouTube 原生公开 Storyboard 雪碧图**，杜绝零帧静默失败。
+   - 配备 **`extract_video_frames` 视觉放大镜**：针对任意指定秒数或区间即时抽取 **1080p 原画帧**（按分辨率隔离缓存），让 AI 看清每一行公式与屏幕代码。
 
 4. **深度知识复盘与跨视频知识库沉淀（Knowledge Vault）**
    - 内置 `video-deep-learning` 技能与常驻规则，驱动 AI 输出 **逻辑拓扑图（Mermaid）+ 模块化原理解构 + 可点击时间戳溯源 `[MM:SS](url&t=...)` + 费曼自测题**。
@@ -37,7 +37,7 @@
 flowchart LR
     A["用户提问 / 主题或链接"] --> B["search_videos & get_video_overview\n双平台检索 / 多P与章节解析"]
     B --> C["prepare_full_video\n四级全量文稿 + 场景变化抽帧"]
-    C --> D["3x3 故事板视觉扫描\n& inspect_video_frames 1080p 放大"]
+    C --> D["3x3 故事板视觉扫描\n& extract_video_frames 1080p 放大"]
     C --> E["read_video_segment 1..N\n100% 零遗漏全片精读"]
     D --> F["video-deep-learning 深度复盘\n知识图谱 + 音画还原 + 费曼自测"]
     E --> F
@@ -86,7 +86,7 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 | `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动 Whisper 转写）+ 抽取关键帧与 `3x3` 故事板 |
 | `read_video_segment` | 按段落区间无损读取完整带时间戳逐字稿与关联高清帧路径 |
 | `search_in_video` | 在全片逐字稿中精确定位术语/原话出现的所有时间点与直达链接 |
-| `inspect_video_frames` | 【视觉放大镜】对指定时间点或时间段抽取 1080p 高清原画帧以精读代码/公式/图表 |
+| `extract_video_frames` | 【视觉放大镜】对指定时间点或时间段抽取 1080p 高清原画帧以精读代码/公式/图表 |
 | `save_study_note` | 将复盘整合后的结构化学习笔记归档至本地 `Knowledge Vault` |
 | `query_study_vault` | 检索或读取历史视频学习笔记，支持跨视频对比复盘与知识体系整合 |
 

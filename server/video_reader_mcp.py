@@ -32,9 +32,8 @@ from utils import (
     resolve_video_target,
 )
 from visual_engine import (
-    ensure_video_stream,
     extract_precision_frames,
-    extract_smart_keyframes,
+    extract_visuals_for_video,
 )
 
 
@@ -241,23 +240,38 @@ def prepare_full_video(
     sdir = _session_dir(target.video_key)
     session_file = sdir / "session.json"
 
+    existing_cached = _load_cached_session(target.video_key) if session_file.exists() else None
     session: dict[str, Any] | None = None
-    if not force_refresh and session_file.exists():
-        cached = _load_cached_session(target.video_key)
-        if cached and cached.get("segments"):
-            # Upgrade cached session if visuals were newly requested
-            if not include_visuals or cached.get("storyboards"):
-                session = cached
+    if not force_refresh and existing_cached and existing_cached.get("segments"):
+        # Upgrade cached session if visuals were newly requested
+        if not include_visuals or existing_cached.get("storyboards"):
+            session = existing_cached
 
     if session is None:
         media_dir = sdir / "media"
         visual_dir = sdir / "visuals"
 
-        meta = fetch_video_metadata(
-            target,
-            cookies_from_browser=cookies_from_browser,
-            cookie_file=cookie_file,
-        )
+        meta_warning = ""
+        try:
+            meta = fetch_video_metadata(
+                target,
+                cookies_from_browser=cookies_from_browser,
+                cookie_file=cookie_file,
+            )
+        except Exception as meta_exc:
+            if existing_cached and existing_cached.get("metadata"):
+                meta = existing_cached["metadata"]
+                meta_warning = f"实时元数据拉取受限（{meta_exc}），已自动复用本地缓存元数据继续离线处理。"
+                logger.warning(meta_warning)
+            else:
+                err_str = str(meta_exc)
+                hint = (
+                    "检测到平台触发登录/反机器人校验，请勿绕过验证；如确需访问该视频，请在本机浏览器登录后通过 "
+                    "`cookie_file`（导出的 cookies.txt）或 `cookies_from_browser` 传入你本人的会话凭证。"
+                    if ("bot" in err_str.lower() or "sign in" in err_str.lower() or "412" in err_str)
+                    else "请检查网络连接、视频链接是否有效，或稍后重试。"
+                )
+                return f"# 视频预处理未能完成：`{target.canonical_url}`\n- **错误详情**: {err_str}\n- **处理建议**: {hint}"
         transcript_data = extract_full_transcript(
             target,
             metadata=meta,
@@ -268,28 +282,39 @@ def prepare_full_video(
             cookies_from_browser=cookies_from_browser,
             cookie_file=cookie_file,
         )
+        # Never clobber good cached transcript with empty data if live refresh hit a rate/bot gate
+        if transcript_data["cue_count"] == 0 and existing_cached and existing_cached.get("cues"):
+            transcript_data = {
+                "cues": existing_cached["cues"],
+                "cue_count": existing_cached.get("cue_count", len(existing_cached["cues"])),
+                "total_chars": existing_cached.get("total_chars", 0),
+                "source": f"{existing_cached.get('transcript_source', 'cached')} (preserved_cache)",
+                "language": existing_cached.get("transcript_language", "unknown"),
+            }
 
         keyframes: list[dict[str, Any]] = []
         storyboards: list[str] = []
+        visual_source = "disabled"
+        visual_error = ""
         if include_visuals:
-            video_path = ensure_video_stream(
+            vis = extract_visuals_for_video(
                 target,
                 media_cache_dir=media_dir,
-                max_height=720,
+                visual_dir=visual_dir,
+                total_duration=float(meta.get("duration_sec") or 0),
+                chapters=meta.get("chapters") or [],
+                max_keyframes=max(6, min(int(max_keyframes), 90)),
                 cookies_from_browser=cookies_from_browser,
                 cookie_file=cookie_file,
             )
-            if video_path is not None:
-                vis = extract_smart_keyframes(
-                    target,
-                    video_path=video_path,
-                    visual_dir=visual_dir,
-                    total_duration=float(meta.get("duration_sec") or 0),
-                    chapters=meta.get("chapters") or [],
-                    max_keyframes=max(6, min(int(max_keyframes), 90)),
-                )
-                keyframes = vis.get("keyframes") or []
-                storyboards = vis.get("storyboards") or []
+            keyframes = vis.get("keyframes") or []
+            storyboards = vis.get("storyboards") or []
+            visual_source = vis.get("visual_source") or "unavailable"
+            visual_error = vis.get("visual_error") or ""
+            if not keyframes and existing_cached and existing_cached.get("keyframes"):
+                keyframes = existing_cached["keyframes"]
+                storyboards = existing_cached.get("storyboards") or []
+                visual_source = f"{existing_cached.get('visual_source', 'cached')} (preserved_cache)"
 
         segments = build_video_segments(
             target,
@@ -315,6 +340,9 @@ def prepare_full_video(
             "cue_count": transcript_data["cue_count"],
             "total_chars": transcript_data["total_chars"],
             "cues": transcript_data["cues"],
+            "visual_source": visual_source,
+            "visual_error": visual_error,
+            "meta_warning": meta_warning,
             "keyframes": keyframes,
             "storyboards": storyboards,
             "segments": segments,
@@ -325,6 +353,8 @@ def prepare_full_video(
     segments = session["segments"]
     storyboards = session.get("storyboards") or []
     keyframes = session.get("keyframes") or []
+    visual_source = session.get("visual_source") or "unknown"
+    visual_error = session.get("visual_error") or ""
 
     out = [
         f"# 全片预处理完成：{meta.get('title')}",
@@ -332,8 +362,12 @@ def prepare_full_video(
         f"- **链接**: {meta.get('canonical_url')}  |  **作者**: {meta.get('author') or '未知'}",
         f"- **全片时长**: `{meta.get('duration')}`  |  **总分段数**: `{len(segments)}` 段",
         f"- **文稿来源**: `{session['transcript_source']}` (语言: `{session['transcript_language']}`, 共 {session['cue_count']} 条字幕 / {session['total_chars']:,} 字)",
-        f"- **视觉抽帧**: 共抽取 `{len(keyframes)}` 张关键帧，合成 `{len(storyboards)}` 张 3x3 故事板拼图",
+        f"- **视觉抽帧**: 来源 `{visual_source}`，共抽取 `{len(keyframes)}` 张关键帧，合成 `{len(storyboards)}` 张 3x3 故事板拼图",
     ]
+    if visual_error:
+        out.append(f"- **视觉管道诊断**: {visual_error}")
+    if session.get("meta_warning"):
+        out.append(f"- **元数据诊断**: {session['meta_warning']}")
 
     if meta.get("total_parts", 1) > 1:
         out.append(
@@ -378,8 +412,9 @@ def read_video_segment(
     start_segment: int = 1,
     end_segment: int = 0,
     include_keyframes: bool = True,
+    zoom_timestamps: str = "",
 ) -> str:
-    """按段落序号无损读取视频完整带时间戳逐字稿及对应时间窗口的关键画面帧路径。
+    """按段落序号无损读取视频完整带时间戳逐字稿及对应时间窗口的关键画面帧路径，并支持按需抽取指定秒数高清放大帧。
 
     支持单段读取（仅传 `start_segment`）或连续多段批量读取（如 `start_segment=1, end_segment=3`），
     用于从头到尾 100% 读完中长视频。
@@ -389,6 +424,7 @@ def read_video_segment(
         start_segment: 起始段落编号（从 1 开始）
         end_segment: 结束段落编号（默认 0 表示仅读取 `start_segment` 单段；可设为更大值一次连读多段）
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
+        zoom_timestamps: 可选视觉放大镜参数，逗号分隔的时间点（如 "01:52, 06:29"）或区间（如 "120-140:5"），即时抽取最高 1080p 原画帧
     """
     session = _load_cached_session(video_key.strip())
     if not session:
@@ -405,6 +441,25 @@ def read_video_segment(
     out: list[str] = [
         f"# 视频精读分段：{session['metadata'].get('title')} (Segment {st_idx}..{et_idx} / 共 {total} 段)"
     ]
+
+    if zoom_timestamps.strip():
+        t_info = session["target"]
+        target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
+        sdir = _session_dir(target.video_key)
+        ts_list = _parse_timestamp_spec(zoom_timestamps)
+        if ts_list:
+            z_frames, z_err = extract_precision_frames(
+                target,
+                media_cache_dir=sdir / "media",
+                visual_dir=sdir / "visuals",
+                timestamps=ts_list,
+            )
+            if z_frames:
+                out.append(f"\n## 视觉放大镜高清帧（共 {len(z_frames)} 张，请用 `read_file` 查看）")
+                for zf in z_frames:
+                    out.append(f"- **[`{zf['timestamp_label']}`]({zf['deep_link']})**: `{zf['path']}`")
+            elif z_err:
+                out.append(f"\n> 视觉放大镜提示：未能抽取高清帧（{z_err}）")
     accumulated_chars = 0
     max_batch_chars = 28000
 
@@ -479,52 +534,62 @@ def search_in_video(
     return f"# 视频内检索 `{keyword}`（命中 {len(hits)} 处，优先展示多词全匹配）\n\n" + "\n".join(hits)
 
 
+def _parse_timestamp_spec(spec: str) -> list[float]:
+    """Parses comma-separated timestamps ('01:20, 95') and range specs ('120-140:5')."""
+    ts_list: list[float] = []
+    for raw_tok in (spec or "").split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if "-" in tok and not tok.startswith("-"):
+            range_part, _, step_part = tok.partition(":")
+            # Handle MM:SS-MM:SS vs start-end:step
+            if range_part.count("-") == 1:
+                a_str, b_str = range_part.split("-", 1)
+                try:
+                    st = parse_timestamp_str(a_str)
+                    et = parse_timestamp_str(b_str)
+                    step = max(1.0, float(step_part)) if step_part else 5.0
+                    cur = st
+                    while cur <= et and len(ts_list) < 24:
+                        ts_list.append(round(cur, 2))
+                        cur += step
+                    continue
+                except ValueError:
+                    pass
+        try:
+            ts_list.append(parse_timestamp_str(tok))
+        except ValueError:
+            continue
+    return ts_list[:24]
+
+
 @mcp.tool()
-def inspect_video_frames(
+def extract_video_frames(
     url_or_id: str,
     timestamps: str = "",
-    start_sec: int = 0,
-    end_sec: int = 0,
-    interval_sec: int = 5,
     part: int = 1,
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> str:
-    """【视觉放大镜】在指定时间点或连续时间区间抽取 1080p 高清原画帧，用于精读视频中的复杂公式、代码演示、表格或架构图。
+    """在指定时间点或区间抽取最高 1080p 高清原画帧，用于放大精读视频中的公式、代码演示、节点图或表格。
 
-    抽取完成后，请立即对返回的 `.jpg` 路径调用 `read_file` 查看高清画面。
+    抽取完成后，请立即对返回的 .jpg 路径调用 read_file 查看高清画面。
 
     Args:
         url_or_id: 视频链接、BV 号或 YouTube ID
-        timestamps: 逗号分隔的时间点列表，支持秒数或 MM:SS / HH:MM:SS（如 "02:15, 05:40, 12:08"）
-        start_sec: 可选，连续高频抽帧的起始秒数（配合 `end_sec > start_sec` 使用）
-        end_sec: 可选，连续高频抽帧的结束秒数（设为 0 表示不启用连续区间抽帧）
-        interval_sec: 连续抽帧间隔秒数（默认每 5 秒一帧）
+        timestamps: 逗号分隔的时间点或区间，如 "02:15, 05:40" 或 "120-150:5"（120秒到150秒每5秒一帧）
         part: Bilibili 分P序号（默认 1）
         cookies_from_browser: 可选浏览器 Cookie 来源
         cookie_file: 可选 cookies.txt 路径
     """
     target = resolve_video_target(url_or_id, part=part)
     sdir = _session_dir(target.video_key)
-
-    ts_list: list[float] = []
-    if timestamps.strip():
-        for raw_tok in timestamps.split(","):
-            tok = raw_tok.strip()
-            if tok:
-                ts_list.append(parse_timestamp_str(tok))
-
-    if end_sec > 0 and end_sec >= max(0, start_sec):
-        step = max(1.0, float(interval_sec or 5))
-        cur = float(max(0, start_sec))
-        while cur <= float(end_sec) and len(ts_list) < 24:
-            ts_list.append(round(cur, 2))
-            cur += step
-
+    ts_list = _parse_timestamp_spec(timestamps)
     if not ts_list:
-        return "请提供 `timestamps`（如 `'01:20, 04:55'`）或有效的 `start_sec` / `end_sec` 区间。"
+        return "请提供 `timestamps`（如 `'01:20, 04:55'` 或区间 `'120-140:5'`）。"
 
-    frames = extract_precision_frames(
+    frames, err = extract_precision_frames(
         target,
         media_cache_dir=sdir / "media",
         visual_dir=sdir / "visuals",
@@ -533,7 +598,8 @@ def inspect_video_frames(
         cookie_file=cookie_file,
     )
     if not frames:
-        return "未能从视频流抽取指定时间点的画面帧。"
+        detail = f"（诊断：{err}）" if err else ""
+        return f"未能从视频流抽取指定时间点的画面帧{detail}。若为受限视频，可尝试传入 `cookie_file` 参数。"
 
     lines = [
         f"# 高清视觉帧抽取完成（共 {len(frames)} 张，请用 `read_file` 查看图片细节）",

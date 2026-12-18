@@ -204,7 +204,14 @@ def fetch_bilibili_api_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
         return {}
 
     with httpx.Client(headers=headers, follow_redirects=True, timeout=12.0) as client:
+        # Warm buvid3 cookies from main page to prevent Bilibili HTTP 412 anti-scrape rejections
+        try:
+            client.get("https://www.bilibili.com/")
+        except Exception:
+            pass
         resp = client.get("https://api.bilibili.com/x/web-interface/view", params=params)
+        if resp.status_code != 200:
+            return {}
         payload = resp.json()
         if payload.get("code") != 0 or not payload.get("data"):
             return {}
