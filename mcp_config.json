@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "video-reading-server": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/server/video_reader_mcp.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

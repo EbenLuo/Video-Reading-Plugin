@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local runtime cache & plugin data (when tested standalone)
+data/
+.video_cache/
+*.mp4
+*.m4a
+*.mp3
+*.webm
+*.wav
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

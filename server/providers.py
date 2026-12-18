@@ -1,0 +1,401 @@
+"""Search and metadata discovery for YouTube, Bilibili, and generic video sites."""
+
+from __future__ import annotations
+
+import html
+import re
+from typing import Any
+
+import httpx
+import yt_dlp
+
+from utils import (
+    DEFAULT_HEADERS,
+    ResolvedVideoTarget,
+    StderrYtdlpLogger,
+    apply_cookie_opts,
+    format_timestamp,
+    logger,
+    parse_timestamp_str,
+)
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_DESC_CHAPTER_RE = re.compile(
+    r"^\s*(?:[-*•]|\d+[.)、])?\s*(\d{1,2}:\d{2}(?::\d{2})?)\s+[-–—:：|\s]*(\S.*)$"
+)
+
+
+def _strip_html(raw: str) -> str:
+    return html.unescape(_HTML_TAG_RE.sub("", raw or "")).strip()
+
+
+def extract_chapters_from_description(description: str, total_duration: float) -> list[dict[str, Any]]:
+    """Extracts chapter timeline markers (e.g. '00:00 Introduction') from description text."""
+    if not description:
+        return []
+    markers: list[tuple[float, str]] = []
+    for line in description.splitlines():
+        m = _DESC_CHAPTER_RE.match(line)
+        if not m:
+            continue
+        sec = parse_timestamp_str(m.group(1))
+        title = m.group(2).strip()
+        if title and (total_duration <= 0 or sec < total_duration):
+            markers.append((sec, title))
+    if len(markers) < 2:
+        return []
+    markers.sort(key=lambda x: x[0])
+    chapters: list[dict[str, Any]] = []
+    for idx, (start_sec, title) in enumerate(markers):
+        end_sec = markers[idx + 1][0] if idx + 1 < len(markers) else max(total_duration, start_sec + 60.0)
+        if end_sec <= start_sec:
+            continue
+        chapters.append(
+            {
+                "index": idx + 1,
+                "title": title,
+                "start_time": round(start_sec, 2),
+                "end_time": round(end_sec, 2),
+                "start_label": format_timestamp(start_sec),
+                "end_label": format_timestamp(end_sec),
+            }
+        )
+    return chapters
+
+
+def search_youtube(query: str, max_results: int = 6) -> list[dict[str, Any]]:
+    """Searches YouTube via yt-dlp without requiring an API key."""
+    limit = max(1, min(int(max_results), 20))
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "logger": StderrYtdlpLogger(),
+    }
+    results: list[dict[str, Any]] = []
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            for entry in (info or {}).get("entries") or []:
+                if not entry:
+                    continue
+                vid = entry.get("id") or ""
+                url = entry.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
+                if url and not url.startswith("http"):
+                    url = f"https://www.youtube.com/watch?v={vid}"
+                dur = entry.get("duration") or 0
+                results.append(
+                    {
+                        "platform": "youtube",
+                        "video_id": vid,
+                        "title": entry.get("title") or "",
+                        "url": url,
+                        "author": entry.get("uploader") or entry.get("channel") or "",
+                        "duration_sec": dur,
+                        "duration": format_timestamp(dur) if dur else "unknown",
+                        "views": entry.get("view_count"),
+                        "description": (entry.get("description") or "")[:240],
+                    }
+                )
+    except Exception as exc:
+        logger.warning("YouTube search failed for '%s': %s", query, exc)
+    return results
+
+
+def search_bilibili(query: str, max_results: int = 6) -> list[dict[str, Any]]:
+    """Searches Bilibili videos via Bilibili Web Search API with yt-dlp fallback."""
+    limit = max(1, min(int(max_results), 20))
+    headers = {
+        **DEFAULT_HEADERS,
+        "Referer": "https://www.bilibili.com/",
+    }
+    results: list[dict[str, Any]] = []
+    try:
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=12.0) as client:
+            # Acquire buvid cookies from main page so search API responds reliably
+            client.get("https://www.bilibili.com/")
+            resp = client.get(
+                "https://api.bilibili.com/x/web-interface/search/type",
+                params={
+                    "search_type": "video",
+                    "keyword": query,
+                    "page": 1,
+                    "page_size": limit,
+                },
+            )
+            data = resp.json()
+            items = ((data.get("data") or {}).get("result")) or []
+            for item in items[:limit]:
+                bvid = item.get("bvid") or ""
+                if not bvid:
+                    continue
+                raw_dur = str(item.get("duration") or "0:00")
+                dur_sec = int(parse_timestamp_str(raw_dur)) if ":" in raw_dur else 0
+                results.append(
+                    {
+                        "platform": "bilibili",
+                        "video_id": bvid,
+                        "title": _strip_html(item.get("title") or ""),
+                        "url": f"https://www.bilibili.com/video/{bvid}/",
+                        "author": item.get("author") or "",
+                        "duration_sec": dur_sec,
+                        "duration": format_timestamp(dur_sec) if dur_sec else raw_dur,
+                        "views": item.get("play"),
+                        "danmaku": item.get("video_review"),
+                        "favorites": item.get("favorites"),
+                        "description": _strip_html(item.get("description") or "")[:240],
+                    }
+                )
+    except Exception as exc:
+        logger.warning("Bilibili HTTP search failed for '%s': %s", query, exc)
+
+    if results:
+        return results
+
+    # Fallback: yt-dlp bilisearch
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "logger": StderrYtdlpLogger(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"bilisearch{limit}:{query}", download=False)
+            for entry in (info or {}).get("entries") or []:
+                if not entry:
+                    continue
+                vid = entry.get("id") or ""
+                dur = entry.get("duration") or 0
+                results.append(
+                    {
+                        "platform": "bilibili",
+                        "video_id": vid,
+                        "title": _strip_html(entry.get("title") or ""),
+                        "url": entry.get("url") or entry.get("webpage_url") or "",
+                        "author": entry.get("uploader") or "",
+                        "duration_sec": dur,
+                        "duration": format_timestamp(dur) if dur else "unknown",
+                        "views": entry.get("view_count"),
+                        "description": _strip_html(entry.get("description") or "")[:240],
+                    }
+                )
+    except Exception as exc:
+        logger.warning("Bilibili yt-dlp fallback search failed: %s", exc)
+    return results
+
+
+def fetch_bilibili_api_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
+    """Fetches fast Bilibili view metadata, multi-part pages, chapters, and CC subtitle list."""
+    headers = {
+        **DEFAULT_HEADERS,
+        "Referer": target.canonical_url,
+    }
+    params: dict[str, Any] = {}
+    if target.video_id.startswith("BV"):
+        params["bvid"] = target.video_id
+    elif target.video_id.lower().startswith("av"):
+        params["aid"] = target.video_id[2:]
+    else:
+        return {}
+
+    with httpx.Client(headers=headers, follow_redirects=True, timeout=12.0) as client:
+        resp = client.get("https://api.bilibili.com/x/web-interface/view", params=params)
+        payload = resp.json()
+        if payload.get("code") != 0 or not payload.get("data"):
+            return {}
+        vdata = payload["data"]
+        bvid = vdata.get("bvid") or target.video_id
+        aid = vdata.get("aid")
+        pages_raw = vdata.get("pages") or []
+        pages: list[dict[str, Any]] = []
+        selected_cid = vdata.get("cid")
+        selected_duration = float(vdata.get("duration") or 0)
+        selected_part_title = ""
+
+        for p in pages_raw:
+            p_num = int(p.get("page") or 1)
+            p_dur = float(p.get("duration") or 0)
+            p_title = p.get("part") or f"P{p_num}"
+            pages.append(
+                {
+                    "part": p_num,
+                    "cid": p.get("cid"),
+                    "title": p_title,
+                    "duration_sec": p_dur,
+                    "duration": format_timestamp(p_dur),
+                }
+            )
+            if p_num == target.part:
+                selected_cid = p.get("cid")
+                selected_duration = p_dur
+                selected_part_title = p_title
+
+        # Query player v2 for chapters (view_points) and CC subtitles
+        view_points: list[dict[str, Any]] = []
+        subtitles_meta: list[dict[str, Any]] = []
+        if selected_cid:
+            try:
+                p_resp = client.get(
+                    "https://api.bilibili.com/x/player/wbi/v2",
+                    params={"bvid": bvid, "cid": selected_cid},
+                )
+                pdata = (p_resp.json().get("data")) or {}
+                for idx, vp in enumerate(pdata.get("view_points") or []):
+                    st = float(vp.get("from") or 0)
+                    et = float(vp.get("to") or selected_duration)
+                    view_points.append(
+                        {
+                            "index": idx + 1,
+                            "title": vp.get("content") or f"Chapter {idx + 1}",
+                            "start_time": st,
+                            "end_time": et,
+                            "start_label": format_timestamp(st),
+                            "end_label": format_timestamp(et),
+                        }
+                    )
+                for sub in ((pdata.get("subtitle") or {}).get("subtitles")) or []:
+                    sub_url = sub.get("subtitle_url") or ""
+                    if sub_url.startswith("//"):
+                        sub_url = "https:" + sub_url
+                    subtitles_meta.append(
+                        {
+                            "lang": sub.get("lan") or "",
+                            "label": sub.get("lan_doc") or "",
+                            "url": sub_url,
+                            "is_ai": bool(sub.get("ai_type")),
+                        }
+                    )
+            except Exception as exc:
+                logger.debug("Bilibili player v2 lookup skipped: %s", exc)
+
+        description = vdata.get("desc") or ""
+        if not view_points:
+            view_points = extract_chapters_from_description(description, selected_duration)
+
+        full_title = vdata.get("title") or ""
+        if len(pages) > 1 and selected_part_title:
+            full_title = f"{full_title} [P{target.part}: {selected_part_title}]"
+
+        stat = vdata.get("stat") or {}
+        return {
+            "platform": "bilibili",
+            "video_key": target.video_key,
+            "video_id": bvid,
+            "aid": aid,
+            "cid": selected_cid,
+            "part": target.part,
+            "total_parts": len(pages) or 1,
+            "pages": pages,
+            "title": full_title,
+            "canonical_url": target.canonical_url,
+            "author": (vdata.get("owner") or {}).get("name") or "",
+            "duration_sec": selected_duration,
+            "duration": format_timestamp(selected_duration),
+            "description": description,
+            "stats": {
+                "views": stat.get("view"),
+                "danmaku": stat.get("danmaku"),
+                "likes": stat.get("like"),
+                "coins": stat.get("coin"),
+                "favorites": stat.get("favorite"),
+                "shares": stat.get("share"),
+            },
+            "chapters": view_points,
+            "available_subtitles": [
+                {"lang": s["lang"], "label": s["label"], "source": "bilibili_cc"}
+                for s in subtitles_meta
+            ],
+            "_bilibili_subtitles": subtitles_meta,
+        }
+
+
+def fetch_video_metadata(
+    target: ResolvedVideoTarget,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> dict[str, Any]:
+    """Fetches comprehensive metadata, multi-part info, chapters, and subtitle tracks."""
+    if target.platform == "bilibili":
+        try:
+            bili_meta = fetch_bilibili_api_metadata(target)
+            if bili_meta:
+                return bili_meta
+        except Exception as exc:
+            logger.warning("Bilibili fast API metadata failed, falling back to yt-dlp: %s", exc)
+
+    base_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "logger": StderrYtdlpLogger(),
+    }
+    opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
+
+    info: dict[str, Any] | None = None
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target.canonical_url, download=False)
+    except Exception as exc:
+        if cookies_from_browser:
+            logger.warning("Cookie extraction failed (%s), retrying without browser cookies...", exc)
+            with yt_dlp.YoutubeDL(base_opts) as ydl:
+                info = ydl.extract_info(target.canonical_url, download=False)
+        else:
+            raise
+
+    info = info or {}
+    duration = float(info.get("duration") or 0)
+    description = info.get("description") or ""
+
+    chapters: list[dict[str, Any]] = []
+    for idx, ch in enumerate(info.get("chapters") or []):
+        st = float(ch.get("start_time") or 0)
+        et = float(ch.get("end_time") or duration)
+        chapters.append(
+            {
+                "index": idx + 1,
+                "title": ch.get("title") or f"Chapter {idx + 1}",
+                "start_time": round(st, 2),
+                "end_time": round(et, 2),
+                "start_label": format_timestamp(st),
+                "end_label": format_timestamp(et),
+            }
+        )
+    if not chapters:
+        chapters = extract_chapters_from_description(description, duration)
+
+    manual_subs = list((info.get("subtitles") or {}).keys())
+    auto_subs = list((info.get("automatic_captions") or {}).keys())
+    available_subs = [{"lang": l, "source": "manual"} for l in manual_subs] + [
+        {"lang": l, "source": "auto_caption"} for l in auto_subs[:15]
+    ]
+
+    return {
+        "platform": target.platform,
+        "video_key": target.video_key,
+        "video_id": info.get("id") or target.video_id,
+        "part": target.part,
+        "total_parts": 1,
+        "pages": [],
+        "title": info.get("title") or target.video_id,
+        "canonical_url": info.get("webpage_url") or target.canonical_url,
+        "author": info.get("uploader") or info.get("channel") or "",
+        "upload_date": info.get("upload_date") or "",
+        "duration_sec": duration,
+        "duration": format_timestamp(duration),
+        "description": description,
+        "stats": {
+            "views": info.get("view_count"),
+            "likes": info.get("like_count"),
+            "comments": info.get("comment_count"),
+        },
+        "chapters": chapters,
+        "available_subtitles": available_subs,
+    }

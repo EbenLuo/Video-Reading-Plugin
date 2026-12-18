@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""MCP Server for Video Reading & Knowledge Synthesis (YouTube & Bilibili)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+# Ensure sibling modules in server/ are importable regardless of working directory
+SERVER_DIR = Path(__file__).resolve().parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+try:
+    from mcp.server import MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
+
+from knowledge_store import KnowledgeVault
+from providers import fetch_video_metadata, search_bilibili, search_youtube
+from transcript_engine import build_video_segments, extract_full_transcript
+from utils import (
+    build_timestamp_url,
+    format_timestamp,
+    logger,
+    parse_timestamp_str,
+    resolve_video_target,
+)
+from visual_engine import (
+    ensure_video_stream,
+    extract_precision_frames,
+    extract_smart_keyframes,
+)
+
+
+def _resolve_data_dir(cli_arg: str | None = None) -> Path:
+    raw = (cli_arg or os.environ.get("VIDEO_READER_DATA_DIR") or "").strip()
+    candidates: list[Path] = []
+    if raw and not raw.startswith("${"):
+        candidates.append(Path(raw).expanduser())
+    candidates.append(Path.home() / ".video-reading-plugin" / "data")
+    candidates.append(Path(tempfile.gettempdir()) / "video-reading-plugin" / "data")
+
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return candidate.resolve()
+        except OSError:
+            continue
+    return candidates[-1]
+
+
+DATA_DIR: Path | None = None
+
+
+def get_data_dir() -> Path:
+    global DATA_DIR
+    if DATA_DIR is None:
+        DATA_DIR = _resolve_data_dir()
+    return DATA_DIR
+
+mcp = MCPServer(
+    "video-reading-server",
+    instructions=(
+        "Full-video reading and knowledge synthesis tools for YouTube and Bilibili. "
+        "Always read 100% of a video's segments via prepare_full_video + read_video_segment "
+        "and inspect visual storyboards/keyframes via read_file so slides, code, and diagrams "
+        "are thoroughly understood before synthesizing study notes."
+    ),
+)
+
+
+def _session_dir(video_key: str) -> Path:
+    d = get_data_dir() / "cache" / video_key
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _load_cached_session(video_key: str) -> dict[str, Any] | None:
+    sfile = get_data_dir() / "cache" / video_key / "session.json"
+    if not sfile.exists():
+        return None
+    try:
+        return json.loads(sfile.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+@mcp.tool()
+def search_videos(
+    query: str,
+    platform: str = "both",
+    max_results: int = 6,
+) -> str:
+    """在 Bilibili、YouTube 或双平台独立搜索视频，用于发现教程、公开课与知识分享。
+
+    Args:
+        query: 搜索关键词（如 "Transformer 架构精讲"、"CS229 机器学习"）
+        platform: 搜索平台，可选 "both"（默认双平台）、"bilibili" 或 "youtube"
+        max_results: 每个平台返回的最大条数（1~15，默认 6）
+    """
+    plat = (platform or "both").strip().lower()
+    limit = max(1, min(int(max_results), 15))
+    sections: list[str] = [f"# 视频搜索结果：`{query}`\n"]
+
+    if plat in ("both", "bilibili", "bili", "b站"):
+        bili_items = search_bilibili(query, max_results=limit)
+        sections.append(f"## Bilibili 搜索结果（共 {len(bili_items)} 条）")
+        if not bili_items:
+            sections.append("- 未检索到 Bilibili 结果（可尝试更换关键词）。")
+        for idx, item in enumerate(bili_items, start=1):
+            views = item.get("views")
+            views_str = f"{views:,}" if isinstance(views, int) else str(views or "N/A")
+            sections.append(
+                f"{idx}. **{item['title']}**\n"
+                f"   - 链接: {item['url']}  |  BV号: `{item['video_id']}`\n"
+                f"   - UP主: {item['author']}  |  时长: `{item['duration']}`  |  播放: {views_str}\n"
+                f"   - 简介: {item.get('description') or '无'}"
+            )
+        sections.append("")
+
+    if plat in ("both", "youtube", "yt"):
+        yt_items = search_youtube(query, max_results=limit)
+        sections.append(f"## YouTube 搜索结果（共 {len(yt_items)} 条）")
+        if not yt_items:
+            sections.append("- 未检索到 YouTube 结果。")
+        for idx, item in enumerate(yt_items, start=1):
+            views = item.get("views")
+            views_str = f"{views:,}" if isinstance(views, int) else str(views or "N/A")
+            sections.append(
+                f"{idx}. **{item['title']}**\n"
+                f"   - 链接: {item['url']}  |  ID: `{item['video_id']}`\n"
+                f"   - 频道: {item['author']}  |  时长: `{item['duration']}`  |  播放: {views_str}\n"
+                f"   - 简介: {item.get('description') or '无'}"
+            )
+
+    return "\n".join(sections).strip()
+
+
+@mcp.tool()
+def get_video_overview(
+    url_or_id: str,
+    part: int = 1,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> str:
+    """获取视频元数据、B站分P合集目录、章节时间轴与可用字幕列表（无需下载媒体流，极速预览）。
+
+    Args:
+        url_or_id: 视频链接、b23.tv/youtu.be 短链，或直接填 BV 号 / YouTube ID
+        part: Bilibili 多P视频的分P序号（从 1 开始，默认 1）
+        cookies_from_browser: 可选，从浏览器读取登录态以获取会员/AI字幕（如 "edge", "chrome", "firefox"）
+        cookie_file: 可选，Netscape 格式 cookies.txt 文件路径
+    """
+    target = resolve_video_target(url_or_id, part=part)
+    meta = fetch_video_metadata(
+        target,
+        cookies_from_browser=cookies_from_browser,
+        cookie_file=cookie_file,
+    )
+
+    lines = [
+        f"# 视频概览：{meta.get('title')}",
+        f"- **平台**: `{meta.get('platform')}`  |  **缓存标识 (`video_key`)**: `{meta.get('video_key')}`",
+        f"- **标准链接**: {meta.get('canonical_url')}",
+        f"- **作者 / 频道**: {meta.get('author') or '未知'}",
+        f"- **当前分P时长**: `{meta.get('duration')}` ({int(meta.get('duration_sec') or 0)} 秒)",
+    ]
+
+    stats = meta.get("stats") or {}
+    stat_parts = [f"{k}: {v:,}" if isinstance(v, int) else f"{k}: {v}" for k, v in stats.items() if v is not None]
+    if stat_parts:
+        lines.append(f"- **互动数据**: {' | '.join(stat_parts)}")
+
+    subs = meta.get("available_subtitles") or []
+    if subs:
+        sub_str = ", ".join(f"{s.get('lang')} ({s.get('source')})" for s in subs[:12])
+        lines.append(f"- **可用字幕轨**: {sub_str}")
+    else:
+        lines.append("- **可用字幕轨**: 未检测到公开外挂字幕（调用 `prepare_full_video` 时将自动启用离线 Whisper 语音转写兜底）")
+
+    pages = meta.get("pages") or []
+    if len(pages) > 1:
+        lines.append(f"\n## 分P目录（共 {len(pages)} P，当前选中 P{target.part}）")
+        for p in pages[:50]:
+            marker = "👉 " if p["part"] == target.part else "   "
+            lines.append(f"- {marker}**P{p['part']}**: {p['title']} (`{p['duration']}`)")
+        if len(pages) > 50:
+            lines.append(f"- ... 其余 {len(pages) - 50} 个分P已省略")
+
+    chapters = meta.get("chapters") or []
+    if chapters:
+        lines.append(f"\n## 章节时间轴（共 {len(chapters)} 章）")
+        for ch in chapters:
+            lines.append(f"- `{ch['start_label']} - {ch['end_label']}` **{ch['title']}**")
+
+    desc = (meta.get("description") or "").strip()
+    if desc:
+        lines.append(f"\n## 视频简介\n{desc[:1500]}")
+
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def prepare_full_video(
+    url_or_id: str,
+    part: int = 1,
+    include_visuals: bool = True,
+    max_keyframes: int = 30,
+    preferred_langs: str = "zh,en",
+    enable_asr_fallback: bool = True,
+    whisper_model: str = "base",
+    force_refresh: bool = False,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> str:
+    """一键完整预处理整个视频：提取 00:00 至片尾全量逐字稿（无字幕自动离线语音转写）+ 场景变化关键帧与 3x3 故事板拼图。
+
+    完成此步骤后：
+    1. 请使用 `read_file` 查看返回的 `storyboards` 故事板图片，直观掌握视频 PPT、代码、架构图和板书；
+    2. 按分段表依次调用 `read_video_segment` 完整阅读全部段落（1..N），确保不遗漏视频任何章节。
+
+    Args:
+        url_or_id: 视频链接、短链、BV 号或 YouTube 视频 ID
+        part: Bilibili 分P序号（默认 1）
+        include_visuals: 是否同时抽取全片视觉关键帧与 3x3 故事板拼图（默认 True，强烈建议开启以阅读画面 PPT/代码）
+        max_keyframes: 全片抽取的最大关键帧数量（默认 30，长视频可调至 45~60）
+        preferred_langs: 字幕语言优先级，逗号分隔（默认 "zh,en"）
+        enable_asr_fallback: 无公开字幕时是否自动下载轻量音频并用本地 faster-whisper 全片转写（默认 True）
+        whisper_model: 离线语音转写模型大小（可选 "tiny", "base", "small", "medium"，默认 "base"）
+        force_refresh: 是否忽略已有本地缓存重新提取（默认 False）
+        cookies_from_browser: 可选浏览器名称以加载登录 Cookie（如 "edge", "chrome"）
+        cookie_file: 可选 Netscape cookies.txt 路径
+    """
+    target = resolve_video_target(url_or_id, part=part)
+    sdir = _session_dir(target.video_key)
+    session_file = sdir / "session.json"
+
+    session: dict[str, Any] | None = None
+    if not force_refresh and session_file.exists():
+        cached = _load_cached_session(target.video_key)
+        if cached and cached.get("segments"):
+            # Upgrade cached session if visuals were newly requested
+            if not include_visuals or cached.get("storyboards"):
+                session = cached
+
+    if session is None:
+        media_dir = sdir / "media"
+        visual_dir = sdir / "visuals"
+
+        meta = fetch_video_metadata(
+            target,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
+        transcript_data = extract_full_transcript(
+            target,
+            metadata=meta,
+            media_cache_dir=media_dir,
+            preferred_langs=preferred_langs,
+            enable_asr_fallback=enable_asr_fallback,
+            whisper_model=whisper_model,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
+
+        keyframes: list[dict[str, Any]] = []
+        storyboards: list[str] = []
+        if include_visuals:
+            video_path = ensure_video_stream(
+                target,
+                media_cache_dir=media_dir,
+                max_height=720,
+                cookies_from_browser=cookies_from_browser,
+                cookie_file=cookie_file,
+            )
+            if video_path is not None:
+                vis = extract_smart_keyframes(
+                    target,
+                    video_path=video_path,
+                    visual_dir=visual_dir,
+                    total_duration=float(meta.get("duration_sec") or 0),
+                    chapters=meta.get("chapters") or [],
+                    max_keyframes=max(6, min(int(max_keyframes), 90)),
+                )
+                keyframes = vis.get("keyframes") or []
+                storyboards = vis.get("storyboards") or []
+
+        segments = build_video_segments(
+            target,
+            cues=transcript_data["cues"],
+            chapters=meta.get("chapters") or [],
+            total_duration=float(meta.get("duration_sec") or 0),
+            keyframes=keyframes,
+        )
+
+        # Remove internal raw subtitle URLs before persisting
+        clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
+        session = {
+            "video_key": target.video_key,
+            "target": {
+                "platform": target.platform,
+                "canonical_url": target.canonical_url,
+                "video_id": target.video_id,
+                "part": target.part,
+            },
+            "metadata": clean_meta,
+            "transcript_source": transcript_data["source"],
+            "transcript_language": transcript_data["language"],
+            "cue_count": transcript_data["cue_count"],
+            "total_chars": transcript_data["total_chars"],
+            "cues": transcript_data["cues"],
+            "keyframes": keyframes,
+            "storyboards": storyboards,
+            "segments": segments,
+        }
+        session_file.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    meta = session["metadata"]
+    segments = session["segments"]
+    storyboards = session.get("storyboards") or []
+    keyframes = session.get("keyframes") or []
+
+    out = [
+        f"# 全片预处理完成：{meta.get('title')}",
+        f"- **`video_key`**: `{session['video_key']}`",
+        f"- **链接**: {meta.get('canonical_url')}  |  **作者**: {meta.get('author') or '未知'}",
+        f"- **全片时长**: `{meta.get('duration')}`  |  **总分段数**: `{len(segments)}` 段",
+        f"- **文稿来源**: `{session['transcript_source']}` (语言: `{session['transcript_language']}`, 共 {session['cue_count']} 条字幕 / {session['total_chars']:,} 字)",
+        f"- **视觉抽帧**: 共抽取 `{len(keyframes)}` 张关键帧，合成 `{len(storyboards)}` 张 3x3 故事板拼图",
+    ]
+
+    if meta.get("total_parts", 1) > 1:
+        out.append(
+            f"- **多P提醒**: 该视频共有 `{meta['total_parts']}` 个分P，当前已加载 **P{meta.get('part', 1)}**。如需学习其他分P，请传入对应 `part` 参数。"
+        )
+
+    if storyboards:
+        out.append("\n## 视觉故事板拼图（请调用 `read_file` 直接看图浏览全片 PPT/板书/画面）")
+        for idx, sb_path in enumerate(storyboards, start=1):
+            out.append(f"- Storyboard {idx}: `{sb_path}`")
+
+    out.append(f"\n## 全片分段精读导航（共 {len(segments)} 段 —— 请完整阅读 1..{len(segments)} 段，切勿跳读）")
+    for seg in segments:
+        out.append(
+            f"- **Segment {seg['segment_index']}/{len(segments)}** [`{seg['start_label']} - {seg['end_label']}`] "
+            f"**{seg['title']}** — 文稿 {seg['char_count']} 字, 关键帧 {len(seg.get('keyframes') or [])} 张"
+        )
+
+    # Auto-inline complete transcript when short enough so short videos need zero extra tool calls
+    if len(segments) <= 2 and session["total_chars"] <= 12000 and session["total_chars"] > 0:
+        out.append("\n---\n## 全片完整逐字稿（短片已自动内联全部段落）")
+        for seg in segments:
+            out.append(
+                f"\n### Segment {seg['segment_index']}/{len(segments)}: {seg['title']} "
+                f"(`{seg['start_label']} - {seg['end_label']}` | [跳转原片]({seg['deep_link']}))"
+            )
+            for kf in seg.get("keyframes") or []:
+                out.append(f"  - 🖼️ 画面帧 `[{kf['timestamp_label']}]`: `{kf['path']}`")
+            out.append(seg["transcript"] or "（本段无语音文稿，请结合上方关键帧画面阅读）")
+    else:
+        out.append(
+            f"\n> 下一步：请调用 `read_video_segment(video_key=\"{session['video_key']}\", start_segment=1, end_segment=3)` "
+            f"按序分批读完全部 {len(segments)} 个段落，并结合 `read_file` 查看关键画面。"
+        )
+
+    return "\n".join(out)
+
+
+@mcp.tool()
+def read_video_segment(
+    video_key: str,
+    start_segment: int = 1,
+    end_segment: int = 0,
+    include_keyframes: bool = True,
+) -> str:
+    """按段落序号无损读取视频完整带时间戳逐字稿及对应时间窗口的关键画面帧路径。
+
+    支持单段读取（仅传 `start_segment`）或连续多段批量读取（如 `start_segment=1, end_segment=3`），
+    用于从头到尾 100% 读完中长视频。
+
+    Args:
+        video_key: `prepare_full_video` 返回的视频缓存标识（如 "bilibili_BV1xxx_p1" 或 "youtube_xxxx"）
+        start_segment: 起始段落编号（从 1 开始）
+        end_segment: 结束段落编号（默认 0 表示仅读取 `start_segment` 单段；可设为更大值一次连读多段）
+        include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
+    """
+    session = _load_cached_session(video_key.strip())
+    if not session:
+        return f"未找到 `{video_key}` 的缓存数据，请先调用 `prepare_full_video`。"
+
+    segments: list[dict[str, Any]] = session.get("segments") or []
+    total = len(segments)
+    if total == 0:
+        return "该视频暂无分段数据。"
+
+    st_idx = max(1, min(int(start_segment), total))
+    et_idx = st_idx if int(end_segment or 0) < st_idx else min(int(end_segment), total)
+
+    out: list[str] = [
+        f"# 视频精读分段：{session['metadata'].get('title')} (Segment {st_idx}..{et_idx} / 共 {total} 段)"
+    ]
+    accumulated_chars = 0
+    max_batch_chars = 28000
+
+    for idx in range(st_idx - 1, et_idx):
+        seg = segments[idx]
+        if accumulated_chars > 0 and accumulated_chars + seg["char_count"] > max_batch_chars:
+            out.append(
+                f"\n> ⚠️ 为防止单次响应过长，已在第 {seg['segment_index'] - 1} 段暂停；"
+                f"请继续调用 `read_video_segment(video_key=\"{video_key}\", start_segment={seg['segment_index']}, end_segment={et_idx})` 读取后续段落。"
+            )
+            break
+
+        out.append(
+            f"\n## Segment {seg['segment_index']}/{total}: {seg['title']}\n"
+            f"- **时间范围**: `{seg['start_label']} - {seg['end_label']}`  |  **直达原视频**: {seg['deep_link']}"
+        )
+        kfs = seg.get("keyframes") or []
+        if include_keyframes and kfs:
+            out.append("- **本段高清关键帧（可用 `read_file` 查看 PPT/代码/图表细节）**:")
+            for kf in kfs:
+                out.append(f"  - `[{kf['timestamp_label']}]` ({kf['reason']}): `{kf['path']}`")
+
+        out.append("\n### 逐字稿内容")
+        out.append(seg["transcript"] if seg["transcript"] else "（本段无语音对白，请通过关键帧查看纯画面演示）")
+        accumulated_chars += seg["char_count"]
+
+    return "\n".join(out)
+
+
+@mcp.tool()
+def search_in_video(
+    video_key: str,
+    keyword: str,
+    max_hits: int = 20,
+) -> str:
+    """在已预处理的完整视频逐字稿中检索特定概念、术语或原话出现的所有精确时间点与上下文。
+
+    Args:
+        video_key: `prepare_full_video` 返回的视频缓存标识
+        keyword: 要检索的关键词（支持空格分隔多词匹配）
+        max_hits: 最大返回命中处数（默认 20）
+    """
+    session = _load_cached_session(video_key.strip())
+    if not session:
+        return f"未找到 `{video_key}` 的缓存，请先调用 `prepare_full_video`。"
+
+    cues: list[dict[str, Any]] = session.get("cues") or []
+    t_info = session["target"]
+    target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
+    terms = [t.lower() for t in keyword.strip().split() if t.strip()]
+    if not terms:
+        return "请输入有效的搜索关键词。"
+
+    hits: list[str] = []
+    for i, cue in enumerate(cues):
+        txt_low = cue["text"].lower()
+        if any(term in txt_low for term in terms):
+            prev_txt = cues[i - 1]["text"] if i > 0 else ""
+            next_txt = cues[i + 1]["text"] if i + 1 < len(cues) else ""
+            ts_lbl = format_timestamp(cue["start"])
+            link = build_timestamp_url(target, cue["start"])
+            context = " / ".join(x for x in (prev_txt, f"**{cue['text']}**", next_txt) if x)
+            hits.append(f"- [`{ts_lbl}`]({link}) {context}")
+            if len(hits) >= max(1, int(max_hits)):
+                break
+
+    if not hits:
+        return f"在 `{video_key}` 全片逐字稿中未找到包含 `{keyword}` 的片段。"
+
+    return f"# 视频内检索 `{keyword}`（命中 {len(hits)} 处）\n\n" + "\n".join(hits)
+
+
+@mcp.tool()
+def inspect_video_frames(
+    url_or_id: str,
+    timestamps: str = "",
+    start_sec: float = -1.0,
+    end_sec: float = -1.0,
+    interval_sec: float = 5.0,
+    part: int = 1,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> str:
+    """【视觉放大镜】在指定时间点或连续时间区间抽取 1080p 高清原画帧，用于精读视频中的复杂公式、代码演示、表格或架构图。
+
+    抽取完成后，请立即对返回的 `.jpg` 路径调用 `read_file` 查看高清画面。
+
+    Args:
+        url_or_id: 视频链接、BV 号或 YouTube ID
+        timestamps: 逗号分隔的时间点列表，支持秒数或 MM:SS / HH:MM:SS（如 "02:15, 05:40, 12:08"）
+        start_sec: 可选，连续高频抽帧的起始秒数（配合 `end_sec` 使用）
+        end_sec: 可选，连续高频抽帧的结束秒数
+        interval_sec: 连续抽帧间隔秒数（默认每 5 秒一帧）
+        part: Bilibili 分P序号（默认 1）
+        cookies_from_browser: 可选浏览器 Cookie 来源
+        cookie_file: 可选 cookies.txt 路径
+    """
+    target = resolve_video_target(url_or_id, part=part)
+    sdir = _session_dir(target.video_key)
+
+    ts_list: list[float] = []
+    if timestamps.strip():
+        for raw_tok in timestamps.split(","):
+            tok = raw_tok.strip()
+            if tok:
+                ts_list.append(parse_timestamp_str(tok))
+
+    if start_sec >= 0 and end_sec >= start_sec:
+        step = max(1.0, float(interval_sec or 5.0))
+        cur = float(start_sec)
+        while cur <= float(end_sec) and len(ts_list) < 24:
+            ts_list.append(round(cur, 2))
+            cur += step
+
+    if not ts_list:
+        return "请提供 `timestamps`（如 `'01:20, 04:55'`）或有效的 `start_sec` / `end_sec` 区间。"
+
+    frames = extract_precision_frames(
+        target,
+        media_cache_dir=sdir / "media",
+        visual_dir=sdir / "visuals",
+        timestamps=ts_list,
+        cookies_from_browser=cookies_from_browser,
+        cookie_file=cookie_file,
+    )
+    if not frames:
+        return "未能从视频流抽取指定时间点的画面帧。"
+
+    lines = [
+        f"# 高清视觉帧抽取完成（共 {len(frames)} 张，请用 `read_file` 查看图片细节）",
+    ]
+    for f in frames:
+        lines.append(f"- **[`{f['timestamp_label']}`]({f['deep_link']})**: `{f['path']}`")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+def save_study_note(
+    title: str,
+    video_url: str,
+    markdown_content: str,
+    topic_tags: str = "",
+    summary: str = "",
+    video_key: str = "",
+) -> str:
+    """将复盘整合后的结构化视频学习笔记归档至本地知识库（Knowledge Vault），便于长期复习与跨视频知识整合。
+
+    Args:
+        title: 学习笔记标题（如 "Transformer 注意力机制全解 - 深度复盘"）
+        video_url: 原视频链接（多视频综合复盘可填主要链接或用逗号分隔）
+        markdown_content: 完整的结构化复盘 Markdown 正文（建议包含知识脉络图、章节精要、带时间戳链接的核心论点、关键画面解读与费曼自测题）
+        topic_tags: 逗号分隔的主题标签（如 "AI, Transformer, DeepLearning"）
+        summary: 一句话核心摘要
+        video_key: 可选关联的 `video_key`
+    """
+    vault = KnowledgeVault(get_data_dir())
+    tags = [t.strip() for t in topic_tags.split(",") if t.strip()]
+    record = vault.save_note(
+        title=title,
+        video_url=video_url,
+        markdown_content=markdown_content,
+        topic_tags=tags,
+        summary=summary,
+        video_key=video_key,
+    )
+    return (
+        f"# 学习笔记已归档至知识库\n"
+        f"- **笔记 ID**: `{record['note_id']}`\n"
+        f"- **标题**: {record['title']}\n"
+        f"- **标签**: {', '.join(record['tags']) or '无'}\n"
+        f"- **本地文件路径**: `{record['file_path']}`\n"
+        f"- **更新时间**: {record['updated_at']}"
+    )
+
+
+@mcp.tool()
+def query_study_vault(
+    query: str = "",
+    tag: str = "",
+    note_id: str = "",
+    limit: int = 10,
+) -> str:
+    """检索或读取本地视频学习知识库中的历史复盘笔记，支持跨视频主题整合、对比复盘与复习自测。
+
+    Args:
+        query: 搜索关键词（留空则返回最近学习的笔记列表）
+        tag: 按主题标签过滤
+        note_id: 若传入具体 `note_id`（如 "note_a1b2c3d4e5"），则直接读取该篇笔记的完整 Markdown 全文
+        limit: 列表最多返回篇数（默认 10）
+    """
+    vault = KnowledgeVault(get_data_dir())
+    if note_id.strip():
+        note = vault.get_note(note_id.strip())
+        if not note:
+            return f"未找到 ID 为 `{note_id}` 的学习笔记。"
+        return (
+            f"# 笔记全文：{note['title']} (`{note['note_id']}`)\n"
+            f"- **原视频**: {note['video_url']}\n"
+            f"- **文件路径**: `{note['file_path']}`\n\n---\n\n"
+            f"{note['content']}"
+        )
+
+    notes = vault.search_notes(query=query, tag=tag, limit=limit)
+    if not notes:
+        return "知识库中暂无匹配的视频学习笔记。"
+
+    lines = [f"# 视频知识库检索结果（共 {len(notes)} 篇）\n"]
+    for idx, n in enumerate(notes, start=1):
+        tags_str = ", ".join(n.get("tags") or []) or "无标签"
+        lines.append(
+            f"{idx}. **{n['title']}** (`{n['note_id']}`)\n"
+            f"   - 标签: `{tags_str}`  |  更新时间: {n.get('updated_at')}\n"
+            f"   - 原视频: {n.get('video_url')}\n"
+            f"   - 文件路径: `{n.get('file_path')}`\n"
+            f"   - 摘要: {n.get('summary')}"
+        )
+    lines.append("\n> 提示：传入 `note_id`（或直接对文件路径调用 `read_file`）可读取多篇笔记全文并进行跨视频知识体系整合。")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    global DATA_DIR
+    parser = argparse.ArgumentParser(description="Video Reading & Knowledge Synthesis MCP Server")
+    parser.add_argument(
+        "--data-dir",
+        default="",
+        help="Persistent directory for video caches and study notes vault",
+    )
+    args, _ = parser.parse_known_args()
+    DATA_DIR = _resolve_data_dir(args.data_dir)
+    logger.info("Starting video-reading-server (data_dir=%s)", DATA_DIR)
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,556 @@
+"""Full-video transcript extraction (YouTube, Bilibili, yt-dlp subs, and offline Whisper ASR fallback)."""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yt_dlp
+
+from utils import (
+    DEFAULT_HEADERS,
+    ResolvedVideoTarget,
+    StderrYtdlpLogger,
+    apply_cookie_opts,
+    build_timestamp_url,
+    format_timestamp,
+    logger,
+    parse_timestamp_str,
+)
+
+_VTT_TIME_RE = re.compile(
+    r"((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})"
+)
+_INLINE_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_caption_text(text: str) -> str:
+    cleaned = html.unescape(_INLINE_TAG_RE.sub("", text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _parse_vtt_or_srt_time(raw: str) -> float:
+    raw = raw.strip().replace(",", ".")
+    return parse_timestamp_str(raw)
+
+
+def deduplicate_and_compact_cues(raw_cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Removes rolling karaoke overlap from auto-captions and merges micro-fragments cleanly."""
+    cleaned: list[dict[str, Any]] = []
+    for cue in raw_cues:
+        txt = _clean_caption_text(str(cue.get("text") or ""))
+        if not txt or txt in ("[Music]", "[Applause]", "♪"):
+            continue
+        start = float(cue.get("start") or 0.0)
+        end = float(cue.get("end") or (start + 2.0))
+        if end < start:
+            end = start + 1.5
+
+        if cleaned:
+            prev = cleaned[-1]
+            prev_txt = prev["text"]
+            # Exact duplicate within short gap
+            if txt == prev_txt and (start - prev["end"]) < 3.0:
+                prev["end"] = max(prev["end"], end)
+                continue
+            # Rolling YouTube auto-VTT where current cue starts with previous cue's full text
+            if txt.startswith(prev_txt) and (start - prev["start"]) < 6.0:
+                prev["text"] = txt
+                prev["end"] = max(prev["end"], end)
+                continue
+            # Previous cue already contains current cue as trailing suffix
+            if prev_txt.endswith(txt) and (start - prev["start"]) < 4.0:
+                prev["end"] = max(prev["end"], end)
+                continue
+            # Prefix-suffix overlap between consecutive rolling captions
+            max_overlap = min(len(prev_txt), len(txt))
+            trimmed = False
+            for k in range(max_overlap, 4, -1):
+                if prev_txt.endswith(txt[:k]):
+                    remainder = txt[k:].strip()
+                    if not remainder:
+                        prev["end"] = max(prev["end"], end)
+                        trimmed = True
+                    else:
+                        txt = remainder
+                    break
+            if trimmed:
+                continue
+
+        cleaned.append({"start": round(start, 2), "end": round(end, 2), "text": txt})
+
+    # Merge ultra-short consecutive fragments (< 35 chars and < 1.2s gap) for readability
+    compacted: list[dict[str, Any]] = []
+    for cue in cleaned:
+        if compacted:
+            prev = compacted[-1]
+            gap = cue["start"] - prev["end"]
+            duration_span = cue["end"] - prev["start"]
+            if (
+                gap <= 1.0
+                and duration_span <= 14.0
+                and len(prev["text"]) + len(cue["text"]) <= 90
+                and not prev["text"].endswith(("。", "！", "？", ".", "!", "?"))
+            ):
+                sep = "" if re.search(r"[\u4e00-\u9fff]$", prev["text"]) else " "
+                prev["text"] = f"{prev['text']}{sep}{cue['text']}".strip()
+                prev["end"] = cue["end"]
+                continue
+        compacted.append(cue)
+    return compacted
+
+
+def parse_subtitle_file(path: Path) -> list[dict[str, Any]]:
+    """Parses json3, Bilibili json, vtt, or srt subtitle files into [{start, end, text}]."""
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    suffix = path.suffix.lower()
+
+    # JSON3 (YouTube) or Bilibili subtitle JSON
+    if suffix in (".json3", ".json") or raw_text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(raw_text)
+            # Bilibili subtitle format: {"body": [{"from": 0.4, "to": 2.1, "content": "..."}]}
+            if isinstance(obj.get("body"), list):
+                cues = [
+                    {
+                        "start": float(item.get("from") or 0),
+                        "end": float(item.get("to") or 0),
+                        "text": item.get("content") or "",
+                    }
+                    for item in obj["body"]
+                ]
+                return deduplicate_and_compact_cues(cues)
+
+            # YouTube json3 format: {"events": [{"tStartMs": 120, "dDurationMs": 2000, "segs": [{"utf8": "..."}]}]}
+            if isinstance(obj.get("events"), list):
+                cues = []
+                for ev in obj["events"]:
+                    segs = ev.get("segs")
+                    if not segs:
+                        continue
+                    txt = "".join(s.get("utf8") or "" for s in segs).replace("\n", " ").strip()
+                    if not txt:
+                        continue
+                    st = float(ev.get("tStartMs") or 0) / 1000.0
+                    dur = float(ev.get("dDurationMs") or 2000) / 1000.0
+                    cues.append({"start": st, "end": st + dur, "text": txt})
+                return deduplicate_and_compact_cues(cues)
+        except Exception as exc:
+            logger.debug("JSON subtitle parse fallback on %s: %s", path.name, exc)
+
+    # VTT / SRT parser
+    cues = []
+    lines = raw_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        m = _VTT_TIME_RE.search(lines[idx])
+        if not m:
+            idx += 1
+            continue
+        st = _parse_vtt_or_srt_time(m.group(1))
+        et = _parse_vtt_or_srt_time(m.group(2))
+        idx += 1
+        text_lines: list[str] = []
+        while idx < len(lines) and lines[idx].strip() != "" and not _VTT_TIME_RE.search(lines[idx]):
+            line_str = lines[idx].strip()
+            if not line_str.isdigit():
+                text_lines.append(line_str)
+            idx += 1
+        joined = " ".join(text_lines).strip()
+        if joined:
+            cues.append({"start": st, "end": et, "text": joined})
+    return deduplicate_and_compact_cues(cues)
+
+
+def _expand_lang_prefs(preferred_langs: str) -> list[str]:
+    tokens = [t.strip() for t in (preferred_langs or "zh,en").split(",") if t.strip()]
+    expanded: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low.startswith("zh"):
+            expanded.extend(["zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "zh-HK", "ai-zh"])
+        elif low.startswith("en"):
+            expanded.extend(["en", "en-US", "en-GB", "ai-en"])
+        else:
+            expanded.append(tok)
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for lang in expanded:
+        if lang not in seen:
+            seen.add(lang)
+            out.append(lang)
+    return out
+
+
+def _try_youtube_transcript_api(
+    video_id: str, lang_prefs: list[str]
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Tier 1: Fast native YouTube Transcript API extraction."""
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+    except ImportError:
+        return [], "", ""
+
+    try:
+        ytt = YouTubeTranscriptApi()
+        t_list = ytt.list(video_id)
+        chosen = None
+        source_kind = "youtube_manual"
+
+        try:
+            chosen = t_list.find_manually_created_transcript(lang_prefs)
+            source_kind = "youtube_manual"
+        except Exception:
+            try:
+                chosen = t_list.find_generated_transcript(lang_prefs)
+                source_kind = "youtube_auto"
+            except Exception:
+                # Pick first available manual or generated transcript in original language
+                all_tracks = list(t_list)
+                manual_tracks = [t for t in all_tracks if not getattr(t, "is_generated", False)]
+                if manual_tracks:
+                    chosen = manual_tracks[0]
+                    source_kind = "youtube_manual"
+                elif all_tracks:
+                    chosen = all_tracks[0]
+                    source_kind = "youtube_auto"
+
+        if chosen is None:
+            return [], "", ""
+
+        fetched = chosen.fetch()
+        raw_cues: list[dict[str, Any]] = []
+        for item in fetched:
+            if isinstance(item, dict):
+                st = float(item.get("start") or 0)
+                dur = float(item.get("duration") or 2.0)
+                txt = item.get("text") or ""
+            else:
+                st = float(getattr(item, "start", 0) or 0)
+                dur = float(getattr(item, "duration", 2.0) or 2.0)
+                txt = getattr(item, "text", "") or ""
+            raw_cues.append({"start": st, "end": st + dur, "text": txt})
+
+        cues = deduplicate_and_compact_cues(raw_cues)
+        lang_code = getattr(chosen, "language_code", "unknown")
+        return cues, source_kind, lang_code
+    except Exception as exc:
+        logger.debug("YouTubeTranscriptApi lookup skipped for %s: %s", video_id, exc)
+        return [], "", ""
+
+
+def _try_bilibili_subtitles(
+    metadata: dict[str, Any], lang_prefs: list[str]
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Tier 2: Direct Bilibili CC / AI JSON subtitle download."""
+    subs = metadata.get("_bilibili_subtitles") or []
+    if not subs:
+        return [], "", ""
+
+    chosen = None
+    for pref in lang_prefs:
+        for s in subs:
+            if (s.get("lang") or "").lower() == pref.lower():
+                chosen = s
+                break
+        if chosen:
+            break
+    if not chosen:
+        chosen = subs[0]
+
+    sub_url = chosen.get("url") or ""
+    if not sub_url:
+        return [], "", ""
+
+    try:
+        with httpx.Client(headers=DEFAULT_HEADERS, follow_redirects=True, timeout=12.0) as client:
+            resp = client.get(sub_url)
+            obj = resp.json()
+            cues = [
+                {
+                    "start": float(item.get("from") or 0),
+                    "end": float(item.get("to") or 0),
+                    "text": item.get("content") or "",
+                }
+                for item in (obj.get("body") or [])
+            ]
+            compacted = deduplicate_and_compact_cues(cues)
+            kind = "bilibili_ai_cc" if chosen.get("is_ai") else "bilibili_cc"
+            return compacted, kind, chosen.get("lang") or "zh"
+    except Exception as exc:
+        logger.warning("Bilibili subtitle download failed: %s", exc)
+        return [], "", ""
+
+
+def _try_ytdlp_subtitles(
+    target: ResolvedVideoTarget,
+    lang_prefs: list[str],
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Tier 3: Universal yt-dlp subtitle extraction across YouTube, Bilibili, and other sites."""
+    with tempfile.TemporaryDirectory(prefix="vr_subs_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        base_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": lang_prefs + ["all"],
+            "subtitlesformat": "json3/vtt/srt/best",
+            "noplaylist": True,
+            "outtmpl": str(tmp_path / "sub.%(ext)s"),
+            "logger": StderrYtdlpLogger(),
+        }
+        opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([target.canonical_url])
+        except Exception as exc:
+            if cookies_from_browser:
+                logger.warning("yt-dlp subtitle with browser cookies failed (%s), retrying plain...", exc)
+                try:
+                    with yt_dlp.YoutubeDL(base_opts) as ydl:
+                        ydl.download([target.canonical_url])
+                except Exception as inner_exc:
+                    logger.debug("yt-dlp subtitle fallback failed: %s", inner_exc)
+                    return [], "", ""
+            else:
+                logger.debug("yt-dlp subtitle extraction skipped: %s", exc)
+                return [], "", ""
+
+        sub_files = [
+            p
+            for p in tmp_path.iterdir()
+            if p.is_file() and p.suffix.lower() in (".json3", ".json", ".vtt", ".srt")
+        ]
+        if not sub_files:
+            return [], "", ""
+
+        # Rank subtitle files by preferred language order and format (json3 > vtt > srt)
+        def _rank_file(p: Path) -> tuple[int, int]:
+            name_low = p.name.lower()
+            lang_rank = 999
+            for idx, pref in enumerate(lang_prefs):
+                if f".{pref.lower()}." in name_low:
+                    lang_rank = idx
+                    break
+            ext_rank = {".json3": 0, ".json": 1, ".vtt": 2, ".srt": 3}.get(p.suffix.lower(), 9)
+            return (lang_rank, ext_rank)
+
+        sub_files.sort(key=_rank_file)
+        best_file = sub_files[0]
+        cues = parse_subtitle_file(best_file)
+        parts = best_file.name.split(".")
+        detected_lang = parts[1] if len(parts) >= 3 else "unknown"
+        return cues, "ytdlp_subtitle", detected_lang
+
+
+def _transcribe_with_local_whisper(
+    target: ResolvedVideoTarget,
+    media_cache_dir: Path,
+    whisper_model: str = "base",
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Tier 4: Downloads lightweight audio and transcribes full speech offline via faster-whisper."""
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        logger.warning("faster-whisper is not installed; skipping offline ASR fallback.")
+        return [], "", ""
+
+    media_cache_dir.mkdir(parents=True, exist_ok=True)
+    existing_audio = list(media_cache_dir.glob("audio.*"))
+    audio_path: Path | None = existing_audio[0] if existing_audio else None
+
+    if audio_path is None or audio_path.stat().st_size == 0:
+        base_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "format": "bestaudio[abr<=96]/bestaudio/worst",
+            "noplaylist": True,
+            "outtmpl": str(media_cache_dir / "audio.%(ext)s"),
+            "logger": StderrYtdlpLogger(),
+        }
+        opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([target.canonical_url])
+        except Exception as exc:
+            if cookies_from_browser:
+                with yt_dlp.YoutubeDL(base_opts) as ydl:
+                    ydl.download([target.canonical_url])
+            else:
+                raise exc
+        downloaded = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part")]
+        if not downloaded:
+            return [], "", ""
+        audio_path = downloaded[0]
+
+    logger.info("Running offline faster-whisper (%s) on %s ...", whisper_model, audio_path.name)
+    model = WhisperModel(whisper_model or "base", device="auto", compute_type="int8")
+    segments_iter, info = model.transcribe(
+        str(audio_path),
+        beam_size=3,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500},
+    )
+    raw_cues: list[dict[str, Any]] = []
+    for seg in segments_iter:
+        txt = (seg.text or "").strip()
+        if txt:
+            raw_cues.append({"start": round(seg.start, 2), "end": round(seg.end, 2), "text": txt})
+
+    cues = deduplicate_and_compact_cues(raw_cues)
+    lang = getattr(info, "language", "auto") or "auto"
+    return cues, f"faster_whisper_{whisper_model}", lang
+
+
+def extract_full_transcript(
+    target: ResolvedVideoTarget,
+    metadata: dict[str, Any],
+    media_cache_dir: Path,
+    preferred_langs: str = "zh,en",
+    enable_asr_fallback: bool = True,
+    whisper_model: str = "base",
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> dict[str, Any]:
+    """Extracts 100% full-video timestamped transcript using 4-tier cascade."""
+    lang_prefs = _expand_lang_prefs(preferred_langs)
+
+    cues: list[dict[str, Any]] = []
+    source = ""
+    lang = ""
+
+    # Tier 1: YouTube Transcript API
+    if target.platform == "youtube":
+        cues, source, lang = _try_youtube_transcript_api(target.video_id, lang_prefs)
+
+    # Tier 2: Bilibili CC / AI JSON API
+    if not cues and target.platform == "bilibili":
+        cues, source, lang = _try_bilibili_subtitles(metadata, lang_prefs)
+
+    # Tier 3: yt-dlp subtitle tracks
+    if not cues:
+        cues, source, lang = _try_ytdlp_subtitles(
+            target, lang_prefs, cookies_from_browser=cookies_from_browser, cookie_file=cookie_file
+        )
+
+    # Tier 4: Offline Whisper ASR fallback for videos with NO subtitles
+    if not cues and enable_asr_fallback:
+        try:
+            cues, source, lang = _transcribe_with_local_whisper(
+                target,
+                media_cache_dir=media_cache_dir,
+                whisper_model=whisper_model,
+                cookies_from_browser=cookies_from_browser,
+                cookie_file=cookie_file,
+            )
+        except Exception as exc:
+            logger.error("Whisper ASR fallback failed: %s", exc)
+
+    total_chars = sum(len(c["text"]) for c in cues)
+    return {
+        "cues": cues,
+        "cue_count": len(cues),
+        "total_chars": total_chars,
+        "source": source or "unavailable",
+        "language": lang or "unknown",
+    }
+
+
+def build_video_segments(
+    target: ResolvedVideoTarget,
+    cues: list[dict[str, Any]],
+    chapters: list[dict[str, Any]],
+    total_duration: float,
+    keyframes: list[dict[str, Any]] | None = None,
+    window_sec: float = 480.0,
+    max_chapter_sec: float = 720.0,
+) -> list[dict[str, Any]]:
+    """Partitions the full video timeline into lossless, chronological study segments."""
+    if total_duration <= 0 and cues:
+        total_duration = max(c["end"] for c in cues)
+    if total_duration <= 0:
+        total_duration = window_sec
+
+    # Build time windows from chapters (splitting overly long chapters > 12 min) or uniform 8-min windows
+    raw_windows: list[tuple[float, float, str]] = []
+    if chapters:
+        for ch in chapters:
+            st = float(ch["start_time"])
+            et = float(ch["end_time"])
+            title = ch["title"]
+            span = et - st
+            if span > max_chapter_sec:
+                parts_cnt = int(span // window_sec) + 1
+                step = span / parts_cnt
+                for p_idx in range(parts_cnt):
+                    p_st = st + p_idx * step
+                    p_et = st + (p_idx + 1) * step if p_idx + 1 < parts_cnt else et
+                    raw_windows.append((p_st, p_et, f"{title} (Part {p_idx + 1}/{parts_cnt})"))
+            else:
+                raw_windows.append((st, et, title))
+    else:
+        cursor = 0.0
+        idx = 1
+        while cursor < total_duration:
+            nxt = min(total_duration, cursor + window_sec)
+            # Avoid leaving a tiny < 60s tail segment
+            if total_duration - nxt < 60.0:
+                nxt = total_duration
+            raw_windows.append(
+                (cursor, nxt, f"第 {idx} 段 ({format_timestamp(cursor)} - {format_timestamp(nxt)})")
+            )
+            cursor = nxt
+            idx += 1
+
+    keyframes = keyframes or []
+    segments: list[dict[str, Any]] = []
+    for seg_idx, (st, et, title) in enumerate(raw_windows, start=1):
+        is_last = seg_idx == len(raw_windows)
+        seg_cues = [
+            c
+            for c in cues
+            if (c["start"] >= st and (c["start"] < et or (is_last and c["start"] <= et + 5.0)))
+        ]
+        # Catch cues slightly before first chapter marker (e.g., cold open at 0.0s before 00:05 chapter)
+        if seg_idx == 1 and st > 0:
+            early = [c for c in cues if c["start"] < st]
+            seg_cues = early + seg_cues
+
+        seg_frames = [
+            kf
+            for kf in keyframes
+            if (kf["timestamp"] >= st - 1.0 and (kf["timestamp"] < et + 1.0 or is_last))
+        ]
+        lines = [f"[{format_timestamp(c['start'])}] {c['text']}" for c in seg_cues]
+        full_text = "\n".join(lines)
+        segments.append(
+            {
+                "segment_index": seg_idx,
+                "title": title,
+                "start_time": round(st, 2),
+                "end_time": round(et, 2),
+                "start_label": format_timestamp(st),
+                "end_label": format_timestamp(et),
+                "deep_link": build_timestamp_url(target, st),
+                "cue_count": len(seg_cues),
+                "char_count": len(full_text),
+                "transcript": full_text,
+                "keyframes": seg_frames,
+            }
+        )
+    return segments

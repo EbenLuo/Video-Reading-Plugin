@@ -1,0 +1,21 @@
+{
+  "name": "video-reading-plugin",
+  "displayName": "Video Reading & Knowledge Synthesis",
+  "description": "独立检索并深度研读 YouTube 与 Bilibili 完整视频：支持搜索发现、多P与章节解析、全量字幕与离线语音转写、关键画面智能抽帧与故事板拼图，以及跨视频知识复盘整合。",
+  "version": "1.0.0",
+  "author": {
+    "name": "EbenLuo",
+    "url": "https://github.com/EbenLuo"
+  },
+  "homepage": "https://github.com/EbenLuo/Video-Reading-Plugin",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EbenLuo/Video-Reading-Plugin.git"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "在 Bilibili 或 YouTube 搜索关于 Transformer 原理的高赞教程，完整阅读全片并做深度知识复盘",
+    "完整精读这个视频的全部章节与 PPT 关键画面，输出带时间戳跳转的结构化笔记与费曼自测题",
+    "整合我知识库中已学习的多个视频笔记，提炼跨视频知识体系与核心差异对比"
+  ]
+}
