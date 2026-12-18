@@ -108,6 +108,41 @@ def _resolve_cookie_file(cookie_file: str = "") -> str:
     return explicit if explicit else _load_default_cookie_file()
 
 
+def _format_metadata_access_error(action_title: str, target: Any, exc: Exception) -> str:
+    """Formats platform auth/anti-bot or network errors into crisp actionable Markdown instead of crashing MCP."""
+    err_str = str(exc)
+    low = err_str.lower()
+    cfg_path = get_data_dir() / "config.json"
+    is_gate = any(
+        tok in low
+        for tok in ("sign in", "not a bot", "confirm you", "login", "cookies", "412", "captcha", "verify")
+    )
+    if is_gate:
+        bili_tip = (
+            "\n  - 若暂不配置 YouTube Cookie，也可先调用 `search_videos(..., platform=\"bilibili\")` 检索 Bilibili 同主题/搬运资源。"
+            if getattr(target, "platform", "") == "youtube"
+            else ""
+        )
+        hint = (
+            "检测到平台在当前网络出口触发了登录/反机器人校验（常见于代理或共享 IP 匿名访问 YouTube）。"
+            "本插件严格遵守平台规范，**不会绕过**任何验证；如确需访问该视频，请采用平台支持的本人登录态方案：\n"
+            f"  - 在本机浏览器正常登录 YouTube 后，导出 Netscape 格式 `cookies.txt`，通过参数 `cookie_file` 传入，或写入 `{cfg_path}`（内容示例：`{{\"cookie_file\": \"D:/path/to/cookies.txt\"}}`）持久化生效；\n"
+            "  - 或传入 `cookies_from_browser=\"firefox\"`（Windows 下 Chrome/Edge 运行时常锁住 Cookie 数据库，优先推荐导出 `cookies.txt`）。"
+            f"{bili_tip}"
+        )
+    elif any(tok in low for tok in ("timed out", "timeout", "connection", "proxy", "getaddrinfo", "ssl")):
+        hint = "网络连接超时或代理握手失败，请检查当前网络/代理连通性后重试。"
+    else:
+        hint = "请检查视频链接/ID 是否有效、视频是否为私密或地区受限，或稍后重试。"
+
+    return (
+        f"# {action_title}未能完成：`{target.canonical_url}`\n"
+        f"- **平台**: `{target.platform}`  |  **缓存标识 (`video_key`)**: `{target.video_key}`\n"
+        f"- **错误详情**: {err_str}\n"
+        f"- **处理建议**: {hint}"
+    )
+
+
 @mcp.tool()
 def search_videos(
     query: str,
@@ -176,11 +211,15 @@ def get_video_overview(
     """
     target = resolve_video_target(url_or_id, part=part)
     effective_cookie_file = _resolve_cookie_file(cookie_file)
-    meta = fetch_video_metadata(
-        target,
-        cookies_from_browser=cookies_from_browser,
-        cookie_file=effective_cookie_file,
-    )
+    try:
+        meta = fetch_video_metadata(
+            target,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=effective_cookie_file,
+        )
+    except Exception as exc:
+        logger.warning("get_video_overview failed for %s: %s", target.canonical_url, exc)
+        return _format_metadata_access_error("视频概览获取", target, exc)
 
     lines = [
         f"# 视频概览：{meta.get('title')}",
@@ -285,14 +324,7 @@ def prepare_full_video(
                 meta_warning = f"实时元数据拉取受限（{meta_exc}），已自动复用本地缓存元数据继续离线处理。"
                 logger.warning(meta_warning)
             else:
-                err_str = str(meta_exc)
-                hint = (
-                    "检测到平台触发登录/反机器人校验，请勿绕过验证；如确需访问该视频，请在本机浏览器登录后通过 "
-                    "`cookie_file`（导出的 cookies.txt）或 `cookies_from_browser` 传入你本人的会话凭证。"
-                    if ("bot" in err_str.lower() or "sign in" in err_str.lower() or "412" in err_str)
-                    else "请检查网络连接、视频链接是否有效，或稍后重试。"
-                )
-                return f"# 视频预处理未能完成：`{target.canonical_url}`\n- **错误详情**: {err_str}\n- **处理建议**: {hint}"
+                return _format_metadata_access_error("视频预处理", target, meta_exc)
         transcript_data = extract_full_transcript(
             target,
             metadata=meta,

@@ -36,7 +36,7 @@ import video_reader_mcp
 def test_manifests() -> None:
     plugin_manifest = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_manifest["name"] == "video-reading-plugin"
-    assert plugin_manifest["version"] == "1.3.1"
+    assert plugin_manifest["version"] == "1.3.2"
     assert (ROOT_DIR / plugin_manifest["logo"]).exists()
 
     mcp_manifest = json.loads((ROOT_DIR / "mcp_config.json").read_text(encoding="utf-8"))
@@ -98,10 +98,13 @@ Transformer 架构精讲。今天我们推导自注意力公式。
     assert len(split_cues) >= 3
     assert all((c["end"] - c["start"]) <= 12.0 for c in split_cues)
 
-    # Test adaptive Whisper model selection (including English-only title under default "zh,en"!)
+    # Test adaptive Whisper model selection (pure English vs CJK/Japanese/Korean/French multilingual guard!)
     assert choose_adaptive_whisper_model("auto", "en,zh", 900.0, "12 Principles of Animation") == "base.en"
     assert choose_adaptive_whisper_model("auto", "zh,en", 900.0, "12 Principles of Animation") == "base.en"
     assert choose_adaptive_whisper_model("auto", "zh,en", 220.0, "人物侧面跳跃示范") == "small"
+    assert choose_adaptive_whisper_model("auto", "zh,en", 220.0, "Blender アニメーション入門") == "small"
+    assert choose_adaptive_whisper_model("auto", "zh,en", 220.0, "Python 튜토리얼 기초") == "small"
+    assert choose_adaptive_whisper_model("auto", "zh,en", 220.0, "Introduction à l'animation 3D") == "small"
     assert choose_adaptive_whisper_model("auto", "zh,en", 1500.0, "长视频动画精讲") == "base"
     assert choose_adaptive_whisper_model("tiny", "zh,en", 220.0, "手动覆盖") == "tiny"
 
@@ -238,6 +241,24 @@ flowchart LR
     assert any("仅 1 道" in w for w in spoof_warnings), f"Expected spoof detection: {spoof_warnings}"
 
 
+def test_overview_graceful_error_handling() -> None:
+    """Ensures get_video_overview returns structured diagnostic Markdown instead of crashing MCP on YouTube bot gate."""
+    orig_fetch = video_reader_mcp.fetch_video_metadata
+
+    def _mock_bot_gate(*_args, **_kwargs):
+        raise RuntimeError("ERROR: [youtube] uDqjIdI4bF4: Sign in to confirm you're not a bot.")
+
+    try:
+        video_reader_mcp.fetch_video_metadata = _mock_bot_gate
+        out = video_reader_mcp.get_video_overview("https://www.youtube.com/watch?v=uDqjIdI4bF4")
+        assert "视频概览获取未能完成" in out
+        assert "不会绕过" in out
+        assert "cookie_file" in out
+        assert "config.json" in out
+    finally:
+        video_reader_mcp.fetch_video_metadata = orig_fetch
+
+
 def test_mcp_stdio_handshake() -> None:
     import anyio
     from mcp import ClientSession, StdioServerParameters, stdio_client
@@ -275,5 +296,6 @@ if __name__ == "__main__":
     test_subtitle_dedup_and_long_whisper_split()
     test_dark_ide_tiled_detection_and_sprite_slicing()
     test_knowledge_vault_history_and_cjk_search()
+    test_overview_graceful_error_handling()
     test_mcp_stdio_handshake()
     print("ALL_V1_3_PLUGIN_TESTS_PASSED")

@@ -471,11 +471,14 @@ def split_long_asr_segment(
 
 
 def _looks_english_only(text: str) -> bool:
-    """Returns True when text has Latin words and zero CJK characters."""
+    """Returns True only when text contains ASCII English words and zero non-ASCII script/accented letters."""
     s = (text or "").strip()
     if not s:
         return False
-    return (not re.search(r"[\u4e00-\u9fff]", s)) and bool(re.search(r"[A-Za-z]{3,}", s))
+    # Exclude CJK, Kana, Hangul, Cyrillic, Arabic, and accented European Latin letters (é/ü/ñ/à...)
+    if any(ord(ch) > 127 and ch.isalpha() for ch in s):
+        return False
+    return bool(re.search(r"[A-Za-z]{3,}", s))
 
 
 def choose_adaptive_whisper_model(

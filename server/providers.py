@@ -72,6 +72,8 @@ def search_youtube(query: str, max_results: int = 6) -> list[dict[str, Any]]:
         "noprogress": True,
         "extract_flat": True,
         "skip_download": True,
+        "socket_timeout": 15,
+        "retries": 2,
         "logger": StderrYtdlpLogger(),
     }
     results: list[dict[str, Any]] = []
@@ -161,6 +163,8 @@ def search_bilibili(query: str, max_results: int = 6) -> list[dict[str, Any]]:
         "noprogress": True,
         "extract_flat": True,
         "skip_download": True,
+        "socket_timeout": 15,
+        "retries": 2,
         "logger": StderrYtdlpLogger(),
     }
     try:
@@ -445,6 +449,8 @@ def fetch_video_metadata(
         "noprogress": True,
         "skip_download": True,
         "noplaylist": True,
+        "socket_timeout": 15,
+        "retries": 2,
         "logger": StderrYtdlpLogger(),
     }
     opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
@@ -456,8 +462,13 @@ def fetch_video_metadata(
     except Exception as exc:
         if cookies_from_browser:
             logger.warning("Cookie extraction failed (%s), retrying without browser cookies...", exc)
-            with yt_dlp.YoutubeDL(base_opts) as ydl:
-                info = ydl.extract_info(target.canonical_url, download=False)
+            try:
+                with yt_dlp.YoutubeDL(base_opts) as ydl:
+                    info = ydl.extract_info(target.canonical_url, download=False)
+            except Exception as retry_exc:
+                raise RuntimeError(
+                    f"{retry_exc} (浏览器 Cookie 读取亦失败: {exc})"
+                ) from retry_exc
         else:
             raise
 
