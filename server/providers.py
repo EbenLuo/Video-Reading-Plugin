@@ -366,13 +366,13 @@ def download_bilibili_public_stream(
                 return None
             dash = (p_resp.get("data") or {}).get("dash") or {}
 
-            stream_url = ""
+            candidate_urls: list[str] = []
             if kind == "audio":
                 audios = dash.get("audio") or []
                 if not audios:
                     return None
                 audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
-                stream_url = audios[0].get("baseUrl") or audios[0].get("base_url") or ""
+                chosen = audios[0]
                 out_path = out_dir / "audio.m4s"
             else:
                 videos = dash.get("video") or []
@@ -383,22 +383,43 @@ def download_bilibili_public_stream(
                 avc_fit = [v for v in fit if "avc" in str(v.get("codecs") or "").lower()]
                 pool = avc_fit or fit
                 pool.sort(key=lambda v: (int(v.get("height") or 0), int(v.get("bandwidth") or 0)), reverse=True)
-                stream_url = pool[0].get("baseUrl") or pool[0].get("base_url") or ""
+                chosen = pool[0]
                 out_path = out_dir / f"video_{max_height}p.m4s"
 
-            if not stream_url:
+            for key in ("baseUrl", "base_url"):
+                if chosen.get(key):
+                    candidate_urls.append(str(chosen[key]))
+            for bkey in ("backupUrl", "backup_url"):
+                for bu in (chosen.get(bkey) or []):
+                    if bu and str(bu) not in candidate_urls:
+                        candidate_urls.append(str(bu))
+
+            if not candidate_urls:
                 return None
+
+            # Use a fresh cookie-free CDN client with Range header (Bilibili CDN rejects cross-domain cookies)
+            cdn_headers = {
+                "User-Agent": DEFAULT_HEADERS["User-Agent"],
+                "Referer": "https://www.bilibili.com/",
+                "Range": "bytes=0-",
+            }
             tmp_path = out_path.with_suffix(".part")
-            with client.stream("GET", stream_url) as r:
-                if r.status_code not in (200, 206):
-                    return None
-                with tmp_path.open("wb") as f:
-                    for chunk in r.iter_bytes(chunk_size=131072):
-                        if chunk:
-                            f.write(chunk)
-            if tmp_path.exists() and tmp_path.stat().st_size > 0:
-                tmp_path.replace(out_path)
-                return out_path
+            with httpx.Client(headers=cdn_headers, follow_redirects=True, timeout=httpx.Timeout(20.0, read=60.0)) as cdn:
+                for stream_url in candidate_urls:
+                    try:
+                        with cdn.stream("GET", stream_url) as r:
+                            if r.status_code not in (200, 206):
+                                continue
+                            with tmp_path.open("wb") as f:
+                                for chunk in r.iter_bytes(chunk_size=131072):
+                                    if chunk:
+                                        f.write(chunk)
+                        if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                            tmp_path.replace(out_path)
+                            return out_path
+                    except Exception as cdn_exc:
+                        logger.debug("Bilibili CDN mirror skipped (%s): %s", stream_url[:48], cdn_exc)
+                        tmp_path.unlink(missing_ok=True)
     except Exception as exc:
         logger.warning("Bilibili direct public stream (%s) fallback failed: %s", kind, exc)
     return None
