@@ -470,10 +470,32 @@ def split_long_asr_segment(
     return out
 
 
+def choose_adaptive_whisper_model(
+    requested_model: str,
+    preferred_langs: str,
+    duration_sec: float,
+    title: str = "",
+) -> str:
+    """Selects optimal Whisper model when `requested_model == 'auto'` based on language and duration."""
+    req = (requested_model or "auto").strip().lower()
+    if req and req != "auto":
+        return req
+
+    has_cjk_title = bool(re.search(r"[\u4e00-\u9fff]", title or ""))
+    pref_first = (preferred_langs or "zh,en").split(",")[0].strip().lower()
+    if pref_first.startswith("en") and not has_cjk_title:
+        return "base.en"
+    if 0 < duration_sec <= 600:
+        return "small"
+    return "base"
+
+
 def _transcribe_with_local_whisper(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
-    whisper_model: str = "base",
+    whisper_model: str = "auto",
+    preferred_langs: str = "zh,en",
+    duration_sec: float = 0.0,
     context_hint: str = "",
     cookies_from_browser: str = "",
     cookie_file: str = "",
@@ -523,7 +545,10 @@ def _transcribe_with_local_whisper(
             return [], "", ""
         audio_path = downloaded[0]
 
-    logger.info("Running offline faster-whisper (%s) on %s ...", whisper_model, audio_path.name)
+    selected_model = choose_adaptive_whisper_model(
+        whisper_model, preferred_langs=preferred_langs, duration_sec=duration_sec, title=context_hint
+    )
+    logger.info("Running offline faster-whisper (%s) on %s ...", selected_model, audio_path.name)
     audio_input: Any
     try:
         audio_input = _decode_audio_to_16k_mono(audio_path)
@@ -534,22 +559,43 @@ def _transcribe_with_local_whisper(
     import os
 
     cpu_threads = min(16, max(4, os.cpu_count() or 4))
-    # Prefer fast int8 CPU execution by default to avoid CUDA/cuDNN hangs on desktop GPUs
-    # (users can opt into CUDA explicitly via VIDEO_READER_WHISPER_DEVICE=cuda).
     whisper_device = os.environ.get("VIDEO_READER_WHISPER_DEVICE", "cpu").strip() or "cpu"
     compute_type = "float16" if whisper_device == "cuda" else "int8"
-    model = WhisperModel(
-        whisper_model or "base",
-        device=whisper_device,
-        compute_type=compute_type,
-        cpu_threads=cpu_threads,
-    )
+
+    try:
+        model = WhisperModel(
+            selected_model,
+            device=whisper_device,
+            compute_type=compute_type,
+            cpu_threads=cpu_threads,
+        )
+    except Exception as load_exc:
+        if selected_model != "base":
+            logger.warning("Failed to load Whisper model '%s' (%s), falling back to 'base'.", selected_model, load_exc)
+            selected_model = "base"
+            model = WhisperModel("base", device=whisper_device, compute_type=compute_type, cpu_threads=cpu_threads)
+        else:
+            raise
+
     hint_snippet = f" 视频主题与术语参考：{context_hint[:200]}。" if context_hint else ""
+    pref_first = (preferred_langs or "zh,en").split(",")[0].strip().lower()
+    if selected_model.endswith(".en"):
+        init_prompt = (
+            f"Technical tutorial and educational presentation with accurate domain terminology. "
+            f"Topic: {context_hint[:180]}"
+        )
+    elif pref_first.startswith("zh"):
+        init_prompt = (
+            f"以下是标准普通话简体中文教学视频，请全程使用简体中文和规范中文标点符号，并准确保留英文专业术语与代码符号。{hint_snippet}"
+        )
+    else:
+        init_prompt = f"以下是技术教程与公开课内容，请使用规范标点并准确保留专业术语。{hint_snippet}"
+
     transcribe_kwargs: dict[str, Any] = {
         "beam_size": 2,
         "condition_on_previous_text": False,
         "word_timestamps": True,
-        "initial_prompt": f"以下是普通话简体中文或英文的技术教程、公开课与知识讲解内容，请准确保留英文专业术语、代码符号与缩写。{hint_snippet}",
+        "initial_prompt": init_prompt,
     }
     try:
         segments_iter, info = model.transcribe(
@@ -578,7 +624,7 @@ def _transcribe_with_local_whisper(
 
     cues = deduplicate_and_compact_cues(raw_cues)
     lang = getattr(info, "language", "auto") or "auto"
-    return cues, f"faster_whisper_{whisper_model}", lang
+    return cues, f"faster_whisper_{selected_model}", lang
 
 
 def extract_full_transcript(
@@ -587,7 +633,7 @@ def extract_full_transcript(
     media_cache_dir: Path,
     preferred_langs: str = "zh,en",
     enable_asr_fallback: bool = True,
-    whisper_model: str = "base",
+    whisper_model: str = "auto",
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> dict[str, Any]:
@@ -621,6 +667,8 @@ def extract_full_transcript(
                 target,
                 media_cache_dir=media_cache_dir,
                 whisper_model=whisper_model,
+                preferred_langs=preferred_langs,
+                duration_sec=float(metadata.get("duration_sec") or 0),
                 context_hint=full_hint,
                 cookies_from_browser=cookies_from_browser,
                 cookie_file=cookie_file,

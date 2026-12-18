@@ -48,8 +48,9 @@ description: >-
    - 若分段数较多，按序调用 `read_video_segment(video_key, start_segment=1, end_segment=3)`、`(4, 6)`……直至读完第 `N` 段。
    - **超长公开课（如 > 60 分钟或多P连读）加速技巧**：在读完目录与故事板后，也可使用 `invoke_subagent` 并行派发多个分析子智能体分别精读不同分段区间并汇报详细知识点与时间戳，再由你统一交叉核对与整合。
 
-3. **第三步：视觉放大镜精读关键帧**：
-   - 当故事板中某张幻灯片字号较小，或逐字稿讲到“看这里的代码/公式/曲线”时，调用 `extract_video_frames(url_or_id, timestamps="MM:SS, MM:SS")` 或 `read_video_segment(video_key, start_segment=..., zoom_timestamps="MM:SS, MM:SS")`（也支持区间 `"120-140:5"`），随后用 `read_file` 查看 1080p 原画帧，把屏幕上的公式、代码与图表细节一字不差地提取出来。
+3. **第三步：视觉放大镜精读关键帧（空窗必补拍 + 反例必标注）**：
+   - 当故事板中某张幻灯片字号较小、逐字稿讲到“看这里的代码/公式/曲线”、或核心教学步骤存在 **`> 20 秒` 视觉空窗**（如白底细线手绘、缓慢画完定稿动作）时，必须调用 `read_video_segment(video_key, start_segment=..., zoom_timestamps="MM:SS, MM:SS")`（也支持区间 `"120-140:5"`），随后用 `read_file` 查看 1080p 原画帧，把屏幕上的公式、代码与定稿线稿细节一字不差地提取出来。
+   - **反例必标注原则**：若某张关键帧截取的是讲师演示的错误对比（如反面透视、对称双胞胎姿势、机械线性曲线），笔记中必须显式标注 `（反例）`，并补拍对应的正例时间点作对照，绝不能把反例画面误述为正例。
 
 ---
 
@@ -77,7 +78,22 @@ description: >-
 
 ---
 
-## 阶段五：沉淀归档与持续伴学 (Vault Archiving)
+## 阶段五：沉淀归档与持续伴学 (Vault Archiving & Lint Gate)
 
-1. 完成复盘后，调用 `save_study_note(title=..., video_url=..., markdown_content=..., topic_tags=..., summary=..., video_key=...)` 将结构化笔记存入本地知识库，并向用户提供已保存笔记的本地文件链接。
-2. 告知用户随时可以针对视频任意细节继续追问（可用 `search_in_video` 秒级定位原话，或用 `extract_video_frames` 回看任意秒数画面）。
+1. 完成复盘后，调用 `save_study_note(title=..., video_url=..., markdown_content=..., topic_tags=..., summary=..., video_key=...)` 将结构化笔记存入本地知识库，并检查其自动运行的 **规范门禁（Linter）** 结果：
+   - 确认所有 `[MM:SS](...t=SEC)` 秒数严格一致、包含 Mermaid 架构图、含 **3~5 道带「参考要点」与回看时间戳的费曼自测题**、含「实践行动项（Action Items）」；若触发任何门禁警告，必须修订后重新保存至零警告，并向用户提供本地文件链接。
+2. 告知用户随时可以针对视频任意细节继续追问（可用 `search_in_video` 秒级定位原话，或用 `read_video_segment(..., zoom_timestamps="MM:SS")` 回看任意秒数高清画面）。
+
+---
+
+## 阶段六：学以致用实战落地与反向自审协议 (Applied Mastery & Anti-Self-Deception QA)
+
+当用户要求将视频所学转化为可运行代码、脚本、可视化演示、算法原型或实战交付物时，必须执行以下硬性反向自审清单，杜绝“纸面正确、视觉或物理穿帮”：
+
+1. **严禁循环自证（No Tautological Assertions）与评测作弊**：
+   - 禁止写恒等式断言自欺欺人（例如用 `(1 / sy) * sy == 1` 验证体积守恒，必须改为直接计算渲染多边形的实际几何面积）。
+   - 检索/分类/推理类实战严禁将测试 Query 硬编码进词典或规则来虚报 100% 指标。
+2. **领域特定反向自检（Domain-Specific Inverse QA）**：
+   - **动画 / 图形 / 视觉渲染类**：落脚帧必须用 **2-Bone Analytical IK** 锁死地面落脚点（验证 `foot_skate_err < 1e-5` 杜绝滑步与悬空）；所有生成的 PNG/GIF/对照条必须逐张调用 `read_file` 肉眼巡检，确保无越界裁剪（Staging）、无文字遮挡曲线、无多姿势叠影、关节无反向折断；对比教学（如一拍一 vs 一拍二）必须在产出中真实呈现，不许只在标题声明。
+   - **3D 建模 / 几何节点 / 外部引擎 SDK 类**：离线生成网格时验证面法线外指与非退化拓扑；若本机缺少目标运行时（如无 Blender/Unreal），必须诚实标注为**离线验证草案（Draft）**，并用静态 AST/Stub 或纯数值等价物做可验证测试，绝不假装已在真实引擎跑通。
+   - **系统 / 算法 / RAG 类**：必须做端到端真实样本回归与消融对照（Baseline vs 改进版），如实暴露边界失败样本。

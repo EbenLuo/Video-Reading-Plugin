@@ -210,22 +210,34 @@ def _frame_signature(rgb: np.ndarray) -> tuple[np.ndarray, float]:
     return gray, brightness
 
 
-def compute_visual_diff_metrics(sig_a: np.ndarray, sig_b: np.ndarray) -> tuple[float, float]:
-    """Computes (global_mad, local_top2_tile_mad) on a 4x4 spatial grid.
+def compute_visual_diff_metrics(sig_a: np.ndarray, sig_b: np.ndarray) -> tuple[float, float, float]:
+    """Computes (global_mad, local_top2_tile_mad, local_top2_edge_delta) on a 4x4 spatial grid.
 
-    Global MAD catches slide/scene cuts; local top-2 tile MAD catches localized edits on dark
-    IDEs or 3D software (e.g., Blender Python Console or Geometry Nodes panel changes).
+    - global_mad: catches full-slide / scene cuts
+    - local_top2_tile_mad: catches dark-IDE console / panel edits
+    - local_top2_edge_delta: catches fine-line sketching on whiteboards / Adobe Animate
     """
     diff = np.abs(sig_a - sig_b)
     global_mad = float(np.mean(diff))
-    # Reshape 72x128 -> (4 rows, 18 px, 4 cols, 32 px) and compute per-tile MAD across all 16 tiles
     h, w = diff.shape
     th, tw = max(1, h // 4), max(1, w // 4)
     cropped = diff[: th * 4, : tw * 4]
     tiles = cropped.reshape(4, th, 4, tw).mean(axis=(1, 3)).ravel()
-    top2 = np.sort(tiles)[-2:]
-    local_top2_mad = float(np.mean(top2))
-    return global_mad, local_top2_mad
+    local_top2_mad = float(np.mean(np.sort(tiles)[-2:]))
+
+    # Sobel edge magnitude delta catches thin strokes drawn on white/uniform canvas
+    gx_a = cv2.Sobel(sig_a, cv2.CV_32F, 1, 0, ksize=3)
+    gy_a = cv2.Sobel(sig_a, cv2.CV_32F, 0, 1, ksize=3)
+    mag_a = cv2.magnitude(gx_a, gy_a)
+
+    gx_b = cv2.Sobel(sig_b, cv2.CV_32F, 1, 0, ksize=3)
+    gy_b = cv2.Sobel(sig_b, cv2.CV_32F, 0, 1, ksize=3)
+    mag_b = cv2.magnitude(gx_b, gy_b)
+
+    edge_diff = np.abs(mag_a - mag_b)[: th * 4, : tw * 4]
+    edge_tiles = edge_diff.reshape(4, th, 4, tw).mean(axis=(1, 3)).ravel()
+    local_top2_edge = float(np.mean(np.sort(edge_tiles)[-2:]))
+    return global_mad, local_top2_mad, local_top2_edge
 
 
 def build_storyboards(
@@ -262,7 +274,7 @@ def build_storyboards(
         last_lbl = batch[-1]["timestamp_label"]
         header_txt = (
             f"Storyboard #{sheet_idx + 1}  |  Range: {first_lbl} -> {last_lbl}  "
-            f"|  ({len(batch)} Keyframes - Use extract_video_frames to zoom into any timestamp)"
+            f"|  ({len(batch)} Keyframes - Use read_video_segment(zoom_timestamps='MM:SS') to zoom)"
         )
         draw.text((pad, 10), header_txt, fill=(226, 232, 240), font=title_font)
 
@@ -320,18 +332,18 @@ def _select_and_save_keyframes(
             last_kept_ts = ts
             continue
 
-        global_mad, local_top2_mad = compute_visual_diff_metrics(sig, prev_sig)
+        global_mad, local_top2_mad, local_top2_edge = compute_visual_diff_metrics(sig, prev_sig)
         elapsed = ts - last_kept_ts
 
-        # Ignore completely static screens (both global and localized tiles unchanged)
-        is_static = global_mad < 2.0 and local_top2_mad < 6.0
+        # Ignore completely static screens (global, local gray, and fine-stroke edges all unchanged)
+        is_static = global_mad < 1.8 and local_top2_mad < 5.5 and local_top2_edge < 6.0
         if is_static:
             continue
 
-        is_scene_change = (global_mad >= 13.0) or (local_top2_mad >= 20.0)
+        is_scene_change = (global_mad >= 13.0) or (local_top2_mad >= 20.0) or (local_top2_edge >= 22.0)
         keep_anchor = is_anchor and elapsed >= 4.0
         keep_scene = is_scene_change and elapsed >= min_gap
-        keep_interval = (elapsed >= max_gap) and (global_mad >= 3.0 or local_top2_mad >= 9.0)
+        keep_interval = (elapsed >= max_gap) and (global_mad >= 2.8 or local_top2_mad >= 8.0 or local_top2_edge >= 10.0)
 
         if keep_anchor or keep_scene or keep_interval:
             reason = (

@@ -18,16 +18,16 @@
    - **Tier 1**: YouTube 原生人工/自动字幕高速提取（`youtube-transcript-api`）
    - **Tier 2**: Bilibili CC / AI 字幕提取
    - **Tier 3**: `yt-dlp` 全站多格式字幕解析与滚动字幕智能去重
-   - **Tier 4**: **离线 `faster-whisper` 语音转写自动兜底** —— 即使视频没有任何外挂字幕，也能自动提取轻量音频流并在本地完成全片带时间戳转写。
+   - **Tier 4**: **离线 `faster-whisper` 自适应语音转写自动兜底（`whisper_model="auto"`）** —— 英文视频自动选用 `base.en`、10 分钟内中文视频选用 `small`、长视频选用 `base` 并结合强化简体中文提示词，即使无外挂字幕也能在本地完成全片高精度词级时间戳转写。
    - 按章节/时间窗口切分为无损段落（`1..N`），确保数小时公开课也能 **100% 完整精读**。
 
-3. **音画同步多模态阅读（看懂 PPT、屏幕代码与架构图）**
-   - 基于 4×4 分块局部变化检测（适配暗色 IDE / 3D 软件录屏）与全局场景突变检测自动捕捉 PPT 翻页、控制台代码输入与节点图变化，生成带 `[MM:SS]` 角标的关键帧与 **`3x3` 故事板拼图**；当 YouTube 视频流受限时自动无缝回退至 **YouTube 原生公开 Storyboard 雪碧图**，杜绝零帧静默失败。
-   - 配备 **`extract_video_frames` 视觉放大镜**：针对任意指定秒数或区间即时抽取 **1080p 原画帧**（按分辨率隔离缓存），让 AI 看清每一行公式与屏幕代码。
+3. **音画同步多模态阅读（看懂 PPT、暗色 IDE、白底手绘线稿与架构图）**
+   - 基于 **4×4 分块亮度变化 + Sobel 局部线条边缘增量检测**（同时适配暗色 IDE / 3D 软件录屏与白底细线手绘动画示范）以及全局场景突变检测，自动捕捉关键画面并生成带 `[MM:SS]` 角标的高清帧与 **`3x3` 故事板拼图**；支持 Bilibili 公开 DASH 流无 Cookie 镜像回退与 YouTube 公开 Storyboard 雪碧图回退，杜绝零帧静默失败。
+   - 内置 **`read_video_segment(zoom_timestamps=...)` 视觉放大镜**：针对任意指定秒数或区间即时抽取 **1080p 原画帧**（按分辨率隔离缓存），让 AI 看清每一行公式、代码与手绘定稿。
 
-4. **深度知识复盘与跨视频知识库沉淀（Knowledge Vault）**
-   - 内置 `video-deep-learning` 技能与常驻规则，驱动 AI 输出 **逻辑拓扑图（Mermaid）+ 模块化原理解构 + 可点击时间戳溯源 `[MM:SS](url&t=...)` + 费曼自测题**。
-   - 本地持久化知识库（`save_study_note` / `query_study_vault`），支持将同一主题的多个视频笔记交叉对比、缝合为完整知识体系。
+4. **深度知识复盘、确定性规范门禁与跨视频知识库（Knowledge Vault）**
+   - 内置 `video-deep-learning` 技能（含阶段六“学以致用实战落地与反向自审协议”）与常驻规则，驱动 AI 输出 **逻辑拓扑图（Mermaid）+ 模块化原理解构 + 可点击时间戳溯源 `[MM:SS](url&t=...)` + 费曼自测题**。
+   - 本地持久化知识库（`save_study_note` / `query_study_vault`），归档时自动运行 **确定性规范门禁（Linter）**（自动核算每个 `[MM:SS]` 与 `t=SEC` 秒数一致性、Mermaid 图、费曼自测及行动项完整性），支持非破坏性版本历史备份与中文 2-gram 跨视频检索。
 
 ---
 
@@ -37,7 +37,7 @@
 flowchart LR
     A["用户提问 / 主题或链接"] --> B["search_videos & get_video_overview\n双平台检索 / 多P与章节解析"]
     B --> C["prepare_full_video\n四级全量文稿 + 场景变化抽帧"]
-    C --> D["3x3 故事板视觉扫描\n& extract_video_frames 1080p 放大"]
+    C --> D["3x3 故事板视觉扫描\n& zoom_timestamps 1080p 放大"]
     C --> E["read_video_segment 1..N\n100% 零遗漏全片精读"]
     D --> F["video-deep-learning 深度复盘\n知识图谱 + 音画还原 + 费曼自测"]
     E --> F
@@ -83,12 +83,11 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 | :--- | :--- |
 | `search_videos` | 在 Bilibili、YouTube 或双平台同时搜索教程与公开课视频 |
 | `get_video_overview` | 查看视频详情、B站分P合集目录（`pages`）、章节时间轴与可用字幕轨 |
-| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动 Whisper 转写）+ 抽取关键帧与 `3x3` 故事板 |
-| `read_video_segment` | 按段落区间无损读取完整带时间戳逐字稿与关联高清帧路径 |
+| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动自适应 Whisper 转写）+ 边缘/分块智能关键帧与 `3x3` 故事板 |
+| `read_video_segment` | 按段落区间无损读取完整带时间戳逐字稿，并支持 `zoom_timestamps` 即时抽取 1080p 视觉放大帧 |
 | `search_in_video` | 在全片逐字稿中精确定位术语/原话出现的所有时间点与直达链接 |
-| `extract_video_frames` | 【视觉放大镜】对指定时间点或时间段抽取 1080p 高清原画帧以精读代码/公式/图表 |
-| `save_study_note` | 将复盘整合后的结构化学习笔记归档至本地 `Knowledge Vault` |
-| `query_study_vault` | 检索或读取历史视频学习笔记，支持跨视频对比复盘与知识体系整合 |
+| `save_study_note` | 将复盘整合后的结构化学习笔记归档至 `Knowledge Vault`，并自动运行时间戳/结构确定性规范门禁 |
+| `query_study_vault` | 检索或读取历史视频学习笔记，支持中文 2-gram 模糊搜索与跨视频对比复盘 |
 
 ---
 
@@ -106,7 +105,7 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 ## 可选进阶：登录态 Cookie 支持
 
 对于部分需要登录才能下发 B站 AI 字幕或更高清画质的视频，工具支持按需传入：
-- `cookie_file`: 导出的 Netscape 格式 `cookies.txt` 路径（推荐，最稳定）；
+- `cookie_file`: 导出的 Netscape 格式 `cookies.txt` 路径（推荐，最稳定）；也可写入 `${PLUGIN_DATA}/config.json`（`{"cookie_file": "D:/path/to/cookies.txt"}`）持久化生效；
 - `cookies_from_browser`: 浏览器名称（如 `"firefox"`, `"edge"`, `"chrome"`）。
 
 ---

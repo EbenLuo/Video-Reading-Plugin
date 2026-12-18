@@ -21,7 +21,7 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
 
-from knowledge_store import KnowledgeVault
+from knowledge_store import KnowledgeVault, lint_study_note
 from providers import fetch_video_metadata, search_bilibili, search_youtube
 from transcript_engine import build_video_segments, extract_full_transcript
 from utils import (
@@ -88,6 +88,24 @@ def _load_cached_session(video_key: str) -> dict[str, Any] | None:
         return json.loads(sfile.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def _load_default_cookie_file() -> str:
+    """Reads optional persistent cookie_file from `${PLUGIN_DATA}/config.json`."""
+    cfg_path = get_data_dir() / "config.json"
+    if not cfg_path.exists():
+        return ""
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        val = str(cfg.get("cookie_file") or "").strip()
+        return val if val and Path(val).expanduser().exists() else ""
+    except Exception:
+        return ""
+
+
+def _resolve_cookie_file(cookie_file: str = "") -> str:
+    explicit = (cookie_file or "").strip()
+    return explicit if explicit else _load_default_cookie_file()
 
 
 @mcp.tool()
@@ -157,10 +175,11 @@ def get_video_overview(
         cookie_file: 可选，Netscape 格式 cookies.txt 文件路径
     """
     target = resolve_video_target(url_or_id, part=part)
+    effective_cookie_file = _resolve_cookie_file(cookie_file)
     meta = fetch_video_metadata(
         target,
         cookies_from_browser=cookies_from_browser,
-        cookie_file=cookie_file,
+        cookie_file=effective_cookie_file,
     )
 
     lines = [
@@ -213,7 +232,7 @@ def prepare_full_video(
     max_keyframes: int = 30,
     preferred_langs: str = "zh,en",
     enable_asr_fallback: bool = True,
-    whisper_model: str = "base",
+    whisper_model: str = "auto",
     force_refresh: bool = False,
     cookies_from_browser: str = "",
     cookie_file: str = "",
@@ -222,7 +241,8 @@ def prepare_full_video(
 
     完成此步骤后：
     1. 请使用 `read_file` 查看返回的 `storyboards` 故事板图片，直观掌握视频 PPT、代码、架构图和板书；
-    2. 按分段表依次调用 `read_video_segment` 完整阅读全部段落（1..N），确保不遗漏视频任何章节。
+    2. 按分段表依次调用 `read_video_segment` 完整阅读全部段落（1..N），确保不遗漏视频任何章节；
+    3. 如需放大任意秒数的清晰代码/公式/手绘定稿帧，使用 `read_video_segment(..., zoom_timestamps="MM:SS, MM:SS")`。
 
     Args:
         url_or_id: 视频链接、短链、BV 号或 YouTube 视频 ID
@@ -231,12 +251,13 @@ def prepare_full_video(
         max_keyframes: 全片抽取的最大关键帧数量（默认 30，长视频可调至 45~60）
         preferred_langs: 字幕语言优先级，逗号分隔（默认 "zh,en"）
         enable_asr_fallback: 无公开字幕时是否自动下载轻量音频并用本地 faster-whisper 全片转写（默认 True）
-        whisper_model: 离线语音转写模型大小（可选 "tiny", "base", "small", "medium"，默认 "base"）
+        whisper_model: 离线语音转写模型大小（默认 "auto"：英文自动选 base.en、<=10 分钟中文选 small、更长视频选 base；亦可手动指定 "tiny", "base", "small", "medium"）
         force_refresh: 是否忽略已有本地缓存重新提取（默认 False）
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（如 "edge", "chrome"）
-        cookie_file: 可选 Netscape cookies.txt 路径
+        cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json` 中的 `cookie_file`）
     """
     target = resolve_video_target(url_or_id, part=part)
+    effective_cookie_file = _resolve_cookie_file(cookie_file)
     sdir = _session_dir(target.video_key)
     session_file = sdir / "session.json"
 
@@ -256,7 +277,7 @@ def prepare_full_video(
             meta = fetch_video_metadata(
                 target,
                 cookies_from_browser=cookies_from_browser,
-                cookie_file=cookie_file,
+                cookie_file=effective_cookie_file,
             )
         except Exception as meta_exc:
             if existing_cached and existing_cached.get("metadata"):
@@ -280,14 +301,14 @@ def prepare_full_video(
             enable_asr_fallback=enable_asr_fallback,
             whisper_model=whisper_model,
             cookies_from_browser=cookies_from_browser,
-            cookie_file=cookie_file,
+            cookie_file=effective_cookie_file,
         )
         # Never clobber good cached transcript with empty data if live refresh hit a rate/bot gate
         if transcript_data["cue_count"] == 0 and existing_cached and existing_cached.get("cues"):
             transcript_data = {
                 "cues": existing_cached["cues"],
                 "cue_count": existing_cached.get("cue_count", len(existing_cached["cues"])),
-                "total_chars": existing_cached.get("total_chars", 0),
+                "total_chars": existing_cached.get("raw_text_chars", existing_cached.get("total_chars", 0)),
                 "source": f"{existing_cached.get('transcript_source', 'cached')} (preserved_cache)",
                 "language": existing_cached.get("transcript_language", "unknown"),
             }
@@ -305,7 +326,7 @@ def prepare_full_video(
                 chapters=meta.get("chapters") or [],
                 max_keyframes=max(6, min(int(max_keyframes), 90)),
                 cookies_from_browser=cookies_from_browser,
-                cookie_file=cookie_file,
+                cookie_file=effective_cookie_file,
             )
             keyframes = vis.get("keyframes") or []
             storyboards = vis.get("storyboards") or []
@@ -323,6 +344,7 @@ def prepare_full_video(
             total_duration=float(meta.get("duration_sec") or 0),
             keyframes=keyframes,
         )
+        seg_total_chars = sum(int(seg.get("char_count") or 0) for seg in segments)
 
         # Remove internal raw subtitle URLs before persisting
         clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
@@ -338,7 +360,8 @@ def prepare_full_video(
             "transcript_source": transcript_data["source"],
             "transcript_language": transcript_data["language"],
             "cue_count": transcript_data["cue_count"],
-            "total_chars": transcript_data["total_chars"],
+            "total_chars": seg_total_chars,
+            "raw_text_chars": transcript_data["total_chars"],
             "cues": transcript_data["cues"],
             "visual_source": visual_source,
             "visual_error": visual_error,
@@ -453,6 +476,7 @@ def read_video_segment(
                 media_cache_dir=sdir / "media",
                 visual_dir=sdir / "visuals",
                 timestamps=ts_list,
+                cookie_file=_resolve_cookie_file(""),
             )
             if z_frames:
                 out.append(f"\n## 视觉放大镜高清帧（共 {len(z_frames)} 张，请用 `read_file` 查看）")
@@ -565,51 +589,6 @@ def _parse_timestamp_spec(spec: str) -> list[float]:
 
 
 @mcp.tool()
-def extract_video_frames(
-    url_or_id: str,
-    timestamps: str = "",
-    part: int = 1,
-    cookies_from_browser: str = "",
-    cookie_file: str = "",
-) -> str:
-    """在指定时间点或区间抽取最高 1080p 高清原画帧，用于放大精读视频中的公式、代码演示、节点图或表格。
-
-    抽取完成后，请立即对返回的 .jpg 路径调用 read_file 查看高清画面。
-
-    Args:
-        url_or_id: 视频链接、BV 号或 YouTube ID
-        timestamps: 逗号分隔的时间点或区间，如 "02:15, 05:40" 或 "120-150:5"（120秒到150秒每5秒一帧）
-        part: Bilibili 分P序号（默认 1）
-        cookies_from_browser: 可选浏览器 Cookie 来源
-        cookie_file: 可选 cookies.txt 路径
-    """
-    target = resolve_video_target(url_or_id, part=part)
-    sdir = _session_dir(target.video_key)
-    ts_list = _parse_timestamp_spec(timestamps)
-    if not ts_list:
-        return "请提供 `timestamps`（如 `'01:20, 04:55'` 或区间 `'120-140:5'`）。"
-
-    frames, err = extract_precision_frames(
-        target,
-        media_cache_dir=sdir / "media",
-        visual_dir=sdir / "visuals",
-        timestamps=ts_list,
-        cookies_from_browser=cookies_from_browser,
-        cookie_file=cookie_file,
-    )
-    if not frames:
-        detail = f"（诊断：{err}）" if err else ""
-        return f"未能从视频流抽取指定时间点的画面帧{detail}。若为受限视频，可尝试传入 `cookie_file` 参数。"
-
-    lines = [
-        f"# 高清视觉帧抽取完成（共 {len(frames)} 张，请用 `read_file` 查看图片细节）",
-    ]
-    for f in frames:
-        lines.append(f"- **[`{f['timestamp_label']}`]({f['deep_link']})**: `{f['path']}`")
-    return "\n".join(lines)
-
-
-@mcp.tool()
 def save_study_note(
     title: str,
     video_url: str,
@@ -618,18 +597,19 @@ def save_study_note(
     summary: str = "",
     video_key: str = "",
 ) -> str:
-    """将复盘整合后的结构化视频学习笔记归档至本地知识库（Knowledge Vault），便于长期复习与跨视频知识整合。
+    """将复盘整合后的结构化视频学习笔记归档至本地知识库（Knowledge Vault），并自动执行确定性规范门禁校验。
 
     Args:
         title: 学习笔记标题（如 "Transformer 注意力机制全解 - 深度复盘"）
         video_url: 原视频链接（多视频综合复盘可填主要链接或用逗号分隔）
-        markdown_content: 完整的结构化复盘 Markdown 正文（建议包含知识脉络图、章节精要、带时间戳链接的核心论点、关键画面解读与费曼自测题）
+        markdown_content: 完整的结构化复盘 Markdown 正文（建议包含知识脉络图、章节精要、带时间戳链接的核心论点、关键画面解读、费曼自测题与实践行动项）
         topic_tags: 逗号分隔的主题标签（如 "AI, Transformer, DeepLearning"）
         summary: 一句话核心摘要
         video_key: 可选关联的 `video_key`
     """
     vault = KnowledgeVault(get_data_dir())
     tags = [t.strip() for t in topic_tags.split(",") if t.strip()]
+    lint_warnings = lint_study_note(markdown_content)
     record = vault.save_note(
         title=title,
         video_url=video_url,
@@ -638,14 +618,23 @@ def save_study_note(
         summary=summary,
         video_key=video_key,
     )
-    return (
-        f"# 学习笔记已归档至知识库\n"
-        f"- **笔记 ID**: `{record['note_id']}`\n"
-        f"- **标题**: {record['title']}\n"
-        f"- **标签**: {', '.join(record['tags']) or '无'}\n"
-        f"- **本地文件路径**: `{record['file_path']}`\n"
-        f"- **更新时间**: {record['updated_at']}"
-    )
+    lines = [
+        "# 学习笔记已归档至知识库",
+        f"- **笔记 ID**: `{record['note_id']}`",
+        f"- **标题**: {record['title']}",
+        f"- **标签**: {', '.join(record['tags']) or '无'}",
+        f"- **本地文件路径**: `{record['file_path']}`",
+        f"- **更新时间**: {record['updated_at']}",
+    ]
+    if record.get("previous_revision_backup"):
+        lines.append(f"- **历史版本备份**: `{record['previous_revision_backup']}`")
+    if lint_warnings:
+        lines.append(f"\n## ⚠️ 规范门禁警告（共 {len(lint_warnings)} 项，请按提示修订后重新保存）")
+        for w in lint_warnings:
+            lines.append(f"- {w}")
+    else:
+        lines.append("- **规范门禁**: ✅ 规范门禁全检通过（时间戳秒数一致、Mermaid 架构图、费曼自测与实践行动项齐备）")
+    return "\n".join(lines)
 
 
 @mcp.tool()

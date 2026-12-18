@@ -9,7 +9,51 @@ import re
 from pathlib import Path
 from typing import Any
 
-from utils import slugify
+from utils import parse_timestamp_str, slugify
+
+_TS_LINK_RE = re.compile(r"\[`?(\d{1,2}:\d{2}(?::\d{2})?)`?\]\((https?://[^)\s]+?[?&]t=(\d+)s?)\)")
+
+
+def lint_study_note(markdown_content: str) -> list[str]:
+    """Deterministic quality gate for study notes: verifies timestamp math, Mermaid map, Feynman quiz & action items."""
+    warnings: list[str] = []
+    text = markdown_content or ""
+
+    # 1. Verify every clickable [MM:SS](...t=SEC) timestamp matches exact seconds (zero mental-math drift!)
+    for m in _TS_LINK_RE.finditer(text):
+        label, _url, sec_str = m.group(1), m.group(2), m.group(3)
+        expected_sec = int(parse_timestamp_str(label))
+        actual_sec = int(sec_str)
+        if expected_sec != actual_sec:
+            warnings.append(
+                f"时间戳秒数不一致：`[{label}]` 应对应 `t={expected_sec}`，当前写成了 `t={actual_sec}`（偏差 {actual_sec - expected_sec:+d} 秒）。"
+            )
+
+    # 2. Mermaid knowledge structure diagram
+    if "```mermaid" not in text.lower():
+        warnings.append("缺少 Mermaid 知识拓扑/架构图（建议包含 `flowchart TD` 或 `flowchart LR`）。")
+
+    # 3. Feynman self-test count (>= 3) & reference answer markers & review links
+    feynman_match = re.search(r"##+[^\n]*费曼[^\n]*\n(.*?)(?=\n##+\s|\Z)", text, flags=re.S)
+    if not feynman_match:
+        warnings.append("缺少「费曼自测题」章节。")
+    else:
+        feynman_block = feynman_match.group(1)
+        q_count = len(re.findall(r"^\s*\d+\.\s+\S", feynman_block, flags=re.M))
+        ans_count = len(re.findall(r"(?:参考要点|参考答案|解析要点)", feynman_block))
+        ts_count = len(_TS_LINK_RE.findall(feynman_block))
+        if q_count < 3:
+            warnings.append(f"费曼自测题仅 {q_count} 道，建议补足至 3~5 道以覆盖核心考点。")
+        if ans_count < max(1, q_count):
+            warnings.append(f"费曼自测题共 {q_count} 道，但仅检测到 {ans_count} 处「参考要点」，请确保每题均附参考要点。")
+        if ts_count == 0:
+            warnings.append("费曼自测题未附原视频可点击回看时间戳链接（如 `[05:24](...&t=324)`）。")
+
+    # 4. Actionable Takeaways section
+    if not re.search(r"(?:实践行动项|行动清单|Action Items)", text, flags=re.I):
+        warnings.append("缺少「实践行动项（Action Items）」章节。")
+
+    return warnings
 
 
 def _tokenize_query(text: str) -> list[str]:
