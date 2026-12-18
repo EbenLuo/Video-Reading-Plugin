@@ -23,10 +23,10 @@
 
 3. **音画同步多模态阅读（看懂 PPT、暗色 IDE、白底手绘线稿与架构图）**
    - 基于 **4×4 分块亮度变化 + Sobel 局部线条边缘增量检测**（同时适配暗色 IDE / 3D 软件录屏与白底细线手绘动画示范）以及全局场景突变检测，自动捕捉关键画面并生成带 `[MM:SS]` 角标的高清帧与 **`3x3` 故事板拼图**；支持 Bilibili 公开 DASH 流无 Cookie 镜像回退与 YouTube 公开 Storyboard 雪碧图回退，杜绝零帧静默失败。
-   - 内置 **`read_video_segment(zoom_timestamps=...)` 视觉放大镜**：针对任意指定秒数或区间即时抽取 **1080p 原画帧**（按分辨率隔离缓存），让 AI 看清每一行公式、代码与手绘定稿。
+   - 内置 **`read_video_segment(zoom_timestamps=...)` 视觉放大镜与亚秒级高密连拍（Motion Burst）**：支持精确单点或亚秒连拍区间（如 `"08:47-08:50@0.25"`，最低步长 `0.1s`、单次最多 `36` 帧，满 4 帧自动合成 `Motion Burst` 连拍拼图），既看清代码公式也能连贯审看快速动作与 UI 交互。
 
-4. **深度知识复盘、确定性规范门禁与跨视频知识库（Knowledge Vault）**
-   - 内置 `video-deep-learning` 技能（含阶段六“学以致用实战落地与反向自审协议”）与常驻规则，驱动 AI 输出 **逻辑拓扑图（Mermaid）+ 模块化原理解构 + 可点击时间戳溯源 `[MM:SS](url&t=...)` + 费曼自测题**。
+4. **深度知识复盘、确定性规范门禁与双视频人类专家盲测闭环（Knowledge Vault）**
+   - 内置 `video-deep-learning` 技能（含阶段六“双视频人类专家盲测验收与反向自审协议”）与常驻规则，驱动 AI 输出 **逻辑拓扑图（Mermaid）+ 模块化原理解构 + 实战诊断手册 + 可点击时间戳溯源 `[MM:SS](url&t=...)` + 费曼自测题**，并支持找真实人类专家改作业/点评视频做零剧透盲测对拍，暴露深层盲区。
    - 本地持久化知识库（`save_study_note` / `query_study_vault`），归档时自动运行 **确定性规范门禁（Linter）**（自动核算每个 `[MM:SS]` 与 `t=SEC` 秒数一致性、Mermaid 图、费曼自测及行动项完整性），支持非破坏性版本历史备份与中文 2-gram 跨视频检索。
 
 ---
@@ -84,7 +84,7 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 | `search_videos` | 在 Bilibili、YouTube 或双平台同时搜索教程与公开课视频 |
 | `get_video_overview` | 查看视频详情、B站分P合集目录（`pages`）、章节时间轴与可用字幕轨 |
 | `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动自适应 Whisper 转写）+ 边缘/分块智能关键帧与 `3x3` 故事板 |
-| `read_video_segment` | 按段落区间无损读取完整带时间戳逐字稿，并支持 `zoom_timestamps` 即时抽取 1080p 视觉放大帧 |
+| `read_video_segment` | 按段落区间无损读取完整带时间戳逐字稿，并支持 `zoom_timestamps` 单点放大或亚秒级高密连拍拼图（如 `"08:47-08:50@0.25"`） |
 | `search_in_video` | 在全片逐字稿中精确定位术语/原话出现的所有时间点与直达链接 |
 | `save_study_note` | 将复盘整合后的结构化学习笔记归档至 `Knowledge Vault`，并自动运行时间戳/结构确定性规范门禁 |
 | `query_study_vault` | 检索或读取历史视频学习笔记，支持中文 2-gram 模糊搜索与跨视频对比复盘 |

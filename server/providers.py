@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import time
 from typing import Any
 
 import httpx
@@ -214,6 +215,14 @@ def fetch_bilibili_api_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
         except Exception:
             pass
         resp = client.get("https://api.bilibili.com/x/web-interface/view", params=params)
+        if resp.status_code == 412:
+            # Brief backoff + re-warm when back-to-back overview -> prepare calls trip transient 412
+            time.sleep(1.2)
+            try:
+                client.get("https://www.bilibili.com/")
+            except Exception:
+                pass
+            resp = client.get("https://api.bilibili.com/x/web-interface/view", params=params)
         if resp.status_code != 200:
             return {}
         payload = resp.json()

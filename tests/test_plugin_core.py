@@ -1,4 +1,4 @@
-"""Automated verification suite for Video-Reading-Plugin v1.3 core modules and MCP tools."""
+"""Automated verification suite for Video-Reading-Plugin v1.4 core modules and MCP tools."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from transcript_engine import (
 )
 from utils import build_timestamp_url, format_timestamp, resolve_video_target
 from visual_engine import (
+    build_motion_burst_sheets,
     compute_visual_diff_metrics,
     extract_smart_keyframes,
     slice_sprite_sheet_frames,
@@ -36,7 +37,7 @@ import video_reader_mcp
 def test_manifests() -> None:
     plugin_manifest = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_manifest["name"] == "video-reading-plugin"
-    assert plugin_manifest["version"] == "1.3.2"
+    assert plugin_manifest["version"] == "1.4.0"
     assert (ROOT_DIR / plugin_manifest["logo"]).exists()
 
     mcp_manifest = json.loads((ROOT_DIR / "mcp_config.json").read_text(encoding="utf-8"))
@@ -242,21 +243,52 @@ flowchart LR
 
 
 def test_overview_graceful_error_handling() -> None:
-    """Ensures get_video_overview returns structured diagnostic Markdown instead of crashing MCP on YouTube bot gate."""
+    """Ensures get_video_overview returns platform-accurate structured Markdown on YouTube & Bilibili gates."""
     orig_fetch = video_reader_mcp.fetch_video_metadata
 
-    def _mock_bot_gate(*_args, **_kwargs):
+    def _mock_yt_gate(*_args, **_kwargs):
         raise RuntimeError("ERROR: [youtube] uDqjIdI4bF4: Sign in to confirm you're not a bot.")
 
+    def _mock_bili_gate(*_args, **_kwargs):
+        raise RuntimeError("ERROR: [BiliBili] 13B4y1a7ae: HTTP Error 412: Precondition Failed")
+
     try:
-        video_reader_mcp.fetch_video_metadata = _mock_bot_gate
-        out = video_reader_mcp.get_video_overview("https://www.youtube.com/watch?v=uDqjIdI4bF4")
-        assert "视频概览获取未能完成" in out
-        assert "不会绕过" in out
-        assert "cookie_file" in out
-        assert "config.json" in out
+        video_reader_mcp.fetch_video_metadata = _mock_yt_gate
+        out_yt = video_reader_mcp.get_video_overview("https://www.youtube.com/watch?v=uDqjIdI4bF4")
+        assert "视频概览获取未能完成" in out_yt
+        assert "YouTube" in out_yt and "不会绕过" in out_yt and "config.json" in out_yt
+
+        video_reader_mcp.fetch_video_metadata = _mock_bili_gate
+        out_bili = video_reader_mcp.get_video_overview("BV13B4y1a7ae")
+        assert "Bilibili" in out_bili and "登录 Bilibili" in out_bili and "登录 YouTube" not in out_bili
     finally:
         video_reader_mcp.fetch_video_metadata = orig_fetch
+
+
+def test_subsecond_motion_burst_parsing_and_sheet() -> None:
+    """Verifies v1.4.0 sub-second dense motion burst parsing ('MM:SS-MM:SS@0.25') and contact sheet builder."""
+    ts_burst = video_reader_mcp._parse_timestamp_spec("08:47-08:49@0.25")
+    assert len(ts_burst) == 9, f"Expected 9 sub-second timestamps, got {ts_burst}"
+    assert ts_burst[0] == 527.0 and ts_burst[1] == 527.25 and ts_burst[-1] == 529.0
+
+    ts_legacy = video_reader_mcp._parse_timestamp_spec("120-140:5")
+    assert ts_legacy == [120.0, 125.0, 130.0, 135.0, 140.0]
+
+    ts_colon_step = video_reader_mcp._parse_timestamp_spec("01:10-01:12:0.5")
+    assert ts_colon_step == [70.0, 70.5, 71.0, 71.5, 72.0]
+
+    ts_capped = video_reader_mcp._parse_timestamp_spec("00:00-00:10@0.1")
+    assert len(ts_capped) == 36, f"Expected hard cap of 36 burst frames, got {len(ts_capped)}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        dummy_frames = []
+        for i in range(6):
+            p = tmp_path / f"f_{i}.jpg"
+            Image.new("RGB", (320, 180), (40 + i * 30, 80, 120)).save(p, format="JPEG")
+            dummy_frames.append({"timestamp": 10.0 + i * 0.25, "timestamp_label": f"00:10.{i*25:02d}", "path": str(p)})
+        sheets = build_motion_burst_sheets(dummy_frames, tmp_path / "sheets")
+        assert len(sheets) == 1 and Path(sheets[0]).exists()
 
 
 def test_mcp_stdio_handshake() -> None:
@@ -297,5 +329,6 @@ if __name__ == "__main__":
     test_dark_ide_tiled_detection_and_sprite_slicing()
     test_knowledge_vault_history_and_cjk_search()
     test_overview_graceful_error_handling()
+    test_subsecond_motion_burst_parsing_and_sheet()
     test_mcp_stdio_handshake()
-    print("ALL_V1_3_PLUGIN_TESTS_PASSED")
+    print("ALL_V1_4_PLUGIN_TESTS_PASSED")

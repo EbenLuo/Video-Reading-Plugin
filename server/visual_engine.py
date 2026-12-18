@@ -622,6 +622,73 @@ def extract_visuals_for_video(
     }
 
 
+def _format_precision_ts_label(ts: float, show_subsec: bool = False) -> str:
+    base = format_timestamp(ts)
+    if show_subsec or (abs(ts - round(ts)) >= 0.01):
+        frac = int(round((ts - int(ts)) * 100))
+        if frac >= 100:
+            return f"{format_timestamp(int(ts) + 1)}.00"
+        return f"{base}.{frac:02d}"
+    return base
+
+
+def build_motion_burst_sheets(
+    frames: list[dict[str, Any]],
+    out_dir: Path,
+    cols: int = 3,
+    rows: int = 3,
+    tile_w: int = 480,
+    tile_h: int = 270,
+) -> list[str]:
+    """Stitches dense motion-burst precision frames (>= 4) into crisp contact sheets for temporal review."""
+    if len(frames) < 4:
+        return []
+    out_dir.mkdir(parents=True, exist_ok=True)
+    per_sheet = cols * rows
+    pad = 8
+    header_h = 36
+    try:
+        font = ImageFont.truetype("arial.ttf", 16)
+    except Exception:
+        font = ImageFont.load_default()
+    st_sec = int(frames[0].get("timestamp") or 0)
+    et_sec = int(frames[-1].get("timestamp") or 0)
+    sheet_paths: list[str] = []
+
+    for s_idx in range(0, len(frames), per_sheet):
+        chunk = frames[s_idx : s_idx + per_sheet]
+        actual_rows = (len(chunk) + cols - 1) // cols
+        canvas_w = cols * tile_w + (cols + 1) * pad
+        canvas_h = header_h + actual_rows * tile_h + (actual_rows + 1) * pad
+        canvas = Image.new("RGB", (canvas_w, canvas_h), (18, 22, 28))
+        draw = ImageDraw.Draw(canvas)
+        part_num = s_idx // per_sheet + 1
+        r_start = chunk[0]["timestamp_label"]
+        r_end = chunk[-1]["timestamp_label"]
+        draw.text(
+            (pad, 8),
+            f"Motion Burst #{part_num}  |  Range: {r_start} -> {r_end}  |  ({len(chunk)} Consecutive Frames)",
+            fill=(235, 240, 248),
+            font=font,
+        )
+        for i, fitem in enumerate(chunk):
+            r = i // cols
+            c = i % cols
+            try:
+                tile = Image.open(fitem["path"]).convert("RGB")
+                tile = tile.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+                x = pad + c * (tile_w + pad)
+                y = header_h + pad + r * (tile_h + pad)
+                canvas.paste(tile, (x, y))
+            except Exception as exc:
+                logger.warning("Failed to paste burst frame %s: %s", fitem.get("path"), exc)
+
+        sp = out_dir / f"burst_{st_sec:05d}s_{et_sec:05d}s_p{part_num:02d}.jpg"
+        canvas.save(sp, format="JPEG", quality=90, optimize=True)
+        sheet_paths.append(str(sp.resolve()))
+    return sheet_paths
+
+
 def extract_precision_frames(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -630,7 +697,7 @@ def extract_precision_frames(
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> tuple[list[dict[str, Any]], str]:
-    """Extracts high-resolution frames (up to 1080p) at exact user/agent-requested timestamps."""
+    """Extracts high-resolution frames (up to 1080p, max 36 frames) at exact or sub-second burst timestamps."""
     video_path, err = ensure_video_stream(
         target,
         media_cache_dir=media_cache_dir,
@@ -653,11 +720,17 @@ def extract_precision_frames(
     inspect_dir = visual_dir / "inspected"
     inspect_dir.mkdir(parents=True, exist_ok=True)
 
-    decoded = _decode_frames_at_timestamps(video_path, timestamps[:24])
+    clamped = timestamps[:36]
+    # Show centiseconds when timestamps are sub-second spaced or collide on integer seconds
+    int_secs = [int(t) for t in clamped]
+    show_subsec = len(set(int_secs)) < len(int_secs) or any(abs(t - round(t)) >= 0.01 for t in clamped)
+
+    decoded = _decode_frames_at_timestamps(video_path, clamped)
     results: list[dict[str, Any]] = []
-    for ts, rgb in decoded:
-        lbl = format_timestamp(ts)
-        pil_img = _annotate_frame_pil(rgb, f"ZOOM [{lbl}]")
+    for idx, (ts, rgb) in enumerate(decoded, start=1):
+        lbl = _format_precision_ts_label(ts, show_subsec=show_subsec)
+        badge = f"#{idx:02d} [{lbl}]" if len(decoded) >= 4 else f"ZOOM [{lbl}]"
+        pil_img = _annotate_frame_pil(rgb, badge)
         fpath = inspect_dir / f"zoom_{int(ts):05d}s_{int((ts % 1) * 100):02d}.jpg"
         pil_img.save(fpath, format="JPEG", quality=92, optimize=True)
         results.append(

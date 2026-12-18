@@ -32,6 +32,7 @@ from utils import (
     resolve_video_target,
 )
 from visual_engine import (
+    build_motion_burst_sheets,
     extract_precision_frames,
     extract_visuals_for_video,
 )
@@ -118,15 +119,17 @@ def _format_metadata_access_error(action_title: str, target: Any, exc: Exception
         for tok in ("sign in", "not a bot", "confirm you", "login", "cookies", "412", "captcha", "verify")
     )
     if is_gate:
+        plat = getattr(target, "platform", "")
+        plat_label = "Bilibili" if plat == "bilibili" else ("YouTube" if plat == "youtube" else "目标视频平台")
         bili_tip = (
             "\n  - 若暂不配置 YouTube Cookie，也可先调用 `search_videos(..., platform=\"bilibili\")` 检索 Bilibili 同主题/搬运资源。"
-            if getattr(target, "platform", "") == "youtube"
+            if plat == "youtube"
             else ""
         )
         hint = (
-            "检测到平台在当前网络出口触发了登录/反机器人校验（常见于代理或共享 IP 匿名访问 YouTube）。"
+            f"检测到 {plat_label} 在当前网络出口触发了登录/反机器人校验（常见于代理或高频匿名请求）。"
             "本插件严格遵守平台规范，**不会绕过**任何验证；如确需访问该视频，请采用平台支持的本人登录态方案：\n"
-            f"  - 在本机浏览器正常登录 YouTube 后，导出 Netscape 格式 `cookies.txt`，通过参数 `cookie_file` 传入，或写入 `{cfg_path}`（内容示例：`{{\"cookie_file\": \"D:/path/to/cookies.txt\"}}`）持久化生效；\n"
+            f"  - 在本机浏览器正常登录 {plat_label} 后，导出 Netscape 格式 `cookies.txt`，通过参数 `cookie_file` 传入，或写入 `{cfg_path}`（内容示例：`{{\"cookie_file\": \"D:/path/to/cookies.txt\"}}`）持久化生效；\n"
             "  - 或传入 `cookies_from_browser=\"firefox\"`（Windows 下 Chrome/Edge 运行时常锁住 Cookie 数据库，优先推荐导出 `cookies.txt`）。"
             f"{bili_tip}"
         )
@@ -479,7 +482,7 @@ def read_video_segment(
         start_segment: 起始段落编号（从 1 开始）
         end_segment: 结束段落编号（默认 0 表示仅读取 `start_segment` 单段；可设为更大值一次连读多段）
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
-        zoom_timestamps: 可选视觉放大镜参数，逗号分隔的时间点（如 "01:52, 06:29"）或区间（如 "120-140:5"），即时抽取最高 1080p 原画帧
+        zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
     """
     session = _load_cached_session(video_key.strip())
     if not session:
@@ -511,6 +514,11 @@ def read_video_segment(
                 cookie_file=_resolve_cookie_file(""),
             )
             if z_frames:
+                burst_sheets = build_motion_burst_sheets(z_frames, sdir / "visuals" / "inspected")
+                if burst_sheets:
+                    out.append(f"\n## 高密动作连拍拼图（Motion Burst Contact Sheet，共 {len(burst_sheets)} 张，请用 `read_file` 连续审看动作过程）")
+                    for b_idx, b_path in enumerate(burst_sheets, start=1):
+                        out.append(f"- Motion Burst {b_idx}: `{b_path}`")
                 out.append(f"\n## 视觉放大镜高清帧（共 {len(z_frames)} 张，请用 `read_file` 查看）")
                 for zf in z_frames:
                     out.append(f"- **[`{zf['timestamp_label']}`]({zf['deep_link']})**: `{zf['path']}`")
@@ -591,33 +599,44 @@ def search_in_video(
 
 
 def _parse_timestamp_spec(spec: str) -> list[float]:
-    """Parses comma-separated timestamps ('01:20, 95') and range specs ('120-140:5')."""
+    """Parses timestamps ('01:20, 95.5') and dense motion burst ranges ('08:47-08:50@0.25', '120-140:5').
+
+    Supports sub-second steps down to 0.1s and up to 36 frames per burst for continuous motion inspection.
+    """
     ts_list: list[float] = []
+    max_frames = 36
     for raw_tok in (spec or "").split(","):
         tok = raw_tok.strip()
         if not tok:
             continue
         if "-" in tok and not tok.startswith("-"):
-            range_part, _, step_part = tok.partition(":")
-            # Handle MM:SS-MM:SS vs start-end:step
-            if range_part.count("-") == 1:
-                a_str, b_str = range_part.split("-", 1)
+            step_str = ""
+            range_str = tok
+            if "@" in tok:
+                range_str, _, step_str = tok.rpartition("@")
+            if range_str.count("-") == 1:
+                a_str, b_str = range_str.split("-", 1)
+                # Backward compat: '120-140:5' or '01:10-01:12:0.5' when '@' is omitted
+                if not step_str and ":" in b_str:
+                    # If start has fewer colons than end (e.g. '120' vs '140:5', or '01:10' vs '01:12:0.5'), last colon is step
+                    if b_str.count(":") > a_str.count(":"):
+                        b_str, _, step_str = b_str.rpartition(":")
                 try:
                     st = parse_timestamp_str(a_str)
                     et = parse_timestamp_str(b_str)
-                    step = max(1.0, float(step_part)) if step_part else 5.0
+                    step = max(0.1, float(step_str)) if step_str.strip() else 1.0
                     cur = st
-                    while cur <= et and len(ts_list) < 24:
+                    while cur <= et + 1e-6 and len(ts_list) < max_frames:
                         ts_list.append(round(cur, 2))
                         cur += step
                     continue
                 except ValueError:
                     pass
         try:
-            ts_list.append(parse_timestamp_str(tok))
+            ts_list.append(round(parse_timestamp_str(tok), 2))
         except ValueError:
             continue
-    return ts_list[:24]
+    return ts_list[:max_frames]
 
 
 @mcp.tool()
