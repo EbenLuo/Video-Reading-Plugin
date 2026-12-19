@@ -21,9 +21,10 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
 
-from knowledge_store import KnowledgeVault, lint_study_note
+from attention import build_attention_hints, format_attention_hints_markdown
+from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from providers import fetch_video_metadata, search_bilibili, search_youtube
-from transcript_engine import build_video_segments, extract_full_transcript
+from transcript_engine import build_video_segments, detect_audio_anchors, extract_full_transcript
 from utils import (
     build_timestamp_url,
     format_timestamp,
@@ -309,6 +310,22 @@ def prepare_full_video(
         # Upgrade cached session if visuals were newly requested
         if not include_visuals or existing_cached.get("storyboards"):
             session = existing_cached
+            # Cheaply backfill P1 audio anchors & attention hints on legacy cached sessions
+            if "audio_anchors" not in session or "attention_hints" not in session:
+                dur_cached = float((session.get("metadata") or {}).get("duration_sec") or 0)
+                anchors_cached = detect_audio_anchors(session.get("cues") or [], total_duration=dur_cached)
+                hints_cached = build_attention_hints(
+                    anchors_cached,
+                    visual_events=session.get("visual_events") or [],
+                    keyframes=session.get("keyframes") or [],
+                    total_duration=dur_cached,
+                )
+                session["audio_anchors"] = anchors_cached
+                session["attention_hints"] = hints_cached
+                try:
+                    session_file.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
 
     if session is None:
         media_dir = sdir / "media"
@@ -381,6 +398,15 @@ def prepare_full_video(
         )
         seg_total_chars = sum(int(seg.get("char_count") or 0) for seg in segments)
 
+        total_dur_sec = float(meta.get("duration_sec") or 0)
+        audio_anchors = detect_audio_anchors(transcript_data["cues"], total_duration=total_dur_sec)
+        attention_hints = build_attention_hints(
+            audio_anchors,
+            visual_events=[],
+            keyframes=keyframes,
+            total_duration=total_dur_sec,
+        )
+
         # Remove internal raw subtitle URLs before persisting
         clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
         session = {
@@ -398,6 +424,8 @@ def prepare_full_video(
             "total_chars": seg_total_chars,
             "raw_text_chars": transcript_data["total_chars"],
             "cues": transcript_data["cues"],
+            "audio_anchors": audio_anchors,
+            "attention_hints": attention_hints,
             "visual_source": visual_source,
             "visual_error": visual_error,
             "meta_warning": meta_warning,
@@ -436,6 +464,10 @@ def prepare_full_video(
         out.append("\n## 视觉故事板拼图（请调用 `read_file` 直接看图浏览全片 PPT/板书/画面）")
         for idx, sb_path in enumerate(storyboards, start=1):
             out.append(f"- Storyboard {idx}: `{sb_path}`")
+
+    hints_md = format_attention_hints_markdown(session.get("attention_hints") or [])
+    if hints_md:
+        out.append("\n" + hints_md)
 
     out.append(f"\n## 全片分段精读导航（共 {len(segments)} 段 —— 请完整阅读 1..{len(segments)} 段，切勿跳读）")
     for seg in segments:
@@ -661,6 +693,7 @@ def save_study_note(
     vault = KnowledgeVault(get_data_dir())
     tags = [t.strip() for t in topic_tags.split(",") if t.strip()]
     lint_warnings = lint_study_note(markdown_content)
+    lint_advisories = lint_study_note_advisories(markdown_content)
     record = vault.save_note(
         title=title,
         video_url=video_url,
@@ -685,6 +718,10 @@ def save_study_note(
             lines.append(f"- {w}")
     else:
         lines.append("- **规范门禁**: ✅ 规范门禁全检通过（时间戳秒数一致、Mermaid 架构图、费曼自测与实践行动项齐备）")
+    if lint_advisories:
+        lines.append("\n### 💡 深度学习建议（非阻断提示）")
+        for tip in lint_advisories:
+            lines.append(f"- {tip}")
     return "\n".join(lines)
 
 

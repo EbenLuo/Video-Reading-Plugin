@@ -16,11 +16,13 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 SERVER_DIR = ROOT_DIR / "server"
 sys.path.insert(0, str(SERVER_DIR))
 
-from knowledge_store import KnowledgeVault, lint_study_note
+from attention import build_attention_hints, format_attention_hints_markdown
+from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from providers import extract_chapters_from_description
 from transcript_engine import (
     build_video_segments,
     choose_adaptive_whisper_model,
+    detect_audio_anchors,
     parse_subtitle_file,
     split_long_asr_segment,
 )
@@ -291,6 +293,37 @@ def test_subsecond_motion_burst_parsing_and_sheet() -> None:
         assert len(sheets) == 1 and Path(sheets[0]).exists()
 
 
+def test_audio_anchors_hints_and_advisories() -> None:
+    """Verifies P1 spoken anchor detection (ZH/EN), silence gaps, attention hints, and non-blocking advisories."""
+    cues = [
+        {"start": 0.0, "end": 4.0, "text": "大家好，look at this diagram carefully."},
+        {"start": 5.0, "end": 9.0, "text": "不对，等一下，这里写错了，我们改一下。"},
+        {"start": 18.0, "end": 22.0, "text": "大家看这一行代码，这是最关键的核心原理。"},
+    ]
+    anchors = detect_audio_anchors(cues, total_duration=30.0)
+    types = [a["type"] for a in anchors]
+    assert "deictic" in types and "correction" in types and "emphasis" in types and "silence_gap" in types
+    gap = next(a for a in anchors if a["type"] == "silence_gap")
+    assert gap["start"] == 9.0 and gap["end"] == 18.0 and gap["duration"] == 9.0
+
+    hints = build_attention_hints(anchors, visual_events=[], keyframes=[{"timestamp": 0.5}], total_duration=30.0)
+    assert len(hints) >= 2
+    md = format_attention_hints_markdown(hints)
+    assert "zoom_timestamps=" in md
+
+    # Non-blocking advisories nudge for Prediction Errors section without breaking lint_study_note
+    plain_note = "# 标题\n正文"
+    adv_missing = lint_study_note_advisories(plain_note)
+    assert any("意外与坑点" in a for a in adv_missing)
+
+    rich_note = """# 标题
+## 意外与坑点（Prediction Errors）
+- 我原以为 A → 实际 B → 原因 [01:10](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=70)
+- 我原以为 C → 实际 D → 原因 [02:00](https://www.bilibili.com/video/BV16b411c7bH/?p=1&t=120)
+"""
+    assert lint_study_note_advisories(rich_note) == []
+
+
 def test_mcp_stdio_handshake() -> None:
     import anyio
     from mcp import ClientSession, StdioServerParameters, stdio_client
@@ -330,5 +363,6 @@ if __name__ == "__main__":
     test_knowledge_vault_history_and_cjk_search()
     test_overview_graceful_error_handling()
     test_subsecond_motion_burst_parsing_and_sheet()
+    test_audio_anchors_hints_and_advisories()
     test_mcp_stdio_handshake()
     print("ALL_V1_4_PLUGIN_TESTS_PASSED")

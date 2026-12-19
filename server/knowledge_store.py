@@ -62,6 +62,27 @@ def lint_study_note(markdown_content: str) -> list[str]:
     return warnings
 
 
+def lint_study_note_advisories(markdown_content: str) -> list[str]:
+    """Non-blocking v1.5 learning-depth advisories (e.g. Predict-Verify '意外与坑点' section)."""
+    advisories: list[str] = []
+    text = markdown_content or ""
+    pe_hdr = re.search(r"^(#{2,4})[^\n]*(?:意外与坑点|Prediction Errors)[^\n]*\n", text, flags=re.M | re.I)
+    if not pe_hdr:
+        advisories.append("建议补充「意外与坑点（Prediction Errors）」章节，记录 ≥2 条精读过程中“原以为 → 实际 → 原因/启示”的认知偏差与时间戳。")
+    else:
+        hdr_level = len(pe_hdr.group(1))
+        rest = text[pe_hdr.end() :]
+        next_hdr = re.search(rf"^#{{1,{hdr_level}}}\s+", rest, flags=re.M)
+        block = rest[: next_hdr.start()] if next_hdr else rest
+        items = re.findall(r"^(?:[-*]|\d+\.)\s+\S", block, flags=re.M)
+        ts_count = len(_TS_LINK_RE.findall(block))
+        if len(items) < 2:
+            advisories.append(f"「意外与坑点」当前仅 {len(items)} 条，建议至少沉淀 2 条高价值认知偏差或反例坑点。")
+        if ts_count == 0:
+            advisories.append("「意外与坑点」章节建议附上可点击原视频时间戳链接以便复盘核验。")
+    return advisories
+
+
 def _tokenize_query(text: str) -> list[str]:
     """Extracts English/numeric identifiers plus CJK 2-grams so Chinese queries work without spaces."""
     low = (text or "").strip().lower()

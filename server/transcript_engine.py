@@ -783,3 +783,145 @@ def build_video_segments(
             }
         )
     return segments
+
+
+_LEXICON_CACHE: dict[str, dict[str, list[str]]] | None = None
+
+
+def load_anchors_lexicon(lexicon_path: Path | None = None) -> dict[str, dict[str, list[str]]]:
+    """Loads the Chinese/English spoken anchor lexicon (deictic / correction / emphasis)."""
+    global _LEXICON_CACHE
+    if lexicon_path is None and _LEXICON_CACHE is not None:
+        return _LEXICON_CACHE
+    path = lexicon_path or (Path(__file__).resolve().parent / "anchors_lexicon.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Failed to load anchors lexicon from %s: %s", path, exc)
+        data = {}
+    if lexicon_path is None:
+        _LEXICON_CACHE = data
+    return data
+
+
+def _find_anchor_match(text: str, lang_dict: dict[str, list[str]]) -> tuple[int, str] | None:
+    """Returns (char_offset, matched_phrase) for the earliest lexicon hit in `text`, or None."""
+    best_pos = -1
+    best_phrase = ""
+    for phrase in lang_dict.get("zh") or []:
+        if not phrase:
+            continue
+        pos = text.find(phrase)
+        if pos != -1 and (best_pos == -1 or pos < best_pos or (pos == best_pos and len(phrase) > len(best_phrase))):
+            best_pos = pos
+            best_phrase = phrase
+
+    low = text.lower()
+    for phrase in lang_dict.get("en") or []:
+        if not phrase:
+            continue
+        m = re.search(rf"\b{re.escape(phrase.lower())}\b", low)
+        if m and (best_pos == -1 or m.start() < best_pos or (m.start() == best_pos and len(phrase) > len(best_phrase))):
+            best_pos = m.start()
+            best_phrase = phrase
+
+    return (best_pos, best_phrase) if best_pos >= 0 else None
+
+
+def detect_audio_anchors(
+    cues: list[dict[str, Any]],
+    total_duration: float = 0.0,
+    lexicon: dict[str, dict[str, list[str]]] | None = None,
+    min_silence_sec: float = 2.8,
+) -> list[dict[str, Any]]:
+    """Extracts spoken visual-attention anchors and silent gaps purely from transcript cues.
+
+    Anchor types:
+    - `deictic`: speaker points to screen content ("看这里", "this line")
+    - `correction`: self-correction, undo, counterexample ("不对", "等一下", "oops")
+    - `emphasis`: key takeaway ("重点", "一定要", "important")
+    - `silence_gap`: speech pause >= `min_silence_sec` (candidate for silent operation when fused with visuals)
+    """
+    if not cues:
+        return []
+    lex = lexicon if lexicon is not None else load_anchors_lexicon()
+    ordered = sorted(cues, key=lambda c: float(c.get("start") or 0.0))
+    anchors: list[dict[str, Any]] = []
+
+    for cue in ordered:
+        txt = str(cue.get("text") or "").strip()
+        if not txt:
+            continue
+        st = float(cue.get("start") or 0.0)
+        et = float(cue.get("end") or (st + 2.0))
+        span = max(0.0, et - st)
+        for anchor_type in ("deictic", "correction", "emphasis"):
+            lang_dict = lex.get(anchor_type) or {}
+            hit = _find_anchor_match(txt, lang_dict)
+            if hit is None:
+                continue
+            pos, phrase = hit
+            # Character-proportion timestamp interpolation inside the cue
+            ratio = pos / max(1, len(txt))
+            est_t = round(st + ratio * span, 2)
+            anchors.append(
+                {
+                    "t": est_t,
+                    "start": round(st, 2),
+                    "end": round(et, 2),
+                    "type": anchor_type,
+                    "matched": phrase,
+                    "text": txt,
+                }
+            )
+
+    # Detect inter-cue silence gaps (potential silent screen operations)
+    if ordered and float(ordered[0].get("start") or 0.0) >= max(6.0, min_silence_sec * 2.0):
+        gap_end = float(ordered[0]["start"])
+        anchors.append(
+            {
+                "t": 0.0,
+                "start": 0.0,
+                "end": round(gap_end, 2),
+                "duration": round(gap_end, 2),
+                "type": "silence_gap",
+                "matched": "",
+                "text": "",
+            }
+        )
+
+    for prev, cur in zip(ordered, ordered[1:]):
+        prev_end = float(prev.get("end") or prev.get("start") or 0.0)
+        cur_start = float(cur.get("start") or 0.0)
+        gap = cur_start - prev_end
+        if gap >= min_silence_sec:
+            anchors.append(
+                {
+                    "t": round(prev_end, 2),
+                    "start": round(prev_end, 2),
+                    "end": round(cur_start, 2),
+                    "duration": round(gap, 2),
+                    "type": "silence_gap",
+                    "matched": "",
+                    "text": "",
+                }
+            )
+
+    if total_duration > 0 and ordered:
+        last_end = float(ordered[-1].get("end") or ordered[-1].get("start") or 0.0)
+        tail_gap = float(total_duration) - last_end
+        if tail_gap >= max(6.0, min_silence_sec * 2.0):
+            anchors.append(
+                {
+                    "t": round(last_end, 2),
+                    "start": round(last_end, 2),
+                    "end": round(float(total_duration), 2),
+                    "duration": round(tail_gap, 2),
+                    "type": "silence_gap",
+                    "matched": "",
+                    "text": "",
+                }
+            )
+
+    anchors.sort(key=lambda a: (float(a["t"]), a["type"]))
+    return anchors

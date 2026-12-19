@@ -47,8 +47,8 @@ EXPECTED: dict[str, bool] = {
     "C08_motion_event": False,
     "C09_revisit_no_duplicate_frame": False,
     "C10_revisit_event": False,
-    "C11_audio_anchor_deictic": False,
-    "C12_audio_anchor_correction": False,
+    "C11_audio_anchor_deictic": True,
+    "C12_audio_anchor_correction": True,
     "C13_silent_operation_flagged": False,
     "C14_long_video_transient_recall_ge_0_9": False,
 }
