@@ -102,7 +102,7 @@ def build_attention_hints(
                     "end": round(et, 2),
                     "score": round(min(0.9, 0.68 + min(0.15, span / 40.0)), 3),
                     "kind": "scroll",
-                    "why": f"{direction}滚动浏览 {span:.0f}s{loc_note}，可能含长代码或文档细节",
+                    "why": f"{direction}滚动浏览 {span:.0f}s{loc_note}，可用 `zoom_mode=\"panorama\"` 拼成完整长图",
                     "zoom": f"{_fmt_sec(st)}-{_fmt_sec(z_end)}@{step:g}",
                 }
             )
@@ -330,7 +330,9 @@ def _format_event_line(ev: dict[str, Any], correction_times: list[float]) -> str
         return f"{ts_part} 〔视觉〕回到 {ref_str} 画面状态{extra}"
     if etype == "scroll":
         d_txt = "向下" if ev.get("dir") == "down" else ("向上" if ev.get("dir") == "up" else "")
-        return f"{ts_part} 〔视觉〕{d_txt}滚动{loc_tag} · {span:.0f}s"
+        step = 1.0 if span <= 18.0 else 2.0
+        z_et = st + min(span, step * 12.0)
+        return f'{ts_part} 〔视觉〕{d_txt}滚动{loc_tag} · {span:.0f}s → 建议全景拼接 "{_fmt_sec(st)}-{_fmt_sec(z_et)}@{step:g}" (zoom_mode="panorama")'
     if etype == "continuous_motion":
         step = 0.25 if span <= 6.0 else 0.5
         z_et = st + min(span, step * 16.0)

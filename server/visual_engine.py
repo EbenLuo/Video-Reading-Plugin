@@ -1924,6 +1924,7 @@ def extract_precision_frames(
     cookies_from_browser: str = "",
     cookie_file: str = "",
     zoom_region: str = "",
+    include_raw: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """Extracts high-resolution frames (up to 1080p, max 36 frames) at exact or sub-second burst timestamps, with optional spatial crop."""
     video_path, err = ensure_video_stream(
@@ -1972,13 +1973,14 @@ def extract_precision_frames(
         pil_img = _annotate_frame_pil(work_rgb, badge)
         fpath = inspect_dir / f"zoom_{int(ts):05d}s_{int((ts % 1) * 100):02d}{crop_suffix}.jpg"
         pil_img.save(fpath, format="JPEG", quality=92, optimize=True)
-        results.append(
-            {
-                "timestamp": ts,
-                "timestamp_label": lbl,
-                "path": str(fpath.resolve()),
-                "deep_link": build_timestamp_url(target, ts),
-                "region": zoom_region.strip() if crop_suffix else "",
-            }
-        )
+        rec: dict[str, Any] = {
+            "timestamp": ts,
+            "timestamp_label": lbl,
+            "path": str(fpath.resolve()),
+            "deep_link": build_timestamp_url(target, ts),
+            "region": zoom_region.strip() if crop_suffix else "",
+        }
+        if include_raw:
+            rec["rgb"] = work_rgb
+        results.append(rec)
     return results, ""

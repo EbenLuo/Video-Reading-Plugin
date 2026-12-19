@@ -28,6 +28,7 @@ from attention import (
     render_interleaved_segment,
 )
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
+from motion_synthesis import build_motion_composite, stitch_scroll_panorama
 from providers import fetch_video_metadata, search_bilibili, search_youtube
 from transcript_engine import build_video_segments, detect_audio_anchors, extract_full_transcript
 from utils import (
@@ -543,9 +544,10 @@ def read_video_segment(
     include_keyframes: bool = True,
     zoom_timestamps: str = "",
     zoom_region: str = "",
+    zoom_mode: str = "auto",
     layout: str = "interleaved",
 ) -> str:
-    """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧。
+    """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧、运动残影图与滚动全景拼接图。
 
     支持单段读取（仅传 `start_segment`）或连续多段批量读取（如 `start_segment=1, end_segment=3`），
     用于从头到尾 100% 读完中长视频。
@@ -557,6 +559,7 @@ def read_video_segment(
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
+        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（自动识别滚动并拼接全景图，或对 >=3 帧连续动作合成蓝→青→黄→红时间色带运动残影轨迹图）；可选 `"motion"`（强制合成运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
     """
     session = _load_cached_session(video_key.strip())
@@ -581,6 +584,8 @@ def read_video_segment(
         sdir = _session_dir(target.video_key)
         ts_list = _parse_timestamp_spec(zoom_timestamps)
         if ts_list:
+            z_mode = (zoom_mode or "auto").strip().lower()
+            need_synth = z_mode in ("auto", "motion", "panorama") and len(ts_list) >= 2
             z_frames, z_err = extract_precision_frames(
                 target,
                 media_cache_dir=sdir / "media",
@@ -588,9 +593,41 @@ def read_video_segment(
                 timestamps=ts_list,
                 cookie_file=_resolve_cookie_file(""),
                 zoom_region=zoom_region,
+                include_raw=need_synth,
             )
             if z_frames:
-                burst_sheets = build_motion_burst_sheets(z_frames, sdir / "visuals" / "inspected")
+                inspected_dir = sdir / "visuals" / "inspected"
+                pano: dict[str, Any] | None = None
+                if z_mode in ("auto", "panorama") and len(z_frames) >= 2:
+                    pano = stitch_scroll_panorama(
+                        z_frames,
+                        inspected_dir,
+                        min_valid_steps=1 if z_mode == "panorama" else 2,
+                    )
+                    if pano:
+                        dir_zh = "向下滚动" if pano["direction"] == "down" else "向上滚动"
+                        out.append(
+                            "\n## 滚动全景拼接图（Scroll Panorama，已将连续滚动的长代码/文档拼为单张完整长图，请用 `read_file` 查看）\n"
+                            f"- **全景图路径**: `{pano['path']}`\n"
+                            f"- **滚动遥测**: {dir_zh} `+{pano['total_scroll_px']}px`（{pano['height_ratio']}x 视口高度，拼接 {pano['stitched_steps']} 步，对齐相关度 `{pano['mean_corr']}`）"
+                        )
+                    elif z_mode == "panorama":
+                        out.append("\n> 滚动全景拼接提示：该区间未检测到稳定一致的垂直滚动位移，请检查区间或改用 `zoom_mode=\"motion\"`。")
+
+                # In auto mode, synthesize Motion Composite unless a high-confidence scroll panorama already captured pure scrolling
+                skip_motion_for_pure_scroll = z_mode == "auto" and pano is not None and float(pano.get("mean_corr", 0.0)) >= 0.80
+                if z_mode in ("auto", "motion") and len(z_frames) >= 3 and not skip_motion_for_pure_scroll:
+                    mc = build_motion_composite(z_frames, inspected_dir)
+                    if mc:
+                        out.append(
+                            "\n## 运动残影轨迹图（Motion Composite：蓝=起点 → 青 → 黄 → 红=终点，请用 `read_file` 一图看懂运动弧线与节奏）\n"
+                            f"- **残影图路径**: `{mc['path']}`\n"
+                            f"- **运动遥测**: 方向 `{mc['dominant_direction']}` | 节奏 `{mc['pacing']}` | "
+                            f"起点 `{mc['start_loc']} {mc['start_pos']}` → 终点 `{mc['end_loc']} {mc['end_pos']}` | "
+                            f"平直度 `{mc['straightness']}` | 运动面积 `{mc['motion_coverage_pct']}%`"
+                        )
+
+                burst_sheets = build_motion_burst_sheets(z_frames, inspected_dir)
                 if burst_sheets:
                     out.append(f"\n## 高密动作连拍拼图（Motion Burst Contact Sheet，共 {len(burst_sheets)} 张，请用 `read_file` 连续审看动作过程）")
                     for b_idx, b_path in enumerate(burst_sheets, start=1):

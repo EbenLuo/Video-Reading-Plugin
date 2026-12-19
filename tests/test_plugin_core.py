@@ -1,4 +1,4 @@
-"""Automated verification suite for Video-Reading-Plugin v1.5 core modules and MCP tools."""
+"""Automated verification suite for Video-Reading-Plugin v1.6 core modules and MCP tools."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ import video_reader_mcp
 def test_manifests() -> None:
     plugin_manifest = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_manifest["name"] == "video-reading-plugin"
-    assert plugin_manifest["version"] == "1.5.0"
+    assert plugin_manifest["version"] == "1.6.0"
     assert (ROOT_DIR / plugin_manifest["logo"]).exists()
 
     mcp_manifest = json.loads((ROOT_DIR / "mcp_config.json").read_text(encoding="utf-8"))
@@ -429,4 +429,4 @@ if __name__ == "__main__":
     test_interleaved_transcript_and_sparkline()
     test_delta_regions_and_spatial_zoom()
     test_mcp_stdio_handshake()
-    print("ALL_V1_5_PLUGIN_TESTS_PASSED")
+    print("ALL_V1_6_PLUGIN_TESTS_PASSED")
