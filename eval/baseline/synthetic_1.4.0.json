@@ -17,7 +17,7 @@
     "C14_long_video_transient_recall_ge_0_9": false
   },
   "details": {
-    "dynamic_elapsed_sec": 0.32,
+    "dynamic_elapsed_sec": 0.35,
     "dynamic_keyframes": [
       {
         "t": 1.9,
@@ -56,7 +56,7 @@
       ]
     ],
     "audio_anchors": [],
-    "long_elapsed_sec": 0.48,
+    "long_elapsed_sec": 0.57,
     "long_transient_recall": 0.583,
     "long_transient_caught_ids": [
       3,

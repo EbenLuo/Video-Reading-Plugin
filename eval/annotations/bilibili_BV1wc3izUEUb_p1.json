@@ -1,0 +1,209 @@
+{
+  "video_key": "bilibili_BV1wc3izUEUb_p1",
+  "annotator": "ai-draft",
+  "review_status": "unreviewed",
+  "key_moments": [
+    {
+      "id": "KM01",
+      "window": [84.0, 87.5],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "RAG 回答部分（提问后）完整流程图完成态：用户问题（'这个视频是哪个账号做的？'）→ Embedding 模型 → 向量 → 向量数据库 → 召回 10 个相关片段 → Cross-Encoder 重排 → 3 个相关片段 → 问题+3个相关切片 → 大模型（如 GPT-4o）",
+      "evidence": "sheet_002 01:24-01:27，grab_00084.00.jpg；逐字稿 01:23-01:28 '大模型就可以给我们产出最终答案了'"
+    },
+    {
+      "id": "KM02",
+      "window": [104.0, 108.5],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "配套代码 GitHub 仓库页面与紫色地址横幅完整呈现：https://github.com/MarkTechStation/VideoCode",
+      "evidence": "sheet_002 01:45-01:48，grab_00104.00.jpg/grab_00108.00.jpg；逐字稿 01:41-01:51 仅称'我的GitHub仓库'未念出 URL"
+    },
+    {
+      "id": "KM03",
+      "window": [209.0, 216.0],
+      "type": "silent_operation",
+      "importance": 3,
+      "desc": "无讲解状态下在终端输入并执行依赖安装命令 `uv add sentence_transformers chromadb google-genai python-dotenv`，终端显示 Using CPython 3.12.9、创建 `.venv` 并解析下载 118 个包",
+      "evidence": "sheet_003 03:30-03:36，grab_00209.00.jpg/grab_00211.00.jpg；逐字稿 03:27-03:37 静音，此前仅说'执行这个命令安装好对应的依赖'"
+    },
+    {
+      "id": "KM04",
+      "window": [237.0, 241.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "依赖功能说明幻灯片完成态，列出 4 个依赖包的准确名称与用途：sentence_transformer（加载 embedding 和 cross-encoder 模型）、chromadb（向量数据库）、google-genai（调用 gemini-2.5-flash 必备）、python-dotenv（将 Gemini API Key 映射到环境变量中）",
+      "evidence": "sheet_004 03:57-04:00，grab_00239.00.jpg；逐字稿 03:39-04:02 语音识别将包名与模型版本多处错认"
+    },
+    {
+      "id": "KM05",
+      "window": [290.0, 297.0],
+      "type": "correction",
+      "importance": 3,
+      "desc": "反例演示：终端输入常规启动命令 `jupyter notebook`，讲者指出直接运行该命令无法使用 uv 安装的虚拟环境依赖，随后在 04:58 删除该命令并重写",
+      "evidence": "sheet_004 04:51-04:57，grab_00290.00.jpg/grab_00297.00.jpg/grab_00298.00.jpg；逐字稿 04:42-04:54 '一般情况下…运行这行命令，如果这样做的话无法使用刚才用uv安装好的依赖'"
+    },
+    {
+      "id": "KM06",
+      "window": [305.0, 311.0],
+      "type": "silent_operation",
+      "importance": 3,
+      "desc": "无讲解状态下终端完整呈现正确启动命令 `uv run --with jupyter jupyter lab` 并回车执行，依次解析依赖、显示 Installed 98 packages in 290ms 并输出 Jupyter ServerApp 启动日志",
+      "evidence": "sheet_005 05:06-05:09，grab_00305.00.jpg/grab_00306.00.jpg/grab_00309.00.jpg/grab_00311.00.jpg；逐字稿 05:01-05:11 静音且未念出命令参数与 jupyter lab"
+    },
+    {
+      "id": "KM07",
+      "window": [375.0, 379.5],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "分片阶段代码单元完成态：`from typing import List`、`split_into_chunks(doc_file: str) -> List[str]`（通过 `content.split(\"\\n\\n\")` 按空行切分文档）以及调用 `split_into_chunks(\"doc.md\")` 并 `enumerate` 遍历打印",
+      "evidence": "sheet_006 06:15-06:18，grab_00378.00.jpg；逐字稿 06:03-06:18 口述'按行拆分'，实际代码以双换行符 `\\n\\n` 分段"
+    },
+    {
+      "id": "KM08",
+      "window": [459.0, 480.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "向量化代码单元与测试输出完成态：加载模型 `SentenceTransformer(\"shibing624/text2vec-base-chinese\")`，定义 `embed_chunk` 调用 `.encode(chunk).tolist()`，对 `\"测试内容\"` 编码输出维度 `768` 及具体向量值",
+      "evidence": "sheet_007 07:39-08:00，grab_00444.00.jpg/grab_00477.00.jpg；逐字稿 06:43-07:57 未念出具体 HuggingFace 模型路径"
+    },
+    {
+      "id": "KM09",
+      "window": [632.0, 635.5],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "向量入库代码单元完成态：`import chromadb`、`chromadb.EphemeralClient()`、`get_or_create_collection(name=\"default\")`、`save_embeddings` 中生成字符串列表 `ids = [str(i) for i in range(len(chunks))]` 并调用 `chromadb_collection.add(documents=chunks, embeddings=embeddings, ids=ids)` 及函数调用",
+      "evidence": "sheet_009 10:33，grab_00632.00.jpg/grab_00633.00.jpg/grab_00635.00.jpg；逐字稿 09:30-10:32 未给出精确 API 方法名与具名参数语法"
+    },
+    {
+      "id": "KM10",
+      "window": [720.0, 724.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "召回阶段代码单元完成态：`retrieve(query: str, top_k: int) -> List[str]` 调用 `chromadb_collection.query(query_embeddings=[query_embedding], n_results=top_k)` 并返回 `results['documents'][0]`，设置查询并调用 `retrieve(query, 5)` 遍历打印",
+      "evidence": "sheet_010 12:00-12:03，grab_00720.00.jpg；逐字稿 11:04-12:03 未给出 `query_embeddings` 列表嵌套与 `results['documents'][0]` 取值写法"
+    },
+    {
+      "id": "KM11",
+      "window": [745.5, 751.5],
+      "type": "deictic",
+      "importance": 3,
+      "desc": "向量召回结果的红框指代对比：讲者先红框标出索引 `[1]`（含三件秘密道具答案的片段，'我们的答案就在这个片段里面'），随后红框标出排在首位的 `[0]`（仅含文章标题 `# 哆啦A梦与超级赛亚人：时空之战`，'向量数据库认为这一条是最为匹配的'）",
+      "evidence": "sheet_010 12:27 / sheet_011 12:30，grab_00746.00.jpg/grab_00750.00.jpg/grab_00751.00.jpg；逐字稿 12:23-12:31 仅以'这个片段'/'这一条'指代"
+    },
+    {
+      "id": "KM12",
+      "window": [822.5, 824.8],
+      "type": "transient",
+      "importance": 2,
+      "desc": "代码单元下方短暂弹出的紫色示例条，展示 CrossEncoder 原始打分列表 `scores = [-3.389875, 10.001404, -2.1272113, -5.354384, -4.7948947]`，停留约 2 秒即缩回消失",
+      "evidence": "sheet_012 13:45 仅剩收起残影，grab_00822.00.jpg(未现)/grab_00823.00.jpg/grab_00824.00.jpg(完整)/grab_00825.00.jpg(消失)；逐字稿 13:40-13:43 '最后我们得到的scores大概是这个样子的'"
+    },
+    {
+      "id": "KM13",
+      "window": [837.0, 844.0],
+      "type": "motion",
+      "importance": 3,
+      "desc": "右上角紫色浮窗动态重排动画：`chunk_with_score_list` 执行 `.sort(key=lambda pair: pair[1], reverse=True)` 后，5 个 `(召回片段, 分数)` 元组实时移位按分值降序排列，`(召回片段2, 10.001404)` 移至首位并在 14:03 被红框高亮",
+      "evidence": "sheet_012 13:57-14:03，grab_00837.00.jpg(排序前)/grab_00839.00.jpg(移位中)/grab_00840.00.jpg(排序后)/grab_00843.00.jpg(红框)；逐字稿 13:53-14:07 '按分数倒序，就像是这样'"
+    },
+    {
+      "id": "KM14",
+      "window": [858.0, 865.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "重排函数 `rerank` 完整代码完成态：`from sentence_transformers import CrossEncoder`、加载模型 `'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1'`、构造 `pairs`、打分、`zip` 合并、按 `pair[1]` 降序排序并返回 `[chunk for chunk, _ in chunk_with_score_list][:top_k]`",
+      "evidence": "sheet_012 14:18-14:24；逐字稿 12:52-14:25 全程未念出 CrossEncoder 具体模型名称及完整排序切片语法"
+    },
+    {
+      "id": "KM15",
+      "window": [876.0, 897.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "重排代码运行结果输出：保留的 Top-3 片段中，`[0]` 已更新为含三件秘密道具答案的片段，`[1]` 为最终战片段，`[2]` 为战后恢复片段，原标题片段被剔除",
+      "evidence": "sheet_012 14:36-14:57，grab_00885.00.jpg；逐字稿 14:44-14:49 仅说'包含答案的片段排到了第一名的位置'"
+    },
+    {
+      "id": "KM16",
+      "window": [924.0, 930.0],
+      "type": "deictic",
+      "importance": 3,
+      "desc": "获取 Gemini API Key 的网页与按钮指代：浏览器地址栏显示 `aistudio.google.com/apikey`（Google AI Studio），画面用红色箭头指向右上角蓝色 `+ Create API key` 按钮",
+      "evidence": "sheet_013 15:24-15:30，grab_00925.00.jpg/grab_00927.00.jpg；逐字稿 15:21-15:29 '可以来这个页面获取，点一下这里面的create api key就可以了'，未念出网址"
+    },
+    {
+      "id": "KM17",
+      "window": [938.0, 941.5],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "终端 `vim .env` 中环境变量配置的精确写法：`GEMINI_API_KEY=` 后接用户自己的 API Key（顶部紫色横幅标注'这里写你的 API Key'）",
+      "evidence": "sheet_013 15:39，grab_00938.00.jpg/grab_00939.00.jpg/grab_00941.00.jpg；逐字稿 15:36-15:41 语音识别误作 `jemna api key`"
+    },
+    {
+      "id": "KM18",
+      "window": [995.0, 1000.0],
+      "type": "deictic",
+      "importance": 3,
+      "desc": "生成阶段 `generate` 提示词模板及双红框指代：展示完整中文 Prompt（'你是一位知识助手…请基于上述内容作答，不要编造信息。'），讲者说'写在这里'时红框先后框出 `用户问题: {query}`（16:36）与 `相关片段: {\"\\n\\n\".join(chunks)}`（16:39）",
+      "evidence": "sheet_014 16:36-16:39，grab_00995.00.jpg/grab_00996.00.jpg/grab_00999.00.jpg；逐字稿 16:28-16:37 未念出模板原文与 join 拼接语法"
+    },
+    {
+      "id": "KM19",
+      "window": [1015.0, 1020.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "生成阶段 API 调用代码完成态：打印提示词与分隔线 `---`，调用 `google_client.models.generate_content(model=\"gemini-2.5-flash\", contents=prompt)` 返回 `response.text`，并调用 `answer = generate(query, reranked_chunks)`",
+      "evidence": "sheet_014 16:57-17:00，grab_01015.00.jpg/grab_01018.00.jpg/grab_01020.00.jpg；逐字稿 16:41-16:54 语音识别将模型名误作 `jm.2.2.flash` 且未念出 `generate_content` 接口签名"
+    },
+    {
+      "id": "KM20",
+      "window": [1031.0, 1041.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "向下滚动后的最终运行输出：显示提示词结尾句（17:12 红箭头指代）、分隔线 `---` 以及 Gemini 2.5 Flash 生成的完整回答，准确列出 3 个秘密道具：1. 复制斗篷、2. 时间停止手表、3. 精神与时光屋便携版",
+      "evidence": "sheet_014 17:12-17:21，grab_01031.00.jpg/grab_01032.00.jpg/grab_01038.00.jpg；逐字稿 17:10-17:21 仅说'提示词到这个位置结束了，后面的这一段是模型的最终返回，都是正确答案'，未念出具体答案"
+    }
+  ],
+  "dynamic_questions": [
+    {
+      "id": "Q1",
+      "category": "correction",
+      "question": "在终端演示启动 Jupyter 环境（04:48-05:06）时，讲者先输入了哪条常规命令，随后删除并改写成了哪条完整命令？",
+      "answer": "先输入了常规命令 `jupyter notebook`（04:50-04:57），解释其无法使用 uv 安装的依赖后删除该行，改写为 `uv run --with jupyter jupyter lab`（04:58-05:05）。",
+      "answer_window": [288.0, 306.0],
+      "why_dynamic": "逐字稿只说'运行这行命令'且口述均称为 Jupyter Notebook；讲者在同一行先键入反例命令再退格重写，任意单帧只能看到其中一条命令，必须结合前后状态变化才能回答。"
+    },
+    {
+      "id": "Q2",
+      "category": "silent",
+      "question": "在 05:01-05:12 的无讲解操作段内，终端完整执行了什么命令、安装了多少个包，随后自动在浏览器中打开了哪个地址和界面？",
+      "answer": "终端输入并执行了 `uv run --with jupyter jupyter lab`，显示 `Installed 98 packages in 290ms` 并输出 `ServerApp` 日志，随后自动切换至浏览器打开 `localhost:8888/lab` 的 JupyterLab Launcher 界面。",
+      "answer_window": [301.0, 313.0],
+      "why_dynamic": "05:01-05:11 逐字稿完全静音且未提及命令参数、安装包数量或网址；浏览器窗口在 05:12 弹出后完全覆盖了终端，任意单帧无法同时看到终端执行信息与浏览器打开的地址。"
+    },
+    {
+      "id": "Q3",
+      "category": "order",
+      "question": "在分析向量召回输出结果（12:24-12:32）时，画面上的红框先后高亮了哪两条片段（含编号与核心内容）？",
+      "answer": "先高亮了排在第 2 位、包含三件秘密道具答案的 `[1]` 号片段（12:26），随后高亮了排在首位、仅含文章标题 `# 哆啦A梦与超级赛亚人：时空之战` 的 `[0]` 号片段（12:30-12:31）。",
+      "answer_window": [745.0, 752.0],
+      "why_dynamic": "逐字稿仅以'这个片段'和'这一条'指代，未说明答案片段索引是 `[1]` 还是其他位置，也未说明 `[0]` 是文章标题；两个红框在不同时间点分别出现，单看任意一帧无法同时获知两个高亮目标及其先后顺序。"
+    },
+    {
+      "id": "Q4",
+      "category": "location",
+      "question": "在编写 `rerank` 函数讲解中间变量（13:42-14:04）时，`scores` 紫色示例条与 `chunk_with_score_list` 紫色浮窗分别出现在画面的什么位置，后者是否遮挡了代码？",
+      "answer": "`scores = [...]` 紫色示例条短暂出现在代码单元正下方居中位置（13:43-13:44），不遮挡代码；`chunk_with_score_list` 紫色浮窗出现在画面右上角（13:51-14:09），遮挡了函数定义行与 `CrossEncoder(...)` 模型路径右侧的部分代码。",
+      "answer_window": [822.0, 845.0],
+      "why_dynamic": "逐字稿完全未提及浮窗样式、屏幕位置或代码遮挡情况；`scores` 提示条在 13:45 消失后，右上角浮窗才于 13:51 出现，任意单帧无法同时观察到两者的位置关系。"
+    },
+    {
+      "id": "Q5",
+      "category": "motion",
+      "question": "在最后查看 `generate` 函数运行输出（17:03-17:15）时，讲者向下滚动页面前后，画面顶部和底部展示的内容发生了什么变化（新露出了哪两部分关键内容及答案中的 3 个道具名）？",
+      "answer": "向下滚动前（17:03-17:09）屏幕仅展示打印提示词的前半段（从 `你是一位知识助手…`、`用户问题` 到 3 个相关片段），结尾与模型回复在视野外；向下滚动后（17:11-17:15）提示词前段移出顶部，新露出提示词结尾句与分隔线 `---` 以及 Gemini 生成的最终回答，列出 3 个秘密道具：1. 复制斗篷、2. 时间停止手表、3. 精神与时光屋便携版。",
+      "answer_window": [1023.0, 1035.0],
+      "why_dynamic": "逐字稿未念出提示词文本、分隔符或最终答案中的 3 个道具名称；由于屏幕高度限制，提示词开头与最终生成回答无法同时出现在同一帧中，必须结合滚动前后的连续画面才能完整回答。"
+    }
+  ]
+}

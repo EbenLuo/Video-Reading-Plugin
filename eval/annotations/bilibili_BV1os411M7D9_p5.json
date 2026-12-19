@@ -1,0 +1,193 @@
+{
+  "video_key": "bilibili_BV1os411M7D9_p5",
+  "annotator": "ai-draft",
+  "review_status": "unreviewed",
+  "key_moments": [
+    {
+      "id": "KM01",
+      "window": [32.0, 34.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "手绘结构草图完成态：S形脊椎管串联并定位人体三大体块（头骨、胸腔与骨盆）的透视构造关系",
+      "evidence": "sheet_001 00:33 及 grab 32-34s（31s手部仍在绘制，35s切至背面骨架）；逐字稿 00:28-00:35 'The spine is the connection between the three major masses. The head, the ribcage, and pelvis.'"
+    },
+    {
+      "id": "KM02",
+      "window": [60.0, 63.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "Robo Bean（机器人豆）躯干结构画法完成态：在简化豆形躯干上叠加胸腔与骨盆的透视箱体棱线，明确空间朝向",
+      "evidence": "sheet_001 01:00-01:03 及 grab 63s；逐字稿 00:57-01:02 'The robo bean added more structure to the bean to describe its orientation in space.'"
+    },
+    {
+      "id": "KM03",
+      "window": [121.0, 124.0],
+      "type": "motion",
+      "importance": 3,
+      "desc": "3D脊椎由直立平滑弯曲为大C形弧线的动态演示，椎间软骨盘逐节微动累加并在 02:04 叠加青色弧线，直观展现“串珠式”整体弯曲",
+      "evidence": "sheet_002 02:00-02:03 及 grab 121/122/123/124s（121s直立，122s起弯，123s弯成大C形，124s青色曲线扫过）；逐字稿 01:57-02:03 'Like a string of beads, every little movement contributes to a graceful curve.'"
+    },
+    {
+      "id": "KM04",
+      "window": [153.0, 156.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "脊椎四段划分标注完成图：侧面3D脊椎右侧以括号标出 Cervical（颈椎）、Thoracic（胸椎）、Lumbar（腰椎）与合并后的 Sacral（骶尾段），02:35-02:36 叠加四段青色拱线",
+      "evidence": "sheet_003 02:33-02:36 及 grab 153-156s（150s仍分列Sacrum/Coccyx，153s合并为四段，156s四段青色拱线完整，157s脊椎消失）；逐字稿 02:26-02:35 'combine them... The sections give the spine a 4 arch curve.'"
+    },
+    {
+      "id": "KM05",
+      "window": [158.0, 167.0],
+      "type": "motion",
+      "importance": 3,
+      "desc": "直线刚性与四拱曲线减震的动态对比：真人手掌先向下按压四段竖直青线（僵硬不变形，02:39），线条变为四拱曲线后手掌再次下压，曲线呈弹簧状弹性压缩并回弹（02:44-02:47）",
+      "evidence": "sheet_003 02:39-02:45 及 grab 158/159/160/161/163/164/165/166/167s；逐字稿 02:35-02:47 'If the spine were a straight line, it would be strong, but rigid. This 4 arch curve gives better flexibility for shock absorption...'"
+    },
+    {
+      "id": "KM06",
+      "window": [201.0, 206.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "3D脊椎右侧手绘四拱曲线完成态：以短刻度线分隔颈、胸、腰、骶四段弧线，直观展示脊椎弯曲弧度自上而下逐段增大的规律",
+      "evidence": "sheet_003 03:21-03:24 及 grab 201/205/206s（199s刚画完弧线尚无分段刻度，201-206s含刻度完整态，207s切章节标题）；逐字稿 03:19-03:25 'as you can see, the curves get progressively curvier as they go down the spine'"
+    },
+    {
+      "id": "KM07",
+      "window": [240.0, 243.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "单节椎骨俯视图高亮青色U形椎弓（Arch）并列密码挂锁图标，直观类比椎弓环抱并锁闭保护脆弱脊髓的结构原理",
+      "evidence": "sheet_004 04:00-04:03 及 grab 240s；逐字稿 03:56-04:05 'This locks the fragile spinal cord inside and provides protection.'"
+    },
+    {
+      "id": "KM08",
+      "window": [275.5, 276.5],
+      "type": "transient",
+      "importance": 2,
+      "desc": "颈椎、胸椎、腰椎棘突形态类比三列完整同框态（下方依次配红龙虾尾、金属长钉、斧刃图标），三图完整同屏仅短暂停留约 1 秒即切走",
+      "evidence": "sheet_004 04:36 及 grab 275/275.5/276/276.5/277s（275s斧刃尚未出现，275.5-276.5s三图同框，277s已切真人背部）；逐字稿 04:26-04:36 'lobster tail... long spike... blade of an axe.'"
+    },
+    {
+      "id": "KM09",
+      "window": [285.0, 286.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "真人背部双图体表观察对比完成态：左侧弯腰背部青色引线标出 Pointy（胸椎棘突显露偏尖），右侧标出 Long（腰椎棘突显露偏长）",
+      "evidence": "sheet_004 04:45 及 grab 284/285/286/287s（284s仅有Pointy，285-286s两者同框，287s切颈部骨架）；逐字稿 04:40-04:45 'We can only observe that the thoracic are pointy and the lumbar are longer.'"
+    },
+    {
+      "id": "KM10",
+      "window": [296.0, 299.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "头颈骨架侧面解剖图：青色高亮覆盖前6节颈椎的项韧带，并以青色引线标出体表首个可见的重要骨点 7th Cervical（第7颈椎）",
+      "evidence": "sheet_004 04:57 及 grab 296/297/298/299s（05:00切真人背部）；逐字稿 04:49-04:59 'covered by the nuchal ligament. The first visible vertebra is the seventh cervical...'"
+    },
+    {
+      "id": "KM11",
+      "window": [306.0, 308.0],
+      "type": "deictic",
+      "importance": 3,
+      "desc": "讲者指称“斜方肌之间的这个菱形（this diamond shape）”时，低头男性背部实拍上绘出青色菱形框，精确定位第7颈椎在体表的突出骨点",
+      "evidence": "sheet_005 05:06 及 grab 305/306/307/308/309s（305s尚无菱形框，306-308s青色菱形清晰可见，309s淡出至白场）；逐字稿 05:03-05:08 'seen right in the middle of this diamond shape between the trapezius muscle.'"
+    },
+    {
+      "id": "KM12",
+      "window": [336.0, 339.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "3D脊椎侧面叠加两条青色倾斜方向箭头：上方箭头斜向后上方示胸椎后倾，下方箭头斜向前上方示骶椎前倾，界定躯干体块默认倾角",
+      "evidence": "sheet_005 05:36-05:39 及 grab 336/337/339/340s（340s箭头已消失）；逐字稿 05:32-05:40 'The thoracic section leans back and the sacral leans forward.'"
+    },
+    {
+      "id": "KM13",
+      "window": [347.0, 352.0],
+      "type": "correction",
+      "importance": 3,
+      "desc": "躯干默认姿态正反例同屏对比（配合指代句“So this is the default position. Not this.”）：左侧为胸腔后倾、骨盆前倾的正确默认姿态，右侧为胸腔与骨盆垂直直叠的错误反例",
+      "evidence": "sheet_005 05:48-05:51 及 grab 344-353s（344-346s仅展示左侧正确姿态，347-352s右侧加入垂直直叠反例，353s切回3D脊椎）；逐字稿 05:40-05:48 'So this is the default position. Not this.'"
+    },
+    {
+      "id": "KM14",
+      "window": [365.0, 368.0],
+      "type": "motion",
+      "importance": 3,
+      "desc": "腰椎前屈与后伸3D动态演示：3D脊椎以腰椎为主先大幅向左前方弯曲（06:06前屈），随后向后伸展反弓（06:07后伸），直观展现腰椎前后弯曲幅度",
+      "evidence": "sheet_005 06:06 及 grab 365/366/367/368s（365s直立，366s大幅前屈，367s后伸，368s回正）；逐字稿 06:01-06:12 'The main motion of the lumbar area is flexion and extension, especially flexion, which is forward bending.'"
+    },
+    {
+      "id": "KM15",
+      "window": [423.0, 429.0],
+      "type": "motion",
+      "importance": 2,
+      "desc": "胸椎旋转真人动态演示：男性模特双手抱头，先后从前侧面（07:03）与背面（07:06-07:09）左右扭转胸廓，说明旋转是胸椎的主要运动",
+      "evidence": "sheet_006 07:03-07:09 及 grab 423/426/429s；逐字稿 07:02-07:10 'However, the thoracic section is able to rotate. Rotation is the main motion of the thoracic section.'"
+    },
+    {
+      "id": "KM16",
+      "window": [455.0, 460.0],
+      "type": "motion",
+      "importance": 3,
+      "desc": "寰椎（Atlas）与枢椎（Axis）枢轴关节3D拆合动画：寰椎先向上抬离（07:36）露出枢椎垂直圆柱齿突，随后下落重新套合（07:39），揭示颈部旋转的机械构造",
+      "evidence": "sheet_007 07:36-07:39 及 grab 455/456/459/460s；逐字稿 07:34-07:40 'The axis has a vertical cylindrical process inserting into the atlas.'"
+    },
+    {
+      "id": "KM17",
+      "window": [497.0, 498.5],
+      "type": "correction",
+      "importance": 3,
+      "desc": "头部侧倾画法正反例同屏对比（配合指代句“Instead of drawing this, you would draw this.”）：左侧为头歪而脖子保持竖直的反例，右侧为颈部线条整体随头倾角平滑弯曲的正确画法",
+      "evidence": "sheet_007 08:18 及 grab 495-499s（495-496s仅出现直脖反例，497-498.5s左右正反例并排呈现，499s淡出至白场）；逐字稿 08:11-08:16 'Instead of drawing this, you would draw this.'"
+    },
+    {
+      "id": "KM18",
+      "window": [501.0, 525.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "全片运动复习总览界面：左侧常驻颈/胸/腰三段脊椎运动文字总表（Cervical: All Motions / Thoracic: Rotation / Lumbar: Flexion / Extension, Lateral Bending；08:27起右侧同步显示中文总表），中央模特依次示范各段运动",
+      "evidence": "sheet_007 08:21-08:42、sheet_008 08:45 及 grab 501/504/507/510/516/519/522/525/526s（526s切至Drawing the spine标题）；逐字稿 08:19-08:46 'Let's review... Thoracic takes care of most rotation and lumbar takes care of flexion, extension and lateral bending.'"
+    }
+  ],
+  "dynamic_questions": [
+    {
+      "id": "Q1",
+      "category": "change",
+      "question": "在 01:18-01:27 讲解“理解脊椎才能构造任意姿势的躯干”时，画面中的写实3D骨架先向画面哪一侧弯曲，随后发生了怎样的视觉形态转换？",
+      "answer": "写实3D骨架先向画面右侧大幅前屈弯腰（01:18-01:23），随后在保持完全相同的右弯姿态下，原地切换为黑白铅笔手绘的简化体块结构草图（椭圆胸腔、桶状骨盆、简化头块与弯曲脊椎管，01:24-01:27）。",
+      "answer_window": [78.0, 87.0],
+      "why_dynamic": "逐字稿只说明构建任意躯干姿势需要理解脊椎，完全未提骨架弯曲方向或由3D骨架原地切换为同姿势铅笔草图；单看 01:23 前任意一帧仅有3D骨架，单看 01:24 后任意一帧仅有铅笔草图，无法得知二者同姿转换过程。"
+    },
+    {
+      "id": "Q2",
+      "category": "motion",
+      "question": "在 02:35-02:48 对比直线脊椎与四拱曲线脊椎的减震差异时，青色线条是如何从3D脊椎图过渡而来的？真人手掌先后进行了怎样的物理演示动作？",
+      "answer": "先在3D脊椎后缘自上而下绘出四段青色拱线（02:35-02:36），随后脊椎与文字消失、四段拱线拉直为竖直青色虚线（02:37-02:38）；真人手掌先从右上方伸入向下按压竖直线，线条僵硬不动（02:39）；手缩回后线条重新弯成四拱曲线（02:42-02:43），手掌再次从右上方下压，曲线呈弹簧状受压弯曲并在手抬起后回弹（02:44-02:47）。",
+      "answer_window": [155.0, 168.0],
+      "why_dynamic": "逐字稿仅抽象提及直线刚硬与四拱减震，未描述青色拱线先拉直再变曲的过渡及真人手掌两次从右上方下压的交互；任何单帧最多只能看到手按直线或手按曲线的某一瞬，无法还原两次按压与曲线受压回弹的完整动态过程。"
+    },
+    {
+      "id": "Q3",
+      "category": "location",
+      "question": "在 02:54-03:26 演示脊椎四段弧度递增规律时，讲者是在画面什么位置、按什么方向手绘参考曲线的？画完整条曲线后最后还补画了什么标记？",
+      "answer": "讲者在画面中央3D脊椎模型的右侧空白处，按自上而下的方向依次手绘颈、胸、腰、骶四段铅笔弧线（02:54-03:19）；整条连续曲线画完后，最后在各段交界与端点处补画了短刻度线（03:20-03:21）以区分四段边界。",
+      "answer_window": [174.0, 206.0],
+      "why_dynamic": "逐字稿只讲解弯曲程度向下递增，未交代在脊椎右侧手绘、自上而下的绘制方向以及完稿后补画分段刻度线；单看绘制中途帧看不到最终补画的刻度线，单看 03:21-03:26 完成帧则无法确认绘制方向及“先画整线、后补刻度”的变化顺序。"
+    },
+    {
+      "id": "Q4",
+      "category": "correction",
+      "question": "在 08:15-08:19 演示头部侧倾画法时，画面最初单独居中展示的是正例还是反例？随后画面如何排版变化并给出修正，具体修改了哪一处的线条？",
+      "answer": "最初单独居中出现的是反例（头向右下方侧倾但脖子两侧轮廓线仍保持竖直僵硬，08:15-08:16）；随后该反例移至画面左侧，画面右侧新增正确画法（08:17-08:18.5），将竖直颈部线条修正为随头部侧倾整体向右弯曲的流畅弧线（左侧拉长弯弧、右侧缩短内收）。",
+      "answer_window": [495.0, 498.5],
+      "why_dynamic": "逐字稿仅说指代句“Instead of drawing this, you would draw this.”，未说明两幅图特征与左右位置；画面草图无对错叉钩标记，单看 08:15-08:16 帧仅有单图看不到修正结果，单看 08:17-08:18.5 双图帧则无法从画面判断哪幅先单独出现以及左移新增的修正过程。"
+    },
+    {
+      "id": "Q5",
+      "category": "order",
+      "question": "在片尾复习段落（08:42-08:45）真人模特示范腰椎左右侧弯时，模特是先向画面哪一侧（模特自身哪一侧）弯曲、回正后再向哪一侧弯曲？",
+      "answer": "模特先向画面右侧（模特自身左侧）侧弯（08:43），回正后（08:44）再向画面左侧（模特自身右侧）侧弯（08:45）。",
+      "answer_window": [522.5, 525.0],
+      "why_dynamic": "逐字稿与画面文字总表仅泛称“lateral bending（左右弯曲）”，未说明先往哪一侧弯；单看 08:43 或 08:45 的任意一帧只能看到模特单侧弯曲的静态瞬间，无法判断先向画面右侧、后向画面左侧的动作先后顺序。"
+    }
+  ]
+}

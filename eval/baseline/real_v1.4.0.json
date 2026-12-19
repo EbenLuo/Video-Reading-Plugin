@@ -1,0 +1,984 @@
+{
+  "version": "1.4.0",
+  "tag": "v1.4.0",
+  "thresholds": [
+    8.0,
+    15.0,
+    25.0
+  ],
+  "summary": {
+    "coverage@8": 0.2854,
+    "coverage@15": 0.3536,
+    "coverage@25": 0.5544,
+    "coverage_full@15": 0.2671,
+    "max_uncovered_s": 39.8,
+    "near_dup_pairs": 1.8,
+    "elapsed_sec": 6.472,
+    "km_recall": 0.3608,
+    "km_recall_w": 0.3798,
+    "km_recall_by_type": {
+      "correction": [
+        6,
+        19,
+        0.316
+      ],
+      "deictic": [
+        12,
+        28,
+        0.429
+      ],
+      "final_state": [
+        29,
+        88,
+        0.33
+      ],
+      "motion": [
+        10,
+        22,
+        0.455
+      ],
+      "other": [
+        1,
+        2,
+        0.5
+      ],
+      "silent_operation": [
+        5,
+        9,
+        0.556
+      ],
+      "transient": [
+        2,
+        18,
+        0.111
+      ]
+    }
+  },
+  "videos": [
+    {
+      "video_key": "bilibili_BV1HhaA6hEsn_p1",
+      "category": "ppt_lecture",
+      "duration_sec": 281.0,
+      "elapsed_sec": 8.26,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "local_ui_change": 26,
+        "scene_change": 3
+      },
+      "keyframe_times": [
+        1.87,
+        8.87,
+        20.87,
+        26.87,
+        41.87,
+        47.87,
+        59.87,
+        65.87,
+        77.87,
+        83.87,
+        95.87,
+        101.87,
+        113.87,
+        119.87,
+        131.87,
+        143.87,
+        149.87,
+        161.87,
+        167.87,
+        179.87,
+        185.87,
+        197.87,
+        203.87,
+        215.87,
+        221.87,
+        236.87,
+        242.87,
+        254.87,
+        260.87,
+        272.87
+      ],
+      "coverage@8": 0.3203,
+      "coverage@15": 0.4804,
+      "coverage@25": 0.7616,
+      "coverage_full@15": 0.2633,
+      "max_uncovered_s": 10.0,
+      "near_dup_pairs": 0,
+      "km_count": 15,
+      "km_recall": 0.5333,
+      "km_recall_w": 0.5385,
+      "km_recall_by_type": {
+        "correction": [
+          0,
+          1
+        ],
+        "deictic": [
+          1,
+          1
+        ],
+        "final_state": [
+          5,
+          11
+        ],
+        "motion": [
+          1,
+          1
+        ],
+        "transient": [
+          1,
+          1
+        ]
+      },
+      "km_missed": [
+        "KM01",
+        "KM03",
+        "KM04",
+        "KM06",
+        "KM07",
+        "KM12",
+        "KM13"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV1pk4y1G7Hx_p1",
+      "category": "ppt_lecture",
+      "duration_sec": 999.0,
+      "elapsed_sec": 5.66,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "local_ui_change": 21,
+        "scene_change": 8
+      },
+      "keyframe_times": [
+        1.88,
+        24.83,
+        66.46,
+        99.75,
+        158.04,
+        191.33,
+        224.62,
+        249.62,
+        282.92,
+        316.21,
+        349.5,
+        382.83,
+        416.12,
+        432.75,
+        466.08,
+        507.71,
+        557.62,
+        590.96,
+        624.25,
+        649.21,
+        682.5,
+        715.83,
+        749.12,
+        782.42,
+        815.71,
+        840.71,
+        882.33,
+        915.62,
+        948.92,
+        982.21
+      ],
+      "coverage@8": 0.3103,
+      "coverage@15": 0.4935,
+      "coverage@25": 0.7728,
+      "coverage_full@15": 0.5105,
+      "max_uncovered_s": 43.0,
+      "near_dup_pairs": 0,
+      "km_count": 20,
+      "km_recall": 0.15,
+      "km_recall_w": 0.1481,
+      "km_recall_by_type": {
+        "deictic": [
+          1,
+          2
+        ],
+        "final_state": [
+          2,
+          12
+        ],
+        "transient": [
+          0,
+          6
+        ]
+      },
+      "km_missed": [
+        "KM02",
+        "KM04",
+        "KM05",
+        "KM06",
+        "KM08",
+        "KM09",
+        "KM10",
+        "KM11",
+        "KM12",
+        "KM13",
+        "KM14",
+        "KM15",
+        "KM16",
+        "KM17",
+        "KM18",
+        "KM19",
+        "KM20"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV1KT41117Q7_p1",
+      "category": "ide_coding",
+      "duration_sec": 393.0,
+      "elapsed_sec": 8.38,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "local_ui_change": 29
+      },
+      "keyframe_times": [
+        1.86,
+        16.26,
+        29.34,
+        42.42,
+        55.54,
+        68.62,
+        81.74,
+        94.82,
+        107.94,
+        121.02,
+        134.14,
+        147.26,
+        160.34,
+        173.42,
+        186.54,
+        199.66,
+        212.74,
+        225.82,
+        238.94,
+        252.02,
+        265.14,
+        278.26,
+        291.34,
+        304.42,
+        317.54,
+        330.62,
+        343.74,
+        356.82,
+        369.94,
+        383.06
+      ],
+      "coverage@8": 0.2061,
+      "coverage@15": 0.2774,
+      "coverage@25": 0.944,
+      "coverage_full@15": 0.2163,
+      "max_uncovered_s": 13.0,
+      "near_dup_pairs": 0,
+      "km_count": 16,
+      "km_recall": 0.5625,
+      "km_recall_w": 0.5952,
+      "km_recall_by_type": {
+        "correction": [
+          1,
+          2
+        ],
+        "deictic": [
+          2,
+          3
+        ],
+        "final_state": [
+          4,
+          8
+        ],
+        "motion": [
+          0,
+          1
+        ],
+        "silent_operation": [
+          1,
+          1
+        ],
+        "transient": [
+          1,
+          1
+        ]
+      },
+      "km_missed": [
+        "KM02",
+        "KM03",
+        "KM04",
+        "KM09",
+        "KM10",
+        "KM11",
+        "KM15"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV1wc3izUEUb_p1",
+      "category": "ide_coding",
+      "duration_sec": 1051.0,
+      "elapsed_sec": 8.75,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "scene_change": 18,
+        "chapter": 1,
+        "local_ui_change": 10
+      },
+      "keyframe_times": [
+        1.87,
+        34.9,
+        69.93,
+        100.37,
+        140.0,
+        175.03,
+        210.07,
+        245.1,
+        280.13,
+        315.17,
+        350.2,
+        385.23,
+        420.27,
+        455.3,
+        490.33,
+        525.37,
+        560.4,
+        595.43,
+        630.47,
+        665.5,
+        700.53,
+        735.57,
+        770.6,
+        805.63,
+        840.67,
+        875.7,
+        910.73,
+        945.77,
+        980.8,
+        1015.83
+      ],
+      "coverage@8": 0.3045,
+      "coverage@15": 0.3711,
+      "coverage@25": 0.5756,
+      "coverage_full@15": 0.0704,
+      "max_uncovered_s": 34.0,
+      "near_dup_pairs": 0,
+      "km_count": 20,
+      "km_recall": 0.2,
+      "km_recall_w": 0.1964,
+      "km_recall_by_type": {
+        "correction": [
+          0,
+          1
+        ],
+        "deictic": [
+          0,
+          3
+        ],
+        "final_state": [
+          2,
+          12
+        ],
+        "motion": [
+          1,
+          1
+        ],
+        "silent_operation": [
+          1,
+          2
+        ],
+        "transient": [
+          0,
+          1
+        ]
+      },
+      "km_missed": [
+        "KM01",
+        "KM02",
+        "KM04",
+        "KM05",
+        "KM06",
+        "KM07",
+        "KM08",
+        "KM09",
+        "KM10",
+        "KM11",
+        "KM12",
+        "KM14",
+        "KM16",
+        "KM17",
+        "KM18",
+        "KM20"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV1os411M7D9_p5",
+      "category": "whiteboard_drawing",
+      "duration_sec": 656.0,
+      "elapsed_sec": 5.22,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "scene_change": 22,
+        "local_ui_change": 7
+      },
+      "keyframe_times": [
+        1.88,
+        16.26,
+        38.13,
+        60.0,
+        81.87,
+        103.74,
+        125.61,
+        147.48,
+        169.35,
+        191.22,
+        213.09,
+        234.96,
+        256.79,
+        278.66,
+        300.53,
+        322.4,
+        344.27,
+        366.14,
+        388.01,
+        409.88,
+        431.75,
+        453.62,
+        475.49,
+        497.36,
+        519.19,
+        541.06,
+        562.93,
+        584.8,
+        606.67,
+        628.54
+      ],
+      "coverage@8": 0.2652,
+      "coverage@15": 0.2835,
+      "coverage@25": 0.375,
+      "coverage_full@15": 0.1463,
+      "max_uncovered_s": 26.0,
+      "near_dup_pairs": 1,
+      "km_count": 18,
+      "km_recall": 0.2222,
+      "km_recall_w": 0.234,
+      "km_recall_by_type": {
+        "correction": [
+          1,
+          2
+        ],
+        "deictic": [
+          0,
+          1
+        ],
+        "final_state": [
+          2,
+          9
+        ],
+        "motion": [
+          1,
+          5
+        ],
+        "transient": [
+          0,
+          1
+        ]
+      },
+      "km_missed": [
+        "KM01",
+        "KM03",
+        "KM04",
+        "KM05",
+        "KM06",
+        "KM07",
+        "KM08",
+        "KM09",
+        "KM10",
+        "KM11",
+        "KM12",
+        "KM13",
+        "KM15",
+        "KM16"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV1AP411n7fb_p1",
+      "category": "whiteboard_drawing",
+      "duration_sec": 1220.0,
+      "elapsed_sec": 6.13,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "scene_change": 22,
+        "local_ui_change": 7
+      },
+      "keyframe_times": [
+        1.88,
+        40.55,
+        81.21,
+        121.88,
+        162.55,
+        203.21,
+        243.88,
+        284.55,
+        325.21,
+        365.88,
+        406.55,
+        447.21,
+        487.88,
+        528.55,
+        569.21,
+        609.88,
+        650.55,
+        691.21,
+        731.88,
+        772.55,
+        813.21,
+        853.88,
+        894.55,
+        935.21,
+        975.88,
+        1016.55,
+        1057.21,
+        1097.88,
+        1138.55,
+        1179.21
+      ],
+      "coverage@8": 0.3484,
+      "coverage@15": 0.3992,
+      "coverage@25": 0.4098,
+      "coverage_full@15": 0.2295,
+      "max_uncovered_s": 40.0,
+      "near_dup_pairs": 0,
+      "km_count": 19,
+      "km_recall": 0.6842,
+      "km_recall_w": 0.7619,
+      "km_recall_by_type": {
+        "correction": [
+          1,
+          2
+        ],
+        "deictic": [
+          4,
+          6
+        ],
+        "final_state": [
+          7,
+          8
+        ],
+        "motion": [
+          1,
+          1
+        ],
+        "silent_operation": [
+          0,
+          1
+        ],
+        "transient": [
+          0,
+          1
+        ]
+      },
+      "km_missed": [
+        "KM01",
+        "KM06",
+        "KM10",
+        "KM15",
+        "KM16",
+        "KM17"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV1DB4y1D77d_p1",
+      "category": "software_operation",
+      "duration_sec": 997.0,
+      "elapsed_sec": 5.01,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "local_ui_change": 22,
+        "scene_change": 7
+      },
+      "keyframe_times": [
+        1.88,
+        16.5,
+        49.71,
+        82.96,
+        116.21,
+        149.42,
+        182.67,
+        215.88,
+        249.12,
+        282.33,
+        315.58,
+        357.12,
+        390.38,
+        423.58,
+        456.83,
+        490.04,
+        531.58,
+        564.83,
+        598.08,
+        631.29,
+        664.54,
+        697.75,
+        731.0,
+        764.25,
+        797.46,
+        830.71,
+        863.96,
+        897.17,
+        930.42,
+        963.62
+      ],
+      "coverage@8": 0.1535,
+      "coverage@15": 0.2016,
+      "coverage@25": 0.2668,
+      "coverage_full@15": 0.2066,
+      "max_uncovered_s": 40.0,
+      "near_dup_pairs": 0,
+      "km_count": 18,
+      "km_recall": 0.5556,
+      "km_recall_w": 0.6053,
+      "km_recall_by_type": {
+        "correction": [
+          2,
+          3
+        ],
+        "deictic": [
+          3,
+          4
+        ],
+        "final_state": [
+          3,
+          6
+        ],
+        "motion": [
+          1,
+          1
+        ],
+        "other": [
+          1,
+          1
+        ],
+        "silent_operation": [
+          0,
+          1
+        ],
+        "transient": [
+          0,
+          2
+        ]
+      },
+      "km_missed": [
+        "KM02",
+        "KM03",
+        "KM04",
+        "KM07",
+        "KM14",
+        "KM16",
+        "KM17",
+        "KM18"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV1Jh4y1s7Va_p1",
+      "category": "software_operation",
+      "duration_sec": 2313.0,
+      "elapsed_sec": 6.61,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "scene_change": 27,
+        "local_ui_change": 2
+      },
+      "keyframe_times": [
+        1.86,
+        76.96,
+        154.06,
+        231.16,
+        308.26,
+        385.36,
+        462.46,
+        539.56,
+        616.66,
+        693.76,
+        770.86,
+        828.69,
+        905.79,
+        982.89,
+        1059.99,
+        1137.09,
+        1214.19,
+        1291.29,
+        1368.39,
+        1445.49,
+        1522.59,
+        1599.69,
+        1676.79,
+        1753.89,
+        1830.99,
+        1908.09,
+        1985.19,
+        2043.02,
+        2120.12,
+        2197.22
+      ],
+      "coverage@8": 0.0199,
+      "coverage@15": 0.0307,
+      "coverage@25": 0.0497,
+      "coverage_full@15": 0.0208,
+      "max_uncovered_s": 115.0,
+      "near_dup_pairs": 0,
+      "km_count": 20,
+      "km_recall": 0.2,
+      "km_recall_w": 0.1957,
+      "km_recall_by_type": {
+        "correction": [
+          1,
+          1
+        ],
+        "deictic": [
+          1,
+          3
+        ],
+        "final_state": [
+          0,
+          7
+        ],
+        "motion": [
+          1,
+          2
+        ],
+        "other": [
+          0,
+          1
+        ],
+        "silent_operation": [
+          1,
+          2
+        ],
+        "transient": [
+          0,
+          4
+        ]
+      },
+      "km_missed": [
+        "KM03",
+        "KM04",
+        "KM05",
+        "KM07",
+        "KM08",
+        "KM09",
+        "KM10",
+        "KM11",
+        "KM12",
+        "KM13",
+        "KM14",
+        "KM16",
+        "KM17",
+        "KM18",
+        "KM19",
+        "KM20"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV16b411c7bH_p1",
+      "category": "animation_review",
+      "duration_sec": 1443.0,
+      "elapsed_sec": 5.67,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "local_ui_change": 22,
+        "scene_change": 7
+      },
+      "keyframe_times": [
+        1.88,
+        47.97,
+        96.05,
+        144.19,
+        192.28,
+        240.37,
+        288.45,
+        336.59,
+        384.68,
+        432.77,
+        480.86,
+        528.99,
+        577.08,
+        625.17,
+        673.26,
+        721.39,
+        769.48,
+        817.57,
+        865.66,
+        913.79,
+        961.88,
+        1010.01,
+        1058.06,
+        1106.19,
+        1154.28,
+        1202.37,
+        1250.46,
+        1298.59,
+        1346.68,
+        1394.77
+      ],
+      "coverage@8": 0.0568,
+      "coverage@15": 0.1026,
+      "coverage@25": 0.3922,
+      "coverage_full@15": 0.1116,
+      "max_uncovered_s": 48.0,
+      "near_dup_pairs": 0,
+      "km_count": 20,
+      "km_recall": 0.35,
+      "km_recall_w": 0.375,
+      "km_recall_by_type": {
+        "correction": [
+          0,
+          4
+        ],
+        "deictic": [
+          0,
+          3
+        ],
+        "final_state": [
+          3,
+          6
+        ],
+        "motion": [
+          3,
+          6
+        ],
+        "silent_operation": [
+          1,
+          1
+        ]
+      },
+      "km_missed": [
+        "KM01",
+        "KM02",
+        "KM03",
+        "KM04",
+        "KM05",
+        "KM06",
+        "KM08",
+        "KM11",
+        "KM14",
+        "KM15",
+        "KM17",
+        "KM18",
+        "KM19"
+      ],
+      "annotation_status": "unreviewed"
+    },
+    {
+      "video_key": "bilibili_BV13B4y1a7ae_p1",
+      "category": "animation_review",
+      "duration_sec": 2550.0,
+      "elapsed_sec": 5.03,
+      "keyframes": 30,
+      "reasons": {
+        "opening": 1,
+        "interval": 1,
+        "local_ui_change": 28
+      },
+      "keyframe_times": [
+        1.88,
+        446.11,
+        531.11,
+        573.62,
+        658.62,
+        722.39,
+        828.62,
+        871.12,
+        956.12,
+        998.62,
+        1083.62,
+        1126.12,
+        1274.86,
+        1317.36,
+        1402.36,
+        1487.36,
+        1529.86,
+        1636.13,
+        1678.63,
+        1763.64,
+        1806.14,
+        1912.37,
+        1954.87,
+        2039.87,
+        2082.37,
+        2188.6,
+        2231.1,
+        2316.11,
+        2358.61,
+        2486.11
+      ],
+      "coverage@8": 0.8694,
+      "coverage@15": 0.8961,
+      "coverage@25": 0.9965,
+      "coverage_full@15": 0.8961,
+      "max_uncovered_s": 29.0,
+      "near_dup_pairs": 17,
+      "km_count": 20,
+      "km_recall": 0.15,
+      "km_recall_w": 0.1481,
+      "km_recall_by_type": {
+        "correction": [
+          0,
+          3
+        ],
+        "deictic": [
+          0,
+          2
+        ],
+        "final_state": [
+          1,
+          9
+        ],
+        "motion": [
+          1,
+          4
+        ],
+        "silent_operation": [
+          1,
+          1
+        ],
+        "transient": [
+          0,
+          1
+        ]
+      },
+      "km_missed": [
+        "KM01",
+        "KM02",
+        "KM03",
+        "KM04",
+        "KM05",
+        "KM06",
+        "KM07",
+        "KM08",
+        "KM09",
+        "KM10",
+        "KM12",
+        "KM13",
+        "KM14",
+        "KM16",
+        "KM17",
+        "KM18",
+        "KM20"
+      ],
+      "annotation_status": "unreviewed"
+    }
+  ]
+}

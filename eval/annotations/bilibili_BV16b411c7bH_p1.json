@@ -1,0 +1,209 @@
+{
+  "video_key": "bilibili_BV16b411c7bH_p1",
+  "annotator": "ai-draft",
+  "review_status": "unreviewed",
+  "key_moments": [
+    {
+      "id": "KM01",
+      "window": [21.0, 30.0],
+      "type": "motion",
+      "importance": 2,
+      "desc": "弹跳球对比：左侧带 STRETCH/SQUASH 的球下落时拉长、触地压扁，右侧 NO STRETCH/NO SQUASH 的球始终正圆；需看运动轨迹（残影）才能体会差别",
+      "evidence": "sheet_001 00:21-00:30；逐字稿'Here's a bouncing ball that has Squash and Stretch... See the difference?'"
+    },
+    {
+      "id": "KM02",
+      "window": [68.5, 74.0],
+      "type": "motion",
+      "importance": 2,
+      "desc": "YES/NO 方块对比：YES 方块由高窄变为扁宽、面积不变；NO 方块变形时整体缩小，体积不守恒",
+      "evidence": "sheet_001 01:09-01:12；grab 01:10、01:13；逐字稿'keep the volume of the object consistent'"
+    },
+    {
+      "id": "KM03",
+      "window": [78.0, 82.5],
+      "type": "correction",
+      "importance": 3,
+      "desc": "（反例）错误的拉伸/压扁球被红色大叉划掉，随后用红色液体填充标注：拉长的球'too big'（液体装不满），压扁的球'too small'（液体溢出）；01:22 给出修正版：拉长变窄、压扁变宽，红色填满且体积一致",
+      "evidence": "sheet_002 01:18-01:21；grab 01:19（红叉）、01:20（too big/too small）、01:22（正例）；逐字稿'This is what you should not do'"
+    },
+    {
+      "id": "KM04",
+      "window": [200.3, 202.0],
+      "type": "deictic",
+      "importance": 2,
+      "desc": "红圈依次圈出角色高举的手（03:20.5）与裤子口袋（03:21.5），指明观众必须注意到的'手和口袋'",
+      "evidence": "sheet_003 03:21；grab 03:20.5、03:21.5；逐字稿'the viewer notices the hand and the pocket'"
+    },
+    {
+      "id": "KM05",
+      "window": [250.0, 254.8],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "多级预备动作分解图完成态：begin → pre-anticipate → anticipate → pre-action → action 五个姿势并列标注，下方为完整出拳动画",
+      "evidence": "sheet_004 04:09-04:12；grab 04:10、04:12、04:14；逐字稿只说'winding up for his wind up'，未给出五个阶段名称"
+    },
+    {
+      "id": "KM06",
+      "window": [278.0, 287.0],
+      "type": "deictic",
+      "importance": 2,
+      "desc": "好的演出示范：聚光灯依次照亮走向香蕉皮的人 → 大笑起哄的人群 → 摔倒后坐地沮丧的人，对应讲者'look at this. Now look at this'",
+      "evidence": "sheet_004 04:36-04:45；grab 04:39、04:40.5、04:42、04:43.5、04:45；逐字稿'look at this. Now look at this. And now look at this.'"
+    },
+    {
+      "id": "KM07",
+      "window": [289.0, 293.5],
+      "type": "silent_operation",
+      "importance": 2,
+      "desc": "无讲解的坏演出示范：画面全亮无引导，人群已在大笑指点而主角才走向香蕉皮、随后滑倒坐地，多个角色同时争夺注意力",
+      "evidence": "sheet_004 04:48-04:51；grab 04:49.5、04:51、04:52.5；逐字稿 04:49-04:53 无语音"
+    },
+    {
+      "id": "KM08",
+      "window": [311.0, 314.5],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "取景框构图：红色竖虚线先标出画面中线，再标出三分线位置，说明主体应置于中央或三分线上",
+      "evidence": "sheet_005 05:12；grab 05:11.5；逐字稿'either in the center of the screen or in one of the thirds'"
+    },
+    {
+      "id": "KM09",
+      "window": [420.0, 440.0],
+      "type": "motion",
+      "importance": 2,
+      "desc": "Pose to pose 与 Straight ahead 对比：标有 POSE TO POSE 的跳跃准确落在右侧平台上；随后的逐帧版本跳跃位置失准，并演示角色在行走中逐渐缩小（beginning 大、end 小）",
+      "evidence": "sheet_006 07:00-07:18；grab 07:11、07:16；逐字稿'straight ahead animation can lead to the character changing size or being on a different level'"
+    },
+    {
+      "id": "KM10",
+      "window": [527.0, 531.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "Pose to Pose 词汇完成态：红色=Keys（起止关键姿势）、蓝色=Extremes（极限姿势）、黄色=Breakdowns（过渡姿势），三层颜色叠加在跳跃弧线上",
+      "evidence": "sheet_007 08:42、sheet_008 08:45-08:48；grab 08:42/08:44/08:47/08:48；逐字稿只念术语，颜色对应只能看画面"
+    },
+    {
+      "id": "KM11",
+      "window": [591.0, 600.0],
+      "type": "motion",
+      "importance": 2,
+      "desc": "猫咪 with/without 跟随与重叠动作对比：左侧（with）猫跳跃时尾巴等附属部分拖在身体后面、停下后继续摆动再回位；右侧（without）附属部分与身体同步，显得僵硬",
+      "evidence": "sheet_008 09:51-09:57；逐字稿'Here's a character with and without follow through'"
+    },
+    {
+      "id": "KM12",
+      "window": [710.0, 722.0],
+      "type": "motion",
+      "importance": 3,
+      "desc": "运动曲线：上方物体沿直线（linear）曲线匀速运动，随后曲线变为 S 形样条（spline），物体残影在两端密集、中间稀疏，呈慢入慢出",
+      "evidence": "sheet_010 11:51-12:00；逐字稿'changing the motion curves from linear to spline'"
+    },
+    {
+      "id": "KM13",
+      "window": [807.0, 819.0],
+      "type": "final_state",
+      "importance": 3,
+      "desc": "弧线运动的曲线图：红色 x 曲线保持直线（匀速），蓝色 y 曲线由折线变为抛物线（慢入慢出），上方小球轨迹由尖角变为圆弧",
+      "evidence": "sheet_011 13:27-13:36；逐字稿'keeping the movement in the x-axis constant, but giving the y-axis a slow-in and slow-out'"
+    },
+    {
+      "id": "KM14",
+      "window": [828.0, 838.0],
+      "type": "correction",
+      "importance": 3,
+      "desc": "（反例）在两个关键姿势之间取直线中点插值，中间的矩形落在斜虚线上、长度明显缩短；（正例）以支点为圆心画出弧线参考（虚线圆），矩形沿弧旋转、长度不变",
+      "evidence": "sheet_012 13:48-13:57；grab 13:49、13:50.5、13:56；逐字稿'calculating the midpoint like this and the shape of the object to shrink'"
+    },
+    {
+      "id": "KM15",
+      "window": [887.5, 889.3],
+      "type": "correction",
+      "importance": 2,
+      "desc": "'Secondary Action is not Overlapping Action' 标题下，帽子/披风随风摆动的重叠动作示例被红色大叉划掉，强调次要动作≠重叠动作",
+      "evidence": "sheet_012 14:48；grab 14:46.5（无叉）、14:49.5（已切走）；逐字稿'according to Frank and Ollie, it means something very different'"
+    },
+    {
+      "id": "KM16",
+      "window": [996.0, 1043.0],
+      "type": "motion",
+      "importance": 3,
+      "desc": "Timing 示范：头部从一侧肩膀倾向另一侧，下方 begin/end 之间的小圆点数量从 0 逐步增加到 10 个中间帧，实心点标示当前帧；需看节奏变化体会 0~10 帧各自含义",
+      "evidence": "sheet_014 16:36-17:21；逐字稿'with no in-betweens... with ten in between he is stretching a sore muscle'"
+    },
+    {
+      "id": "KM17",
+      "window": [1174.0, 1179.0],
+      "type": "deictic",
+      "importance": 3,
+      "desc": "洋葱皮叠帧：先用多个红圈圈出数个不那么夸张的帧，再改为只圈住中间被极度拉长的那一帧，说明快速动作里只有一帧极端",
+      "evidence": "sheet_016 19:33-19:39；grab 19:35（多圈）、19:36-19:38（单圈）；逐字稿'This still frame looks way too extreme... only one of them is very extreme'"
+    },
+    {
+      "id": "KM18",
+      "window": [1262.0, 1271.0],
+      "type": "correction",
+      "importance": 2,
+      "desc": "（反例）两条平行对称直线被红色禁止符号划掉；（正例）改为一直一曲/错位的两条曲线，显得更自然有立体感",
+      "evidence": "sheet_017 21:03-21:09；grab 21:03、21:05、21:08；逐字稿'avoid symmetry... pair a straight line with a curved line'"
+    },
+    {
+      "id": "KM19",
+      "window": [1371.0, 1378.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "插画版与动画版人物对照：红线把左侧高细节插画的部件映射到右侧简化版，左图上被舍弃的细节打红叉",
+      "evidence": "sheet_019 22:51-22:57；grab 22:54；逐字稿'difference between drawing for illustration and drawing for animation'"
+    },
+    {
+      "id": "KM20",
+      "window": [1392.5, 1399.0],
+      "type": "final_state",
+      "importance": 2,
+      "desc": "机器人佣兵改造：先用红线高亮要保留并强调的少数细节，再变成轮廓更简洁的新造型",
+      "evidence": "sheet_019 23:12-23:18；grab 23:12、23:13、23:18；逐字稿'Let's pick a few details and emphasize them, remove the rest, and change his shape'"
+    }
+  ],
+  "dynamic_questions": [
+    {
+      "id": "Q1",
+      "category": "order",
+      "question": "讲者说'look at this. Now look at this. And now look at this'时，聚光灯依次照亮了哪些角色？",
+      "answer": "先照亮走向香蕉皮的人（约04:39），再照亮大笑指点的人群（约04:40），然后照亮摔倒后坐在地上沮丧的人（约04:42），之后循环",
+      "answer_window": [278.0, 287.0],
+      "why_dynamic": "逐字稿只有'看这里'而无对象；单帧只能看到一盏聚光灯，需要连续画面才能知道照亮顺序"
+    },
+    {
+      "id": "Q2",
+      "category": "location",
+      "question": "在'用预备动作误导观众'的演示中，角色们的视线被引向画面哪一侧？花最终出现在哪一侧？",
+      "answer": "头像先转向并聚集在画面右侧、朝右看；花随后突然出现在画面左侧边缘（约03:44）",
+      "answer_window": [220.0, 226.0],
+      "why_dynamic": "逐字稿只说'一个方向/另一侧'，没有说明左右；需看头像转向与花出现的先后过程"
+    },
+    {
+      "id": "Q3",
+      "category": "correction",
+      "question": "讲解体积守恒的错误示范时，画面先后用什么方式标出错误？修正后的球有什么变化？",
+      "answer": "先用红色大叉划掉整组球（01:19），再用红色液体填充标注拉长的球'too big'、压扁的球'too small'并溢出（01:20）；修正版中拉长的球变窄、压扁的球变宽，红色刚好填满（01:22）",
+      "answer_window": [78.0, 83.0],
+      "why_dynamic": "需要依次看到打叉、填液标注、修正三个状态，任一单帧都无法看出完整的纠错过程，逐字稿也未描述标注方式"
+    },
+    {
+      "id": "Q4",
+      "category": "change",
+      "question": "Pose to Pose 词汇演示中，Keys、Extremes、Breakdowns 分别以什么颜色、按什么顺序加到画面上？",
+      "answer": "先出现红色的 Keys（两端站立/落地姿势，08:42），再加入蓝色的 Extremes（蹲伏与空中蜷身，08:44），最后加入黄色的 Breakdowns（连接的伸展姿势，08:47）",
+      "answer_window": [521.0, 530.0],
+      "why_dynamic": "最终帧三种颜色同时存在，必须看到每个术语出现时新增的是哪种颜色才能确定对应关系；逐字稿不含颜色信息"
+    },
+    {
+      "id": "Q5",
+      "category": "order",
+      "question": "在洋葱皮叠帧画面上，红圈标注是如何变化的？",
+      "answer": "先同时出现多个红圈，圈住多个不太夸张的帧（约19:34-19:35）；随后改为只用一个红色椭圆圈住中间被极度拉长的那一帧（约19:36-19:38）",
+      "answer_window": [1173.0, 1179.0],
+      "why_dynamic": "红圈从多个变为一个，单帧只能看到其中一种状态；逐字稿没有提到圈注"
+    }
+  ]
+}

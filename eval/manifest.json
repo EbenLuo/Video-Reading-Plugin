@@ -1,0 +1,92 @@
+[
+  {
+    "video_key": "bilibili_BV1HhaA6hEsn_p1",
+    "category": "ppt_lecture",
+    "title": "RAG 进阶｜什么是混合检索？RRF 分数融合原理讲解，向量 + 关键词检索结合，解决单一检索召回短板",
+    "url": "https://www.bilibili.com/video/BV1HhaA6hEsn/?p=1",
+    "duration_sec": 281.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_base"
+  },
+  {
+    "video_key": "bilibili_BV1pk4y1G7Hx_p1",
+    "category": "ppt_lecture",
+    "title": "12.下肢肌——系统解剖学 局部解剖学",
+    "url": "https://www.bilibili.com/video/BV1pk4y1G7Hx/?p=1",
+    "duration_sec": 999.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_base"
+  },
+  {
+    "video_key": "bilibili_BV1KT41117Q7_p1",
+    "category": "ide_coding",
+    "title": "blender bpy获取几何节点属性数据",
+    "url": "https://www.bilibili.com/video/BV1KT41117Q7/?p=1",
+    "duration_sec": 393.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_base"
+  },
+  {
+    "video_key": "bilibili_BV1wc3izUEUb_p1",
+    "category": "ide_coding",
+    "title": "使用Python构建RAG系统 —— 用代码还原 RAG系统的每个细节",
+    "url": "https://www.bilibili.com/video/BV1wc3izUEUb/?p=1",
+    "duration_sec": 1051.0,
+    "chapters": 4,
+    "transcript_source": "faster_whisper_base"
+  },
+  {
+    "video_key": "bilibili_BV1os411M7D9_p5",
+    "category": "whiteboard_drawing",
+    "title": "【绘画教程】proko 的人体解剖课程（熟肉）（合集） [P5: 脊椎的结构]",
+    "url": "https://www.bilibili.com/video/BV1os411M7D9/?p=5",
+    "duration_sec": 656.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_base"
+  },
+  {
+    "video_key": "bilibili_BV1AP411n7fb_p1",
+    "category": "whiteboard_drawing",
+    "title": "【人体教程】全网最全人体肌肉解析。",
+    "url": "https://www.bilibili.com/video/BV1AP411n7fb/?p=1",
+    "duration_sec": 1220.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_base"
+  },
+  {
+    "video_key": "bilibili_BV1DB4y1D77d_p1",
+    "category": "software_operation",
+    "title": "Blender 新手保姆级教程 UV展开不求人 如何标记缝合边",
+    "url": "https://www.bilibili.com/video/BV1DB4y1D77d/?p=1",
+    "duration_sec": 997.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_base"
+  },
+  {
+    "video_key": "bilibili_BV1Jh4y1s7Va_p1",
+    "category": "software_operation",
+    "title": "blender教程丨第⑬集-卡通角色建模教程【衣服外套建模】~初级到中级教程~",
+    "url": "https://www.bilibili.com/video/BV1Jh4y1s7Va/?p=1",
+    "duration_sec": 2313.0,
+    "chapters": 5,
+    "transcript_source": "faster_whisper_tiny"
+  },
+  {
+    "video_key": "bilibili_BV16b411c7bH_p1",
+    "category": "animation_review",
+    "title": "【动画原则】12 Principles of Animation (Official Full Series)动画十二大原则",
+    "url": "https://www.bilibili.com/video/BV16b411c7bH/?p=1",
+    "duration_sec": 1443.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_tiny"
+  },
+  {
+    "video_key": "bilibili_BV13B4y1a7ae_p1",
+    "category": "animation_review",
+    "title": "乙人改动画——7.跳跃过程问题（原速讲解）",
+    "url": "https://www.bilibili.com/video/BV13B4y1a7ae/?p=1",
+    "duration_sec": 2550.0,
+    "chapters": 0,
+    "transcript_source": "faster_whisper_base"
+  }
+]
