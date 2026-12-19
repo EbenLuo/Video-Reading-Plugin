@@ -16,7 +16,12 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 SERVER_DIR = ROOT_DIR / "server"
 sys.path.insert(0, str(SERVER_DIR))
 
-from attention import build_attention_hints, format_attention_hints_markdown
+from attention import (
+    build_activity_sparkline,
+    build_attention_hints,
+    format_attention_hints_markdown,
+    render_interleaved_segment,
+)
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from providers import extract_chapters_from_description
 from transcript_engine import (
@@ -324,6 +329,36 @@ def test_audio_anchors_hints_and_advisories() -> None:
     assert lint_study_note_advisories(rich_note) == []
 
 
+def test_interleaved_transcript_and_sparkline() -> None:
+    """Verifies P2 visual activity sparkline and chronological audio-visual interleaved rendering."""
+    timeline = {
+        "t": [0.0, 15.0, 30.0, 45.0, 60.0],
+        "g": [0.0, 2.0, 18.0, 4.0, 0.5],
+        "l": [0.0, 5.0, 30.0, 10.0, 1.0],
+        "m8": [0.0, 8.0, 40.0, 12.0, 1.0],
+    }
+    spark = build_activity_sparkline(timeline, 0.0, 60.0, bin_sec=15.0)
+    assert len(spark) == 8
+    assert max(spark) > min(spark)
+
+    seg = {"segment_index": 1, "start_time": 0.0, "end_time": 60.0}
+    cues = [
+        {"start": 5.0, "end": 8.0, "text": "大家看这一行代码"},
+        {"start": 36.0, "end": 39.0, "text": "不对，等一下，退回去"},
+    ]
+    anchors = detect_audio_anchors(cues, total_duration=60.0)
+    events = [
+        {"type": "local_change", "start": 10.0, "end": 15.0, "loc": "右下"},
+        {"type": "revisit", "t": 38.0, "start": 38.0, "end": 38.0, "revisit_of_t": 0.0},
+    ]
+    kfs = [{"index": 1, "timestamp": 12.0, "reason": "local_change", "path": "/tmp/kf_001.jpg"}]
+    rendered = render_interleaved_segment(seg, cues, events, anchors, kfs)
+    assert "〔指示〕" in rendered and "〔纠正〕" in rendered
+    assert "局部变化（右下）" in rendered
+    assert "疑似反例/撤销区间" in rendered
+    assert rendered.index("[00:05]") < rendered.index("[00:10-00:15]") < rendered.index("[00:12]") < rendered.index("[00:38]")
+
+
 def test_mcp_stdio_handshake() -> None:
     import anyio
     from mcp import ClientSession, StdioServerParameters, stdio_client
@@ -364,5 +399,6 @@ if __name__ == "__main__":
     test_overview_graceful_error_handling()
     test_subsecond_motion_burst_parsing_and_sheet()
     test_audio_anchors_hints_and_advisories()
+    test_interleaved_transcript_and_sparkline()
     test_mcp_stdio_handshake()
     print("ALL_V1_4_PLUGIN_TESTS_PASSED")

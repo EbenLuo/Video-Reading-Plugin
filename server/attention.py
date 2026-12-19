@@ -250,3 +250,176 @@ def format_attention_hints_markdown(hints: list[dict[str, Any]]) -> str:
             f"   → `zoom_timestamps=\"{h['zoom']}\"`"
         )
     return "\n".join(lines)
+
+
+_SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def build_activity_sparkline(
+    visual_timeline: dict[str, Any] | None,
+    start: float,
+    end: float,
+    bin_sec: float = 15.0,
+) -> str:
+    """Renders a compact Unicode sparkline of visual activity across `[start, end]`."""
+    tl = visual_timeline or {}
+    ts: list[float] = tl.get("t") or []
+    if not ts or end <= start:
+        return ""
+    g: list[float] = tl.get("g") or []
+    l: list[float] = tl.get("l") or []
+    m8: list[float] = tl.get("m8") or []
+    n_bins = max(8, min(32, int(round((end - start) / max(1.0, bin_sec)))))
+    width = (end - start) / n_bins
+    buckets = [0.0] * n_bins
+
+    for idx, t in enumerate(ts):
+        if t < start or t > end:
+            continue
+        b = min(n_bins - 1, max(0, int((t - start) / width)))
+        gv = float(g[idx]) / 15.0 if idx < len(g) else 0.0
+        lv = float(l[idx]) / 25.0 if idx < len(l) else 0.0
+        mv = float(m8[idx]) / 30.0 if idx < len(m8) else 0.0
+        act = min(1.0, max(gv, lv, mv))
+        if act > buckets[b]:
+            buckets[b] = act
+
+    return "".join(_SPARK_BLOCKS[min(len(_SPARK_BLOCKS) - 1, int(round(v * (len(_SPARK_BLOCKS) - 1))))] for v in buckets)
+
+
+_EVENT_PRIORITY = {
+    "silent_active": 6,
+    "revisit": 5,
+    "scroll": 4,
+    "continuous_motion": 4,
+    "scene_cut": 3,
+    "local_change": 2,
+}
+
+_ANCHOR_BADGE = {
+    "deictic": "〔指示〕",
+    "correction": "〔纠正〕",
+    "emphasis": "〔重点〕",
+}
+
+
+def _format_event_line(ev: dict[str, Any], correction_times: list[float]) -> str:
+    etype = ev.get("type", "")
+    st = float(ev.get("start", ev.get("t", 0.0)))
+    et = float(ev.get("end", st))
+    span = max(0.0, et - st)
+    st_lbl = _fmt_sec(st)
+    et_lbl = _fmt_sec(et)
+    ts_part = f"[{st_lbl}]" if span < 1.5 or st_lbl == et_lbl else f"[{st_lbl}-{et_lbl}]"
+    loc = ev.get("loc") or ""
+    loc_tag = f"（{loc}）" if loc and loc != "全屏" else ""
+
+    if etype == "scene_cut":
+        return f"{ts_part} 〔视觉〕全屏切换"
+    if etype == "revisit":
+        ref_t = ev.get("revisit_of_t")
+        ref_idx = ev.get("revisit_of_index")
+        if ref_idx:
+            ref_str = f"#{int(ref_idx):02d} [{_fmt_sec(float(ref_t or 0.0))}]"
+        elif ref_t is not None:
+            ref_str = f"[{_fmt_sec(float(ref_t))}]"
+        else:
+            ref_str = "先前"
+        near_corr = any(-6.0 <= (st - ct) <= 4.0 for ct in correction_times)
+        extra = " → ⚠️ 疑似反例/撤销区间" if near_corr else ""
+        return f"{ts_part} 〔视觉〕回到 {ref_str} 画面状态{extra}"
+    if etype == "scroll":
+        d_txt = "向下" if ev.get("dir") == "down" else ("向上" if ev.get("dir") == "up" else "")
+        return f"{ts_part} 〔视觉〕{d_txt}滚动{loc_tag} · {span:.0f}s"
+    if etype == "continuous_motion":
+        step = 0.25 if span <= 6.0 else 0.5
+        z_et = st + min(span, step * 16.0)
+        return f'{ts_part} 〔视觉〕连续动作{loc_tag} · {span:.0f}s → 建议连拍 "{_fmt_sec(st)}-{_fmt_sec(z_et)}@{step:g}"'
+    if etype == "local_change":
+        return f"{ts_part} 〔视觉〕局部变化{loc_tag} · {span:.0f}s"
+    if etype == "silent_active":
+        step = 0.5 if span <= 12.0 else 1.0
+        z_et = st + min(span, step * 14.0)
+        return f'{ts_part} 〔视觉〕⚠️ 无讲解连续操作{loc_tag} · {span:.0f}s → 建议 zoom "{_fmt_sec(st)}-{_fmt_sec(z_et)}@{step:g}"'
+    return f"{ts_part} 〔视觉〕{etype}{loc_tag}"
+
+
+def render_interleaved_segment(
+    segment: dict[str, Any],
+    cues: list[dict[str, Any]],
+    visual_events: list[dict[str, Any]] | None = None,
+    audio_anchors: list[dict[str, Any]] | None = None,
+    keyframes: list[dict[str, Any]] | None = None,
+    include_keyframes: bool = True,
+    max_events: int = 40,
+) -> str:
+    """Interleaves spoken transcript cues, visual dynamic events, and keyframes chronologically."""
+    st = float(segment.get("start_time") or 0.0)
+    et = float(segment.get("end_time") or 0.0)
+    seg_idx = int(segment.get("segment_index") or 1)
+
+    # Filter cues for this segment
+    seg_cues = [
+        c
+        for c in (cues or [])
+        if (float(c.get("start", 0.0)) >= st and float(c.get("start", 0.0)) < et)
+        or (seg_idx == 1 and float(c.get("start", 0.0)) < st)
+    ]
+
+    # Map spoken anchors to cues by cue start time
+    anchors = audio_anchors or []
+    badges_by_cue: dict[tuple[float, str], list[str]] = {}
+    correction_times: list[float] = []
+    for anc in anchors:
+        atype = anc.get("type", "")
+        if atype == "correction":
+            correction_times.append(float(anc.get("t", anc.get("start", 0.0))))
+        badge = _ANCHOR_BADGE.get(atype)
+        if badge:
+            key = (round(float(anc.get("start", 0.0)), 2), str(anc.get("text") or "").strip())
+            badges_by_cue.setdefault(key, [])
+            if badge not in badges_by_cue[key]:
+                badges_by_cue[key].append(badge)
+
+    # Filter visual events overlapping this segment and cap to `max_events`
+    seg_events = [
+        ev
+        for ev in (visual_events or [])
+        if float(ev.get("end", ev.get("t", 0.0))) >= st and float(ev.get("start", ev.get("t", 0.0))) < et
+    ]
+    if len(seg_events) > max_events:
+        ranked = sorted(
+            seg_events,
+            key=lambda ev: (-_EVENT_PRIORITY.get(ev.get("type", ""), 1), -float(ev.get("confidence", 0.5))),
+        )[:max_events]
+        seg_events = sorted(ranked, key=lambda ev: float(ev.get("start", ev.get("t", 0.0))))
+
+    items: list[tuple[float, int, str]] = []
+    for ev in seg_events:
+        ev_t = float(ev.get("start", ev.get("t", 0.0)))
+        items.append((ev_t, 0, _format_event_line(ev, correction_times)))
+
+    for c in seg_cues:
+        c_st = float(c.get("start", 0.0))
+        c_txt = str(c.get("text") or "").strip()
+        if not c_txt:
+            continue
+        badges = badges_by_cue.get((round(c_st, 2), c_txt)) or []
+        suffix = (" " + "".join(badges)) if badges else ""
+        items.append((c_st, 1, f"[{_fmt_sec(c_st)}] 讲：{c_txt}{suffix}"))
+
+    if include_keyframes:
+        for kf in keyframes or []:
+            kf_t = float(kf.get("timestamp", 0.0))
+            idx_n = int(kf.get("index") or 0)
+            reason = kf.get("reason") or "frame"
+            summary = kf.get("change_summary") or ""
+            delta_part = f" Δ {summary}" if summary else ""
+            path = kf.get("delta_path") or kf.get("path") or ""
+            items.append((kf_t, 2, f"[{_fmt_sec(kf_t)}] 〔帧 #{idx_n:02d} {reason}〕{delta_part} → `{path}`"))
+
+    if not items:
+        return "（本段无语音对白与显著视觉事件）"
+
+    items.sort(key=lambda x: (x[0], x[1]))
+    return "\n".join(line for _, _, line in items)

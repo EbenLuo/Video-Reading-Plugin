@@ -210,6 +210,591 @@ def _frame_signature(rgb: np.ndarray) -> tuple[np.ndarray, float]:
     return gray, brightness
 
 
+def compute_dhash(gray: np.ndarray, mask_bottom_frac: float = 0.0) -> int:
+    """Computes a 64-bit perceptual difference hash (9x8 horizontal gradient)."""
+    src = gray
+    if mask_bottom_frac > 0.0:
+        keep_h = max(8, int(round(gray.shape[0] * (1.0 - mask_bottom_frac))))
+        src = gray[:keep_h, :]
+    tiny = cv2.resize(src, (9, 8), interpolation=cv2.INTER_AREA)
+    bits = tiny[:, 1:] > tiny[:, :-1]
+    val = 0
+    for b in bits.ravel():
+        val = (val << 1) | int(bool(b))
+    return val
+
+
+def dhash_distance(a: int, b: int) -> int:
+    """Hamming distance between two 64-bit dHashes."""
+    return (int(a) ^ int(b)).bit_count()
+
+
+def max_tile_mad_8x8(gray_a: np.ndarray, gray_b: np.ndarray, mask_bottom_frac: float = 0.0) -> float:
+    """Largest per-tile mean absolute diff on an 8x8 spatial grid."""
+    a, b = gray_a, gray_b
+    if mask_bottom_frac > 0.0:
+        keep_h = max(8, int(round(a.shape[0] * (1.0 - mask_bottom_frac))))
+        a, b = a[:keep_h, :], b[:keep_h, :]
+    diff = np.abs(a.astype(np.float32) - b.astype(np.float32))
+    h, w = diff.shape
+    th, tw = max(1, h // 8), max(1, w // 8)
+    tiles = diff[: th * 8, : tw * 8].reshape(8, th, 8, tw).mean(axis=(1, 3))
+    return float(tiles.max())
+
+
+def bbox_to_loc_zh(bbox: list[float] | tuple[float, float, float, float]) -> str:
+    """Maps a normalized (x0, y0, x1, y1) bounding box to a human-readable Chinese screen location."""
+    if not bbox or len(bbox) != 4:
+        return "全屏"
+    x0, y0, x1, y1 = [float(v) for v in bbox]
+    area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    if area >= 0.65:
+        return "全屏"
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    row = 0 if cy < 1.0 / 3.0 else (1 if cy <= 2.0 / 3.0 else 2)
+    col = 0 if cx < 1.0 / 3.0 else (1 if cx <= 2.0 / 3.0 else 2)
+    grid = (
+        ("左上", "上中", "右上"),
+        ("中左", "中央", "中右"),
+        ("左下", "下中", "右下"),
+    )
+    return grid[row][col]
+
+
+def detect_scroll_step(
+    prev_sig: np.ndarray,
+    cur_sig: np.ndarray,
+    active_box_px: tuple[int, int, int, int],
+) -> dict[str, Any] | None:
+    """Detects coherent vertical scrolling inside `active_box_px` (on 256x144) via normalized template matching."""
+    x0, y0, x1, y1 = active_box_px
+    h, w = y1 - y0, x1 - x0
+    if h < 36 or w < 32:
+        return None
+    ms_y = max(6, min(36, h // 3))
+    ms_x = max(2, min(10, w // 8))
+    if h - 2 * ms_y < 12 or w - 2 * ms_x < 12:
+        return None
+    tpl = prev_sig[y0 + ms_y : y1 - ms_y, x0 + ms_x : x1 - ms_x]
+    if float(np.std(tpl)) < 3.0:
+        return None
+    search = cur_sig[y0:y1, x0:x1]
+    res = cv2.matchTemplate(search, tpl, cv2.TM_CCOEFF_NORMED)
+    _, maxv, _, maxl = cv2.minMaxLoc(res)
+    dx = int(maxl[0] - ms_x)
+    dy = int(maxl[1] - ms_y)
+    zero_corr = float(res[ms_y, ms_x])
+    if abs(dy) < 4:
+        return None
+    if abs(dx) > max(3, int(abs(dy) * 0.35)):
+        return None
+    gain = float(maxv - zero_corr)
+    if maxv < 0.72 or gain < 0.15:
+        return None
+    return {
+        "dir": "down" if dy < 0 else "up",
+        "dy": dy,
+        "dx": dx,
+        "corr": round(float(maxv), 3),
+        "gain": round(gain, 3),
+    }
+
+
+def _detect_subtitle_band(tiles_seq: list[list[float]]) -> bool:
+    """Detects persistent burned-in subtitles flickering in the bottom-center band (row=3, cols 1..2)."""
+    if len(tiles_seq) < 15:
+        return False
+    arr = np.asarray(tiles_seq, dtype=np.float32)  # (N, 16)
+    bc_left = arr[:, 13]
+    bc_right = arr[:, 14]
+    bc = 0.5 * (bc_left + bc_right)
+    upper_med = np.median(arr[:, :12], axis=1)
+
+    active_frac = float(np.mean(bc >= 6.0))
+    p75_bc = float(np.percentile(bc, 75))
+    p75_upper = float(np.percentile(upper_med, 75))
+    p75_l = float(np.percentile(bc_left, 75))
+    p75_r = float(np.percentile(bc_right, 75))
+    sym_ratio = abs(p75_l - p75_r) / max(1.0, max(p75_l, p75_r))
+
+    return active_frac >= 0.30 and p75_bc >= 10.0 and p75_bc >= 2.2 * max(1.0, p75_upper) and sym_ratio <= 0.55
+
+
+def _compute_tile_metrics(
+    sig_a: np.ndarray,
+    sig_b: np.ndarray,
+    mag_a: np.ndarray | None = None,
+    mag_b: np.ndarray | None = None,
+) -> tuple[float, np.ndarray, np.ndarray, float]:
+    """Computes (global_mad, tiles_4x4[16], edge_tiles_4x4[16], max_tile_8x8)."""
+    diff = np.abs(sig_a - sig_b)
+    global_mad = float(np.mean(diff))
+    h, w = diff.shape
+    th4, tw4 = max(1, h // 4), max(1, w // 4)
+    tiles_4 = diff[: th4 * 4, : tw4 * 4].reshape(4, th4, 4, tw4).mean(axis=(1, 3)).ravel()
+
+    th8, tw8 = max(1, h // 8), max(1, w // 8)
+    max_8 = float(diff[: th8 * 8, : tw8 * 8].reshape(8, th8, 8, tw8).mean(axis=(1, 3)).max())
+
+    if mag_a is None:
+        mag_a = cv2.magnitude(cv2.Sobel(sig_a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sig_a, cv2.CV_32F, 0, 1, ksize=3))
+    if mag_b is None:
+        mag_b = cv2.magnitude(cv2.Sobel(sig_b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sig_b, cv2.CV_32F, 0, 1, ksize=3))
+    edge_diff = np.abs(mag_a - mag_b)[: th4 * 4, : tw4 * 4]
+    edge_tiles_4 = edge_diff.reshape(4, th4, 4, tw4).mean(axis=(1, 3)).ravel()
+    return global_mad, tiles_4, edge_tiles_4, max_8
+
+
+def scan_visual_timeline(
+    video_path: Path,
+    total_duration: float = 0.0,
+    sample_step: float = 0.0,
+) -> dict[str, Any]:
+    """Single-pass sequential visual timeline scanner (1fps for <=90min videos, adaptive for longer).
+
+    Produces a compact JSON-serializable `timeline` plus in-memory `_internal` features
+    for event classification and surprise-driven keyframe selection.
+    """
+    dur = float(total_duration or 0.0)
+    use_nonkey = False
+    if sample_step <= 0.0:
+        if dur > 10800.0:
+            use_nonkey = True
+            step = 5.0
+        elif dur > 5400.0:
+            step = 2.0
+        else:
+            step = 1.0
+    else:
+        step = max(0.25, float(sample_step))
+
+    t_list: list[float] = []
+    g_list: list[float] = []
+    l_list: list[float] = []
+    e_list: list[float] = []
+    m8_list: list[float] = []
+    bright_list: list[float] = []
+    sharp_list: list[float] = []
+    tiles_raw: list[list[float]] = []
+    edge_tiles_raw: list[list[float]] = []
+
+    small_frames: list[np.ndarray] = []
+    dhashes_full: list[int] = []
+    dhashes_nosub: list[int] = []
+    active_boxes: list[list[float] | None] = []
+    centroids: list[tuple[float, float] | None] = []
+    scroll_steps: list[dict[str, Any] | None] = []
+
+    prev_sig: np.ndarray | None = None
+    prev_mag: np.ndarray | None = None
+
+    def _process_rgb(t_sec: float, rgb: np.ndarray) -> None:
+        nonlocal prev_sig, prev_mag
+        sig, bright = _frame_signature(rgb)
+        mag = cv2.magnitude(cv2.Sobel(sig, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sig, cv2.CV_32F, 0, 1, ksize=3))
+        sharp = float(np.mean(np.abs(cv2.Laplacian(sig, cv2.CV_32F))))
+        small = cv2.resize(sig, (128, 72), interpolation=cv2.INTER_AREA).astype(np.uint8)
+
+        t_list.append(round(float(t_sec), 2))
+        bright_list.append(round(bright, 1))
+        sharp_list.append(round(sharp, 2))
+        small_frames.append(small)
+        dhashes_full.append(compute_dhash(small, 0.0))
+        dhashes_nosub.append(compute_dhash(small, 0.22))
+
+        if prev_sig is None:
+            g_list.append(0.0)
+            l_list.append(0.0)
+            e_list.append(0.0)
+            m8_list.append(0.0)
+            tiles_raw.append([0.0] * 16)
+            edge_tiles_raw.append([0.0] * 16)
+            active_boxes.append(None)
+            centroids.append(None)
+            scroll_steps.append(None)
+        else:
+            g_mad, t4, e4, m8 = _compute_tile_metrics(sig, prev_sig, mag, prev_mag)
+            g_list.append(round(g_mad, 2))
+            l_list.append(round(float(np.mean(np.sort(t4)[-2:])), 2))
+            e_list.append(round(float(np.mean(np.sort(e4)[-2:])), 2))
+            m8_list.append(round(m8, 2))
+            tiles_raw.append([float(x) for x in t4])
+            edge_tiles_raw.append([float(x) for x in e4])
+
+            diff = np.abs(sig - prev_sig)
+            ys, xs = np.where(diff > 10.0)
+            if len(xs) >= 24:
+                x0, x1 = int(xs.min()), int(xs.max()) + 1
+                y0, y1 = int(ys.min()), int(ys.max()) + 1
+                active_boxes.append([round(x0 / 256.0, 3), round(y0 / 144.0, 3), round(x1 / 256.0, 3), round(y1 / 144.0, 3)])
+                centroids.append((round(float(xs.mean()) / 256.0, 4), round(float(ys.mean()) / 144.0, 4)))
+                if 1.0 <= g_mad < 45.0 or m8 >= 10.0:
+                    scroll_steps.append(detect_scroll_step(prev_sig, sig, (x0, y0, x1, y1)))
+                else:
+                    scroll_steps.append(None)
+            else:
+                active_boxes.append(None)
+                centroids.append(None)
+                scroll_steps.append(None)
+
+        prev_sig = sig
+        prev_mag = mag
+
+    # Primary fast path: single sequential PyAV decode pass (much faster than random seeks)
+    decoded_ok = False
+    try:
+        import av
+
+        with av.open(str(video_path)) as container:
+            if not container.streams.video:
+                raise RuntimeError("No video stream")
+            vstream = container.streams.video[0]
+            vstream.thread_type = "AUTO"
+            if use_nonkey:
+                vstream.codec_context.skip_frame = "NONKEY"
+            next_t = 0.0
+            for frame in container.decode(vstream):
+                t_sec = float(frame.time) if frame.time is not None else next_t
+                if not use_nonkey and t_sec + 1e-6 < next_t:
+                    continue
+                _process_rgb(t_sec, frame.to_ndarray(format="rgb24"))
+                if not use_nonkey:
+                    next_t = (math.floor(t_sec / step) + 1.0) * step
+        decoded_ok = len(t_list) > 0
+    except Exception as exc:
+        logger.debug("PyAV sequential timeline scan fallback to OpenCV (%s)", exc)
+
+    if not decoded_ok:
+        cap = cv2.VideoCapture(str(video_path))
+        try:
+            if cap.isOpened():
+                fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+                frame_step = max(1, int(round(fps * step)))
+                idx = 0
+                while True:
+                    ok = cap.grab()
+                    if not ok:
+                        break
+                    if idx % frame_step == 0:
+                        ok_r, bgr = cap.retrieve()
+                        if ok_r and bgr is not None:
+                            _process_rgb(idx / fps, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                    idx += 1
+        finally:
+            cap.release()
+
+    # Auto-detect persistent burned-in subtitle strip and downweight its tiles (only when detected)
+    sub_band = _detect_subtitle_band(tiles_raw)
+    if sub_band and len(t_list) > 1:
+        weights = np.ones(16, dtype=np.float32)
+        weights[13] = 0.25
+        weights[14] = 0.25
+        for i in range(1, len(t_list)):
+            wt = np.asarray(tiles_raw[i], dtype=np.float32) * weights
+            we = np.asarray(edge_tiles_raw[i], dtype=np.float32) * weights
+            l_list[i] = round(float(np.mean(np.sort(wt)[-2:])), 2)
+            e_list[i] = round(float(np.mean(np.sort(we)[-2:])), 2)
+            m8_list[i] = round(max_tile_mad_8x8(small_frames[i], small_frames[i - 1], mask_bottom_frac=0.22), 2)
+
+    quant_tiles = [[min(255, int(round(v))) for v in row] for row in tiles_raw]
+    timeline = {
+        "t": t_list,
+        "g": g_list,
+        "l": l_list,
+        "e": e_list,
+        "m8": m8_list,
+        "brightness": bright_list,
+        "sharpness": sharp_list,
+        "tiles": quant_tiles,
+        "subtitle_band_detected": sub_band,
+        "resolution": "gop" if use_nonkey else f"{step:g}s",
+        "sample_step": step,
+    }
+    return {
+        "timeline": timeline,
+        "_internal": {
+            "small_frames": small_frames,
+            "dhashes": dhashes_nosub if sub_band else dhashes_full,
+            "active_boxes": active_boxes,
+            "centroids": centroids,
+            "scroll_steps": scroll_steps,
+        },
+    }
+
+
+def _union_bboxes(boxes: list[list[float] | None]) -> list[float]:
+    valid = [b for b in boxes if b and len(b) == 4]
+    if not valid:
+        return [0.0, 0.0, 1.0, 1.0]
+    return [
+        round(min(b[0] for b in valid), 3),
+        round(min(b[1] for b in valid), 3),
+        round(max(b[2] for b in valid), 3),
+        round(max(b[3] for b in valid), 3),
+    ]
+
+
+def classify_visual_events(
+    scan_result: dict[str, Any],
+    audio_anchors: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Classifies timeline activity into semantic dynamic visual events.
+
+    Event types: `scene_cut`, `revisit`, `scroll`, `continuous_motion`, `local_change`, `silent_active`.
+    """
+    tl = scan_result.get("timeline") or {}
+    mem = scan_result.get("_internal") or {}
+    ts: list[float] = tl.get("t") or []
+    n = len(ts)
+    if n < 2:
+        return []
+
+    g: list[float] = tl["g"]
+    l: list[float] = tl["l"]
+    e: list[float] = tl["e"]
+    m8: list[float] = tl["m8"]
+    bright: list[float] = tl["brightness"]
+    sub_mask = 0.22 if tl.get("subtitle_band_detected") else 0.0
+
+    small_frames: list[np.ndarray] = mem.get("small_frames") or []
+    dhashes: list[int] = mem.get("dhashes") or []
+    active_boxes: list[list[float] | None] = mem.get("active_boxes") or [None] * n
+    centroids: list[tuple[float, float] | None] = mem.get("centroids") or [None] * n
+    scroll_steps: list[dict[str, Any] | None] = mem.get("scroll_steps") or [None] * n
+
+    events: list[dict[str, Any]] = []
+    claimed: set[int] = set()
+
+    # 1. Scroll runs (coherent vertical translation)
+    i = 1
+    while i < n:
+        ss = scroll_steps[i]
+        if ss is None:
+            i += 1
+            continue
+        direction = ss["dir"]
+        run = [i]
+        j = i + 1
+        while j < n:
+            if scroll_steps[j] is not None and scroll_steps[j]["dir"] == direction:
+                run.append(j)
+                j += 1
+            elif j + 1 < n and scroll_steps[j + 1] is not None and scroll_steps[j + 1]["dir"] == direction and g[j] < 13.0:
+                run.append(j)
+                run.append(j + 1)
+                j += 2
+            else:
+                break
+        strong_single = len(run) == 1 and ss["corr"] >= 0.85 and ss["gain"] >= 0.25
+        if len(run) >= 2 or strong_single:
+            bbox = _union_bboxes([active_boxes[k] for k in run])
+            st_idx = max(0, run[0] - 1)
+            en_idx = run[-1]
+            corrs = [scroll_steps[k]["corr"] for k in run if scroll_steps[k] is not None]
+            events.append(
+                {
+                    "type": "scroll",
+                    "start": ts[st_idx],
+                    "end": ts[en_idx],
+                    "dir": direction,
+                    "loc": bbox_to_loc_zh(bbox),
+                    "bbox": bbox,
+                    "confidence": round(float(np.mean(corrs)), 3),
+                }
+            )
+            claimed.update(run)
+        i = j
+
+    # 2. Scene cuts & revisits (comparing settled scenes against ALL earlier seen scenes)
+    seen_scenes: list[tuple[float, int, np.ndarray]] = []
+    if small_frames and dhashes:
+        first_i = next((k for k in range(min(n, 5)) if bright[k] >= 10.0), 0)
+        seen_scenes.append((ts[first_i], dhashes[first_i], small_frames[first_i]))
+
+    i = 1
+    while i < n:
+        if i in claimed or g[i] < 13.0 or bright[i] < 10.0:
+            i += 1
+            continue
+        # Measure how many consecutive seconds have high global diff:
+        # 1-2s = sharp scene cut / fade transition; >=3s = continuous camera orbit / fast animation
+        high_end = i
+        while high_end + 1 < n and g[high_end + 1] >= 13.0 and (high_end + 1) not in claimed:
+            high_end += 1
+        if (high_end - i + 1) >= 3:
+            # Sustained high-energy motion -> leave unclaimed for Step 3 (`continuous_motion`)
+            i = high_end + 1
+            continue
+
+        # Advance to settled frame after brief 1-2s cut/fade
+        settled = high_end
+        if settled + 1 < n and g[settled + 1] >= 10.0 and (settled + 1) not in claimed:
+            settled += 1
+
+        matched_prev_t: float | None = None
+        if small_frames and dhashes:
+            cur_h = dhashes[settled]
+            cur_sm = small_frames[settled]
+            for prev_t, prev_h, prev_sm in seen_scenes:
+                if ts[settled] - prev_t < 5.0:
+                    continue
+                if dhash_distance(cur_h, prev_h) <= 6 and max_tile_mad_8x8(cur_sm, prev_sm, sub_mask) < 8.5:
+                    matched_prev_t = prev_t
+                    break
+
+        if matched_prev_t is not None:
+            events.append(
+                {
+                    "type": "revisit",
+                    "t": ts[i],
+                    "start": ts[i],
+                    "end": ts[settled],
+                    "revisit_of_t": matched_prev_t,
+                    "loc": "全屏",
+                    "bbox": [0.0, 0.0, 1.0, 1.0],
+                    "confidence": 0.9,
+                }
+            )
+        else:
+            events.append(
+                {
+                    "type": "scene_cut",
+                    "t": ts[i],
+                    "start": ts[i],
+                    "end": ts[settled],
+                    "loc": "全屏",
+                    "bbox": [0.0, 0.0, 1.0, 1.0],
+                    "strength": round(float(max(g[i : settled + 1])), 1),
+                    "confidence": 0.95,
+                }
+            )
+            if small_frames and dhashes:
+                seen_scenes.append((ts[settled], dhashes[settled], small_frames[settled]))
+
+        claimed.update(range(i, settled + 1))
+        i = settled + 1
+
+    # 3. Remaining localized / continuous motion runs
+    def _is_step_active(k: int) -> bool:
+        if k in claimed or bright[k] < 10.0:
+            return False
+        if g[k] >= 1.5 or l[k] >= 6.0 or e[k] >= 8.0 or m8[k] >= 12.0:
+            return True
+        # Catch slow incremental typing/drawing (e.g. 5..12 per-step m8 sustained over consecutive seconds)
+        if m8[k] >= 4.5:
+            prev_ok = k - 1 >= 1 and (k - 1) not in claimed and m8[k - 1] >= 4.5
+            next_ok = k + 1 < n and (k + 1) not in claimed and m8[k + 1] >= 4.5
+            if prev_ok or next_ok:
+                return True
+        return False
+
+    i = 1
+    while i < n:
+        if not _is_step_active(i):
+            i += 1
+            continue
+        run = [i]
+        j = i + 1
+        while j < n:
+            if _is_step_active(j):
+                run.append(j)
+                j += 1
+            elif j + 1 < n and j not in claimed and _is_step_active(j + 1) and (ts[j + 1] - ts[run[-1]] <= 2.5):
+                run.append(j + 1)
+                j += 2
+            else:
+                break
+
+        st_ref = max(0, run[0] - 1)
+        en_idx = run[-1]
+        bbox = _union_bboxes([active_boxes[k] for k in run])
+        area = max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
+        pts = [centroids[k] for k in run if centroids[k] is not None]
+        net_disp = 0.0
+        path_disp = 0.0
+        if len(pts) >= 2:
+            net_disp = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+            path_disp = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+        med_g = float(np.median([g[k] for k in run]))
+        med_m8 = float(np.median([m8[k] for k in run]))
+        peak_l = float(max(l[k] for k in run))
+        peak_e = float(max(e[k] for k in run))
+        peak_m8 = float(max(m8[k] for k in run))
+        cum_m8 = (
+            max_tile_mad_8x8(small_frames[st_ref], small_frames[en_idx], sub_mask)
+            if small_frames
+            else peak_m8
+        )
+
+        is_motion = len(run) >= 3 and (
+            net_disp >= 0.14
+            or (path_disp >= 0.25 and med_m8 >= 15.0 and area >= 0.08)
+            or (med_g >= 3.0 and med_m8 >= 18.0)
+        )
+        if is_motion:
+            events.append(
+                {
+                    "type": "continuous_motion",
+                    "start": ts[st_ref],
+                    "end": ts[en_idx],
+                    "loc": bbox_to_loc_zh(bbox),
+                    "bbox": bbox,
+                    "displacement": round(net_disp, 3),
+                    "confidence": round(min(0.95, 0.65 + min(0.3, len(run) / 15.0)), 3),
+                }
+            )
+            claimed.update(run)
+        elif cum_m8 >= 10.0 or peak_l >= 10.0 or peak_e >= 12.0 or peak_m8 >= 15.0:
+            events.append(
+                {
+                    "type": "local_change",
+                    "start": ts[st_ref],
+                    "end": ts[en_idx],
+                    "loc": bbox_to_loc_zh(bbox),
+                    "bbox": bbox,
+                    "strength": round(max(peak_l, peak_m8, cum_m8), 1),
+                    "confidence": round(min(0.92, 0.6 + min(0.32, cum_m8 / 60.0)), 3),
+                }
+            )
+            claimed.update(run)
+        i = j
+
+    # 4. Silent active operations (silence_gap intersected with visual activity)
+    for anc in audio_anchors or []:
+        if anc.get("type") != "silence_gap":
+            continue
+        g_st = float(anc.get("start", anc.get("t", 0.0)))
+        g_et = float(anc.get("end", g_st))
+        if g_et - g_st < 2.5:
+            continue
+        act_idx = [
+            k
+            for k in range(1, n)
+            if g_st <= ts[k] <= g_et
+            and (k in claimed or g[k] >= 1.8 or l[k] >= 7.0 or m8[k] >= 12.0)
+        ]
+        if len(act_idx) >= 2 and (ts[act_idx[-1]] - ts[act_idx[0]]) >= 1.5:
+            bbox = _union_bboxes([active_boxes[k] for k in act_idx])
+            s_st = max(g_st, ts[max(0, act_idx[0] - 1)])
+            s_et = min(g_et, ts[act_idx[-1]])
+            events.append(
+                {
+                    "type": "silent_active",
+                    "start": round(s_st, 2),
+                    "end": round(s_et, 2),
+                    "duration": round(max(0.0, s_et - s_st), 2),
+                    "loc": bbox_to_loc_zh(bbox),
+                    "bbox": bbox,
+                    "confidence": 0.9,
+                }
+            )
+
+    events.sort(key=lambda ev: (float(ev.get("start", ev.get("t", 0.0))), ev["type"]))
+    return events
+
+
 def compute_visual_diff_metrics(sig_a: np.ndarray, sig_b: np.ndarray) -> tuple[float, float, float]:
     """Computes (global_mad, local_top2_tile_mad, local_top2_edge_delta) on a 4x4 spatial grid.
 
@@ -415,8 +1000,9 @@ def extract_smart_keyframes(
     total_duration: float,
     chapters: list[dict[str, Any]] | None = None,
     max_keyframes: int = 36,
+    audio_anchors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Scans the full video stream for slide/UI transitions and generates keyframes + storyboards."""
+    """Scans the full video stream for dynamic visual events, timeline, keyframes, and storyboards."""
     if total_duration <= 0:
         cap = cv2.VideoCapture(str(video_path))
         if cap.isOpened():
@@ -427,6 +1013,9 @@ def extract_smart_keyframes(
         cap.release()
     if total_duration <= 0:
         total_duration = 300.0
+
+    scan = scan_visual_timeline(video_path, total_duration=total_duration)
+    visual_events = classify_visual_events(scan, audio_anchors=audio_anchors)
 
     candidate_count = min(180, max(45, max_keyframes * 4))
     step = max(3.0, total_duration / candidate_count)
@@ -441,7 +1030,7 @@ def extract_smart_keyframes(
         chapter_anchors.add(round(anchor, 2))
 
     decoded = _decode_frames_at_timestamps(video_path, candidates)
-    return _select_and_save_keyframes(
+    out = _select_and_save_keyframes(
         target,
         decoded=decoded,
         visual_dir=visual_dir,
@@ -450,6 +1039,9 @@ def extract_smart_keyframes(
         max_keyframes=max_keyframes,
         source_label="video_stream_720p",
     )
+    out["visual_timeline"] = scan["timeline"]
+    out["visual_events"] = visual_events
+    return out
 
 
 def slice_sprite_sheet_frames(
@@ -577,6 +1169,7 @@ def extract_visuals_for_video(
     max_keyframes: int = 36,
     cookies_from_browser: str = "",
     cookie_file: str = "",
+    audio_anchors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Two-tier visual pipeline: direct 720p HTTPS video stream -> YouTube native storyboard fallback."""
     video_path, stream_err = ensure_video_stream(
@@ -594,6 +1187,7 @@ def extract_visuals_for_video(
             total_duration=total_duration,
             chapters=chapters,
             max_keyframes=max_keyframes,
+            audio_anchors=audio_anchors,
         )
         if vis.get("keyframes"):
             vis["visual_error"] = ""

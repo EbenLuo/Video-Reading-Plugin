@@ -43,13 +43,13 @@ EXPECTED: dict[str, bool] = {
     "C04_scroll_end_state_frame": True,
     "C05_motion_frame": False,  # 36px moving square stays below per-tile threshold
     "C06_change_region_exposed": False,
-    "C07_scroll_event": False,
-    "C08_motion_event": False,
+    "C07_scroll_event": True,
+    "C08_motion_event": True,
     "C09_revisit_no_duplicate_frame": False,
-    "C10_revisit_event": False,
+    "C10_revisit_event": True,
     "C11_audio_anchor_deictic": True,
     "C12_audio_anchor_correction": True,
-    "C13_silent_operation_flagged": False,
+    "C13_silent_operation_flagged": True,
     "C14_long_video_transient_recall_ge_0_9": False,
 }
 
@@ -61,12 +61,14 @@ EXPECTED: dict[str, bool] = {
 
 def run_visual_pipeline(video_path: Path, duration: float, work_dir: Path, cues: list[dict[str, Any]] | None) -> dict[str, Any]:
     target = resolve_video_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    anchors = detect_anchors(cues or []) if cues else []
     return extract_smart_keyframes(
         target,
         video_path=video_path,
         visual_dir=work_dir / "visuals",
         total_duration=duration,
         max_keyframes=MAX_KEYFRAMES,
+        audio_anchors=anchors,
     )
 
 
@@ -205,7 +207,8 @@ def main() -> int:
 
     out_dir = ROOT_DIR / "eval" / "baseline"
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"synthetic_{VERSION}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_name = f"synthetic_{VERSION}.json" if "--save-baseline" in sys.argv else "synthetic_latest.json"
+    (out_dir / save_name).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     regressions, improvements = [], []
     print(f"\nDynamic-vision capability table (v{VERSION})")

@@ -21,7 +21,12 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
 
-from attention import build_attention_hints, format_attention_hints_markdown
+from attention import (
+    build_activity_sparkline,
+    build_attention_hints,
+    format_attention_hints_markdown,
+    render_interleaved_segment,
+)
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from providers import fetch_video_metadata, search_bilibili, search_youtube
 from transcript_engine import build_video_segments, detect_audio_anchors, extract_full_transcript
@@ -307,10 +312,11 @@ def prepare_full_video(
     existing_cached = _load_cached_session(target.video_key) if session_file.exists() else None
     session: dict[str, Any] | None = None
     if not force_refresh and existing_cached and existing_cached.get("segments"):
-        # Upgrade cached session if visuals were newly requested
-        if not include_visuals or existing_cached.get("storyboards"):
+        has_v15_visuals = (not include_visuals) or (
+            bool(existing_cached.get("storyboards")) and existing_cached.get("schema_version") == "1.5"
+        )
+        if has_v15_visuals:
             session = existing_cached
-            # Cheaply backfill P1 audio anchors & attention hints on legacy cached sessions
             if "audio_anchors" not in session or "attention_hints" not in session:
                 dur_cached = float((session.get("metadata") or {}).get("duration_sec") or 0)
                 anchors_cached = detect_audio_anchors(session.get("cues") or [], total_duration=dur_cached)
@@ -332,41 +338,58 @@ def prepare_full_video(
         visual_dir = sdir / "visuals"
 
         meta_warning = ""
-        try:
-            meta = fetch_video_metadata(
-                target,
-                cookies_from_browser=cookies_from_browser,
-                cookie_file=effective_cookie_file,
-            )
-        except Exception as meta_exc:
-            if existing_cached and existing_cached.get("metadata"):
-                meta = existing_cached["metadata"]
-                meta_warning = f"实时元数据拉取受限（{meta_exc}），已自动复用本地缓存元数据继续离线处理。"
-                logger.warning(meta_warning)
-            else:
-                return _format_metadata_access_error("视频预处理", target, meta_exc)
-        transcript_data = extract_full_transcript(
-            target,
-            metadata=meta,
-            media_cache_dir=media_dir,
-            preferred_langs=preferred_langs,
-            enable_asr_fallback=enable_asr_fallback,
-            whisper_model=whisper_model,
-            cookies_from_browser=cookies_from_browser,
-            cookie_file=effective_cookie_file,
-        )
-        # Never clobber good cached transcript with empty data if live refresh hit a rate/bot gate
-        if transcript_data["cue_count"] == 0 and existing_cached and existing_cached.get("cues"):
+        # Reuse cached metadata & transcript during seamless v1.4 -> v1.5 visual upgrade
+        upgrading_cached = (not force_refresh) and bool(existing_cached and existing_cached.get("cues") and existing_cached.get("metadata"))
+        if upgrading_cached:
+            meta = existing_cached["metadata"]
             transcript_data = {
                 "cues": existing_cached["cues"],
                 "cue_count": existing_cached.get("cue_count", len(existing_cached["cues"])),
                 "total_chars": existing_cached.get("raw_text_chars", existing_cached.get("total_chars", 0)),
-                "source": f"{existing_cached.get('transcript_source', 'cached')} (preserved_cache)",
+                "source": existing_cached.get("transcript_source", "cached"),
                 "language": existing_cached.get("transcript_language", "unknown"),
             }
+        else:
+            try:
+                meta = fetch_video_metadata(
+                    target,
+                    cookies_from_browser=cookies_from_browser,
+                    cookie_file=effective_cookie_file,
+                )
+            except Exception as meta_exc:
+                if existing_cached and existing_cached.get("metadata"):
+                    meta = existing_cached["metadata"]
+                    meta_warning = f"实时元数据拉取受限（{meta_exc}），已自动复用本地缓存元数据继续离线处理。"
+                    logger.warning(meta_warning)
+                else:
+                    return _format_metadata_access_error("视频预处理", target, meta_exc)
+            transcript_data = extract_full_transcript(
+                target,
+                metadata=meta,
+                media_cache_dir=media_dir,
+                preferred_langs=preferred_langs,
+                enable_asr_fallback=enable_asr_fallback,
+                whisper_model=whisper_model,
+                cookies_from_browser=cookies_from_browser,
+                cookie_file=effective_cookie_file,
+            )
+            # Never clobber good cached transcript with empty data if live refresh hit a rate/bot gate
+            if transcript_data["cue_count"] == 0 and existing_cached and existing_cached.get("cues"):
+                transcript_data = {
+                    "cues": existing_cached["cues"],
+                    "cue_count": existing_cached.get("cue_count", len(existing_cached["cues"])),
+                    "total_chars": existing_cached.get("raw_text_chars", existing_cached.get("total_chars", 0)),
+                    "source": f"{existing_cached.get('transcript_source', 'cached')} (preserved_cache)",
+                    "language": existing_cached.get("transcript_language", "unknown"),
+                }
+
+        total_dur_sec = float(meta.get("duration_sec") or 0)
+        audio_anchors = detect_audio_anchors(transcript_data["cues"], total_duration=total_dur_sec)
 
         keyframes: list[dict[str, Any]] = []
         storyboards: list[str] = []
+        visual_timeline: dict[str, Any] = {}
+        visual_events: list[dict[str, Any]] = []
         visual_source = "disabled"
         visual_error = ""
         if include_visuals:
@@ -374,14 +397,17 @@ def prepare_full_video(
                 target,
                 media_cache_dir=media_dir,
                 visual_dir=visual_dir,
-                total_duration=float(meta.get("duration_sec") or 0),
+                total_duration=total_dur_sec,
                 chapters=meta.get("chapters") or [],
                 max_keyframes=max(6, min(int(max_keyframes), 90)),
                 cookies_from_browser=cookies_from_browser,
                 cookie_file=effective_cookie_file,
+                audio_anchors=audio_anchors,
             )
             keyframes = vis.get("keyframes") or []
             storyboards = vis.get("storyboards") or []
+            visual_timeline = vis.get("visual_timeline") or {}
+            visual_events = vis.get("visual_events") or []
             visual_source = vis.get("visual_source") or "unavailable"
             visual_error = vis.get("visual_error") or ""
             if not keyframes and existing_cached and existing_cached.get("keyframes"):
@@ -393,16 +419,26 @@ def prepare_full_video(
             target,
             cues=transcript_data["cues"],
             chapters=meta.get("chapters") or [],
-            total_duration=float(meta.get("duration_sec") or 0),
+            total_duration=total_dur_sec,
             keyframes=keyframes,
         )
+        for seg in segments:
+            seg["activity_sparkline"] = build_activity_sparkline(
+                visual_timeline,
+                float(seg["start_time"]),
+                float(seg["end_time"]),
+            )
+            seg["event_count"] = sum(
+                1
+                for ev in visual_events
+                if float(ev.get("end", ev.get("t", 0.0))) >= float(seg["start_time"])
+                and float(ev.get("start", ev.get("t", 0.0))) < float(seg["end_time"])
+            )
         seg_total_chars = sum(int(seg.get("char_count") or 0) for seg in segments)
 
-        total_dur_sec = float(meta.get("duration_sec") or 0)
-        audio_anchors = detect_audio_anchors(transcript_data["cues"], total_duration=total_dur_sec)
         attention_hints = build_attention_hints(
             audio_anchors,
-            visual_events=[],
+            visual_events=visual_events,
             keyframes=keyframes,
             total_duration=total_dur_sec,
         )
@@ -410,6 +446,7 @@ def prepare_full_video(
         # Remove internal raw subtitle URLs before persisting
         clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
         session = {
+            "schema_version": "1.5",
             "video_key": target.video_key,
             "target": {
                 "platform": target.platform,
@@ -428,6 +465,8 @@ def prepare_full_video(
             "attention_hints": attention_hints,
             "visual_source": visual_source,
             "visual_error": visual_error,
+            "visual_timeline": visual_timeline,
+            "visual_events": visual_events,
             "meta_warning": meta_warning,
             "keyframes": keyframes,
             "storyboards": storyboards,
@@ -503,8 +542,9 @@ def read_video_segment(
     end_segment: int = 0,
     include_keyframes: bool = True,
     zoom_timestamps: str = "",
+    layout: str = "interleaved",
 ) -> str:
-    """按段落序号无损读取视频完整带时间戳逐字稿及对应时间窗口的关键画面帧路径，并支持按需抽取指定秒数高清放大帧。
+    """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧。
 
     支持单段读取（仅传 `start_segment`）或连续多段批量读取（如 `start_segment=1, end_segment=3`），
     用于从头到尾 100% 读完中长视频。
@@ -515,6 +555,7 @@ def read_video_segment(
         end_segment: 结束段落编号（默认 0 表示仅读取 `start_segment` 单段；可设为更大值一次连读多段）
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
+        layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
     """
     session = _load_cached_session(video_key.strip())
     if not session:
@@ -558,10 +599,30 @@ def read_video_segment(
                 out.append(f"\n> 视觉放大镜提示：未能抽取高清帧（{z_err}）")
     accumulated_chars = 0
     max_batch_chars = 28000
+    use_interleaved = (layout or "interleaved").strip().lower() != "classic"
+    all_cues: list[dict[str, Any]] = session.get("cues") or []
+    all_events: list[dict[str, Any]] = session.get("visual_events") or []
+    all_anchors: list[dict[str, Any]] = session.get("audio_anchors") or []
+    v_timeline: dict[str, Any] = session.get("visual_timeline") or {}
 
     for idx in range(st_idx - 1, et_idx):
         seg = segments[idx]
-        if accumulated_chars > 0 and accumulated_chars + seg["char_count"] > max_batch_chars:
+        kfs = seg.get("keyframes") or []
+        if use_interleaved and (all_cues or all_events or kfs):
+            body_text = render_interleaved_segment(
+                seg,
+                cues=all_cues,
+                visual_events=all_events,
+                audio_anchors=all_anchors,
+                keyframes=kfs,
+                include_keyframes=include_keyframes,
+            )
+            seg_chars = len(body_text)
+        else:
+            body_text = seg["transcript"] if seg["transcript"] else "（本段无语音对白，请通过关键帧查看纯画面演示）"
+            seg_chars = int(seg.get("char_count") or len(body_text))
+
+        if accumulated_chars > 0 and accumulated_chars + seg_chars > max_batch_chars:
             out.append(
                 f"\n> ⚠️ 为防止单次响应过长，已在第 {seg['segment_index'] - 1} 段暂停；"
                 f"请继续调用 `read_video_segment(video_key=\"{video_key}\", start_segment={seg['segment_index']}, end_segment={et_idx})` 读取后续段落。"
@@ -572,15 +633,23 @@ def read_video_segment(
             f"\n## Segment {seg['segment_index']}/{total}: {seg['title']}\n"
             f"- **时间范围**: `{seg['start_label']} - {seg['end_label']}`  |  **直达原视频**: {seg['deep_link']}"
         )
-        kfs = seg.get("keyframes") or []
-        if include_keyframes and kfs:
-            out.append("- **本段高清关键帧（可用 `read_file` 查看 PPT/代码/图表细节）**:")
-            for kf in kfs:
-                out.append(f"  - `[{kf['timestamp_label']}]` ({kf['reason']}): `{kf['path']}`")
+        spark = seg.get("activity_sparkline") or build_activity_sparkline(
+            v_timeline, float(seg["start_time"]), float(seg["end_time"])
+        )
+        if spark:
+            out.append(f"- **视觉活跃度** `{seg['start_label']}→{seg['end_label']}`: `{spark}`")
 
-        out.append("\n### 逐字稿内容")
-        out.append(seg["transcript"] if seg["transcript"] else "（本段无语音对白，请通过关键帧查看纯画面演示）")
-        accumulated_chars += seg["char_count"]
+        if use_interleaved and (all_cues or all_events or kfs):
+            out.append("\n### 音画交织稿")
+            out.append(body_text)
+        else:
+            if include_keyframes and kfs:
+                out.append("- **本段高清关键帧（可用 `read_file` 查看 PPT/代码/图表细节）**:")
+                for kf in kfs:
+                    out.append(f"  - `[{kf['timestamp_label']}]` ({kf['reason']}): `{kf['path']}`")
+            out.append("\n### 逐字稿内容")
+            out.append(body_text)
+        accumulated_chars += seg_chars
 
     return "\n".join(out)
 
