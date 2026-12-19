@@ -1,4 +1,4 @@
-"""Automated verification suite for Video-Reading-Plugin v1.4 core modules and MCP tools."""
+"""Automated verification suite for Video-Reading-Plugin v1.5 core modules and MCP tools."""
 
 from __future__ import annotations
 
@@ -35,7 +35,10 @@ from utils import build_timestamp_url, format_timestamp, resolve_video_target
 from visual_engine import (
     build_motion_burst_sheets,
     compute_visual_diff_metrics,
+    extract_change_regions,
     extract_smart_keyframes,
+    parse_zoom_region,
+    render_delta_overlay,
     slice_sprite_sheet_frames,
 )
 import video_reader_mcp
@@ -44,7 +47,7 @@ import video_reader_mcp
 def test_manifests() -> None:
     plugin_manifest = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_manifest["name"] == "video-reading-plugin"
-    assert plugin_manifest["version"] == "1.4.0"
+    assert plugin_manifest["version"] == "1.5.0"
     assert (ROOT_DIR / plugin_manifest["logo"]).exists()
 
     mcp_manifest = json.loads((ROOT_DIR / "mcp_config.json").read_text(encoding="utf-8"))
@@ -359,6 +362,30 @@ def test_interleaved_transcript_and_sparkline() -> None:
     assert rendered.index("[00:05]") < rendered.index("[00:10-00:15]") < rendered.index("[00:12]") < rendered.index("[00:38]")
 
 
+def test_delta_regions_and_spatial_zoom() -> None:
+    """Verifies P3 localized delta region extraction, non-occluding overlay rendering, and zoom_region parsing."""
+    base = np.full((360, 640, 3), 30, dtype=np.uint8)
+    edited = base.copy()
+    cv2.rectangle(edited, (420, 260), (610, 340), (170, 190, 170), -1)
+    regions, summary, g_mad = extract_change_regions(base, edited)
+    assert g_mad < 18.0
+    assert len(regions) >= 1 and regions[0]["loc"] == "右下"
+    assert "右下" in summary
+    delta_img = render_delta_overlay(edited, "#02 [00:15] Δ 右下", regions)
+    assert delta_img.size == (640, 360)
+
+    # Full-screen cut produces no noisy bounding boxes
+    cut = np.full((360, 640, 3), 240, dtype=np.uint8)
+    cut_regions, cut_summary, cut_g = extract_change_regions(base, cut)
+    assert cut_g >= 18.0 and cut_regions == [] and cut_summary == "全屏切换"
+
+    # Spatial region parser supports named locations and normalized bboxes
+    assert parse_zoom_region("右下") == (0.45, 0.45, 1.0, 1.0)
+    assert parse_zoom_region("center") == (0.18, 0.18, 0.82, 0.82)
+    assert parse_zoom_region("0.5, 0.6, 1.0, 1.0") == (0.5, 0.6, 1.0, 1.0)
+    assert parse_zoom_region("invalid") is None
+
+
 def test_mcp_stdio_handshake() -> None:
     import anyio
     from mcp import ClientSession, StdioServerParameters, stdio_client
@@ -400,5 +427,6 @@ if __name__ == "__main__":
     test_subsecond_motion_burst_parsing_and_sheet()
     test_audio_anchors_hints_and_advisories()
     test_interleaved_transcript_and_sparkline()
+    test_delta_regions_and_spatial_zoom()
     test_mcp_stdio_handshake()
-    print("ALL_V1_4_PLUGIN_TESTS_PASSED")
+    print("ALL_V1_5_PLUGIN_TESTS_PASSED")

@@ -1,0 +1,139 @@
+{
+  "version": "1.5.0",
+  "results": {
+    "C01_scene_cut_frame": true,
+    "C02_terminal_mid_output_frame": true,
+    "C03_terminal_complete_frame": true,
+    "C04_scroll_end_state_frame": true,
+    "C05_motion_frame": true,
+    "C06_change_region_exposed": true,
+    "C07_scroll_event": true,
+    "C08_motion_event": true,
+    "C09_revisit_no_duplicate_frame": true,
+    "C10_revisit_event": true,
+    "C11_audio_anchor_deictic": true,
+    "C12_audio_anchor_correction": true,
+    "C13_silent_operation_flagged": true,
+    "C14_long_video_transient_recall_ge_0_9": true
+  },
+  "details": {
+    "dynamic_elapsed_sec": 0.61,
+    "dynamic_keyframes": [
+      {
+        "t": 5.0,
+        "reason": "opening"
+      },
+      {
+        "t": 11.0,
+        "reason": "coverage"
+      },
+      {
+        "t": 17.0,
+        "reason": "deictic"
+      },
+      {
+        "t": 19.0,
+        "reason": "coverage"
+      },
+      {
+        "t": 24.0,
+        "reason": "coverage"
+      },
+      {
+        "t": 27.0,
+        "reason": "coverage"
+      },
+      {
+        "t": 30.0,
+        "reason": "coverage"
+      },
+      {
+        "t": 33.0,
+        "reason": "scroll"
+      },
+      {
+        "t": 45.0,
+        "reason": "coverage"
+      },
+      {
+        "t": 47.0,
+        "reason": "deictic"
+      },
+      {
+        "t": 50.0,
+        "reason": "emphasis"
+      }
+    ],
+    "key_moment_recall": 1.0,
+    "duplicate_keyframe_pairs": [],
+    "audio_anchors": [
+      {
+        "t": 15.5,
+        "start": 15.5,
+        "end": 17.5,
+        "type": "deictic",
+        "matched": "大家看",
+        "text": "大家看这里，终端开始输出了"
+      },
+      {
+        "t": 17.5,
+        "start": 17.5,
+        "end": 21.0,
+        "duration": 3.5,
+        "type": "silence_gap",
+        "matched": "",
+        "text": ""
+      },
+      {
+        "t": 24.0,
+        "start": 24.0,
+        "end": 33.0,
+        "duration": 9.0,
+        "type": "silence_gap",
+        "matched": "",
+        "text": ""
+      },
+      {
+        "t": 36.5,
+        "start": 36.5,
+        "end": 37.8,
+        "type": "correction",
+        "matched": "不对",
+        "text": "不对，等一下，我们回到第一页"
+      },
+      {
+        "t": 45.2,
+        "start": 45.2,
+        "end": 49.5,
+        "type": "deictic",
+        "matched": "注意看",
+        "text": "注意看这个方块是怎么移动的，这是重点"
+      },
+      {
+        "t": 49.02,
+        "start": 45.2,
+        "end": 49.5,
+        "type": "emphasis",
+        "matched": "重点",
+        "text": "注意看这个方块是怎么移动的，这是重点"
+      }
+    ],
+    "long_elapsed_sec": 5.58,
+    "long_transient_recall": 1.0,
+    "long_transient_caught_ids": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12
+    ],
+    "long_keyframe_count": 13
+  }
+}

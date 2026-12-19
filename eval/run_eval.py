@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MEDIA = ROOT.parent / "eval-media"
 sys.path.insert(0, str(ROOT / "server"))
 
+from transcript_engine import detect_audio_anchors  # noqa: E402
 from utils import resolve_video_target  # noqa: E402
 from visual_engine import extract_smart_keyframes  # noqa: E402
 
@@ -108,22 +109,34 @@ def annotation_metrics(kf_times: list[float], ann: dict[str, Any]) -> dict[str, 
     }
 
 
-def run_one(entry: dict[str, Any], tag: str) -> dict[str, Any]:
+def run_one(
+    entry: dict[str, Any],
+    tag: str,
+    use_events: bool = True,
+    use_anchors: bool = True,
+    dedup_revisits: bool = True,
+) -> dict[str, Any]:
     key = entry["video_key"]
     vdir = MEDIA / "videos" / key
     video = sorted(vdir.glob("video_720p.*"))[0]
     sess = json.loads((vdir / "source_session.json").read_text(encoding="utf-8"))
     meta = sess["metadata"]
+    dur = float(meta.get("duration_sec") or 0)
     target = resolve_video_target(sess["target"]["canonical_url"], part=int(sess["target"].get("part") or 1))
+    anchors = detect_audio_anchors(sess.get("cues") or [], total_duration=dur) if use_anchors else []
 
     t0 = time.perf_counter()
     vis = extract_smart_keyframes(
         target,
         video_path=video,
         visual_dir=MEDIA / "runs" / tag / key / "visuals",
-        total_duration=float(meta.get("duration_sec") or 0),
+        total_duration=dur,
         chapters=meta.get("chapters") or [],
         max_keyframes=MAX_KEYFRAMES,
+        audio_anchors=anchors,
+        use_events=use_events,
+        use_anchors=use_anchors,
+        dedup_revisits=dedup_revisits,
     )
     elapsed = time.perf_counter() - t0
     kfs = vis.get("keyframes") or []
@@ -169,13 +182,22 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
     ap.add_argument("--tag", default=f"v{VERSION}")
+    ap.add_argument("--no-events", action="store_true")
+    ap.add_argument("--no-anchors", action="store_true")
+    ap.add_argument("--no-revisit-dedup", action="store_true")
     args = ap.parse_args()
     manifest = json.loads((ROOT / "eval" / "manifest.json").read_text(encoding="utf-8"))
     rows = []
     for e in manifest:
         if args.only and e["video_key"] != args.only:
             continue
-        r = run_one(e, args.tag)
+        r = run_one(
+            e,
+            args.tag,
+            use_events=not args.no_events,
+            use_anchors=not args.no_anchors,
+            dedup_revisits=not args.no_revisit_dedup,
+        )
         rows.append(r)
         print(
             f"{r['category']:19s} {r['video_key']:26s} kf={r['keyframes']:2d} "

@@ -542,6 +542,7 @@ def read_video_segment(
     end_segment: int = 0,
     include_keyframes: bool = True,
     zoom_timestamps: str = "",
+    zoom_region: str = "",
     layout: str = "interleaved",
 ) -> str:
     """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧。
@@ -555,6 +556,7 @@ def read_video_segment(
         end_segment: 结束段落编号（默认 0 表示仅读取 `start_segment` 单段；可设为更大值一次连读多段）
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
+        zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
     """
     session = _load_cached_session(video_key.strip())
@@ -585,6 +587,7 @@ def read_video_segment(
                 visual_dir=sdir / "visuals",
                 timestamps=ts_list,
                 cookie_file=_resolve_cookie_file(""),
+                zoom_region=zoom_region,
             )
             if z_frames:
                 burst_sheets = build_motion_burst_sheets(z_frames, sdir / "visuals" / "inspected")

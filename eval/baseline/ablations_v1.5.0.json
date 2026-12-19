@@ -1,0 +1,197 @@
+{
+  "v1.5_full": {
+    "coverage@8": 0.3297,
+    "coverage@15": 0.3997,
+    "coverage@25": 0.5817,
+    "coverage_full@15": 0.3036,
+    "max_uncovered_s": 48.1,
+    "near_dup_pairs": 0.1,
+    "km_recall": 0.4422,
+    "km_recall_w": 0.4528,
+    "km_recall_by_type": {
+      "correction": [
+        9,
+        19,
+        0.474
+      ],
+      "deictic": [
+        13,
+        28,
+        0.464
+      ],
+      "final_state": [
+        43,
+        88,
+        0.489
+      ],
+      "motion": [
+        8,
+        22,
+        0.364
+      ],
+      "other": [
+        1,
+        2,
+        0.5
+      ],
+      "silent_operation": [
+        3,
+        9,
+        0.333
+      ],
+      "transient": [
+        4,
+        18,
+        0.222
+      ]
+    }
+  },
+  "ablation_no_events": {
+    "coverage@8": 0.3372,
+    "coverage@15": 0.4095,
+    "coverage@25": 0.5855,
+    "coverage_full@15": 0.3128,
+    "max_uncovered_s": 48.6,
+    "near_dup_pairs": 0.2,
+    "km_recall": 0.4247,
+    "km_recall_w": 0.4437,
+    "km_recall_by_type": {
+      "correction": [
+        6,
+        19,
+        0.316
+      ],
+      "deictic": [
+        14,
+        28,
+        0.5
+      ],
+      "final_state": [
+        45,
+        88,
+        0.511
+      ],
+      "motion": [
+        6,
+        22,
+        0.273
+      ],
+      "other": [
+        0,
+        2,
+        0.0
+      ],
+      "silent_operation": [
+        2,
+        9,
+        0.222
+      ],
+      "transient": [
+        4,
+        18,
+        0.222
+      ]
+    }
+  },
+  "ablation_no_anchors": {
+    "coverage@8": 0.3209,
+    "coverage@15": 0.3922,
+    "coverage@25": 0.5733,
+    "coverage_full@15": 0.3027,
+    "max_uncovered_s": 48.5,
+    "near_dup_pairs": 0.1,
+    "km_recall": 0.4323,
+    "km_recall_w": 0.4441,
+    "km_recall_by_type": {
+      "correction": [
+        9,
+        19,
+        0.474
+      ],
+      "deictic": [
+        12,
+        28,
+        0.429
+      ],
+      "final_state": [
+        41,
+        88,
+        0.466
+      ],
+      "motion": [
+        9,
+        22,
+        0.409
+      ],
+      "other": [
+        1,
+        2,
+        0.5
+      ],
+      "silent_operation": [
+        3,
+        9,
+        0.333
+      ],
+      "transient": [
+        4,
+        18,
+        0.222
+      ]
+    }
+  },
+  "ablation_no_revisit_dedup": {
+    "coverage@8": 0.3286,
+    "coverage@15": 0.3997,
+    "coverage@25": 0.5817,
+    "coverage_full@15": 0.3036,
+    "max_uncovered_s": 48.1,
+    "near_dup_pairs": 0.2,
+    "km_recall": 0.4422,
+    "km_recall_w": 0.4528,
+    "km_recall_by_type": {
+      "correction": [
+        9,
+        19,
+        0.474
+      ],
+      "deictic": [
+        13,
+        28,
+        0.464
+      ],
+      "final_state": [
+        43,
+        88,
+        0.489
+      ],
+      "motion": [
+        8,
+        22,
+        0.364
+      ],
+      "other": [
+        1,
+        2,
+        0.5
+      ],
+      "silent_operation": [
+        3,
+        9,
+        0.333
+      ],
+      "transient": [
+        4,
+        18,
+        0.222
+      ]
+    }
+  },
+  "v1.5_full_plus_top8_hints": {
+    "kf_only_hits": 81,
+    "kf_or_hint_hits": 104,
+    "total_kms": 186,
+    "kf_only_recall": 0.4355,
+    "combined_recall": 0.5591
+  }
+}

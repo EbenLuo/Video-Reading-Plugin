@@ -35,22 +35,22 @@ from synth_dynamic import generate_dynamic_fixture, generate_transient_long_fixt
 VERSION = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
 MAX_KEYFRAMES = 30  # prepare_full_video default
 
-# Baseline expectations for v1.4.0 (measured, see eval/baseline/synthetic_1.4.0.json)
+# Baseline expectations for v1.5.0 (all 14 synthetic dynamic-vision capabilities verified)
 EXPECTED: dict[str, bool] = {
     "C01_scene_cut_frame": True,
     "C02_terminal_mid_output_frame": True,
     "C03_terminal_complete_frame": True,
     "C04_scroll_end_state_frame": True,
-    "C05_motion_frame": False,  # 36px moving square stays below per-tile threshold
-    "C06_change_region_exposed": False,
+    "C05_motion_frame": True,
+    "C06_change_region_exposed": True,
     "C07_scroll_event": True,
     "C08_motion_event": True,
-    "C09_revisit_no_duplicate_frame": False,
+    "C09_revisit_no_duplicate_frame": True,
     "C10_revisit_event": True,
     "C11_audio_anchor_deictic": True,
     "C12_audio_anchor_correction": True,
     "C13_silent_operation_flagged": True,
-    "C14_long_video_transient_recall_ge_0_9": False,
+    "C14_long_video_transient_recall_ge_0_9": True,
 }
 
 

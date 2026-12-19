@@ -121,24 +121,73 @@ def ensure_video_stream(
     return None, last_error or "Unable to download a direct video stream."
 
 
+_CJK_FONT_CANDIDATES = (
+    "msyh.ttc",
+    "msyhbd.ttc",
+    "simhei.ttf",
+    "Deng.ttf",
+    "PingFang.ttc",
+    "NotoSansCJK-Regular.ttc",
+    "NotoSansSC-Regular.otf",
+    "wqy-zenhei.ttc",
+)
+
+_LOC_ASCII_FALLBACK = {
+    "左上": "TL",
+    "上中": "TC",
+    "右上": "TR",
+    "中左": "ML",
+    "中央": "CTR",
+    "中右": "MR",
+    "左下": "BL",
+    "下中": "BC",
+    "右下": "BR",
+    "全屏切换": "CUT",
+    "全屏": "FULL",
+    "Δ": "d",
+}
+
+
+def _load_badge_font(font_size: int, has_non_ascii: bool = False) -> tuple[Any, bool]:
+    """Loads a crisp TrueType font (preferring CJK-capable fonts when needed). Returns (font, supports_cjk)."""
+    if has_non_ascii:
+        for fname in _CJK_FONT_CANDIDATES:
+            try:
+                return ImageFont.truetype(fname, font_size), True
+            except Exception:
+                continue
+    for fname in ("arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf"):
+        try:
+            return ImageFont.truetype(fname, font_size), False
+        except Exception:
+            continue
+    return ImageFont.load_default(), False
+
+
+def _sanitize_badge_ascii(text: str) -> str:
+    out = text
+    for k, v in _LOC_ASCII_FALLBACK.items():
+        out = out.replace(k, v)
+    return "".join(ch if ord(ch) < 128 else "?" for ch in out)
+
+
 def _annotate_frame_pil(rgb_array: np.ndarray, badge_text: str) -> Image.Image:
     """Draws a crisp high-contrast timestamp badge in the top-left corner of an RGB frame."""
     img = Image.fromarray(rgb_array)
     draw = ImageDraw.Draw(img, "RGBA")
     w, h = img.size
     font_size = max(14, int(h * 0.035))
-    try:
-        font = ImageFont.truetype("arial.ttf", font_size)
-    except Exception:
-        font = ImageFont.load_default()
+    has_non_ascii = any(ord(ch) >= 128 for ch in badge_text)
+    font, supports_cjk = _load_badge_font(font_size, has_non_ascii=has_non_ascii)
+    render_text = badge_text if (not has_non_ascii or supports_cjk) else _sanitize_badge_ascii(badge_text)
 
-    bbox = draw.textbbox((0, 0), badge_text, font=font)
+    bbox = draw.textbbox((0, 0), render_text, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
     pad_x, pad_y = 9, 5
     rect = (10, 10, 10 + tw + pad_x * 2, 10 + th + pad_y * 2)
     draw.rounded_rectangle(rect, radius=6, fill=(15, 23, 42, 215), outline=(56, 189, 248, 230), width=2)
-    draw.text((10 + pad_x, 10 + pad_y - bbox[1]), badge_text, fill=(248, 250, 252, 255), font=font)
+    draw.text((10 + pad_x, 10 + pad_y - bbox[1]), render_text, fill=(248, 250, 252, 255), font=font)
     return img
 
 
@@ -178,7 +227,7 @@ def _decode_frames_at_timestamps(video_path: Path, timestamps: list[float]) -> l
                     f_sec = float(frame.pts * time_base) if frame.pts is not None else target_sec
                     best_arr = frame.to_ndarray(format="rgb24")
                     actual_sec = f_sec
-                    if f_sec >= target_sec - 0.15:
+                    if f_sec >= target_sec - 0.02:
                         break
                 if best_arr is not None:
                     decoded.append((round(actual_sec, 2), best_arr))
@@ -832,6 +881,7 @@ def build_storyboards(
     rows: int = 3,
     tile_w: int = 480,
     tile_h: int = 270,
+    use_delta: bool = True,
 ) -> list[str]:
     """Composes 3x3 Storyboard Contact Sheets so the agent can visually scan 9 keyframes per image read."""
     if not keyframes:
@@ -867,8 +917,9 @@ def build_storyboards(
             r, c = divmod(i, cols)
             x = pad + c * (tile_w + pad)
             y = header_h + pad + r * (tile_h + pad)
+            src_path = (kf.get("delta_path") if use_delta else None) or kf["path"]
             try:
-                with Image.open(kf["path"]) as tile_img:
+                with Image.open(src_path) as tile_img:
                     resized = tile_img.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
                     canvas.paste(resized, (x, y))
             except Exception as exc:
@@ -879,6 +930,516 @@ def build_storyboards(
         sheet_paths.append(str(sheet_file.resolve()))
 
     return sheet_paths
+
+
+def _tile_max_mad_batch(ref: np.ndarray, stack: np.ndarray, chunk_size: int = 512) -> np.ndarray:
+    """Vectorized 8x8 per-tile max MAD between `ref` (H, W) and `stack` (N, H, W) uint8."""
+    n, h, w = stack.shape
+    th, tw = max(1, h // 8), max(1, w // 8)
+    h_use, w_use = th * 8, tw * 8
+    ref_f = ref[:h_use, :w_use].astype(np.float32)[None]
+    out = np.empty(n, dtype=np.float32)
+    for st in range(0, n, chunk_size):
+        en = min(n, st + chunk_size)
+        blk = stack[st:en, :h_use, :w_use].astype(np.float32)
+        diff = np.abs(blk - ref_f)
+        tiles = diff.reshape(en - st, 8, th, 8, tw).mean(axis=(2, 4))
+        out[st:en] = tiles.reshape(en - st, -1).max(axis=1)
+    return out
+
+
+def _compute_plateau_bounds(stack: np.ndarray, max_radius: int = 24, mad_thr: float = 15.0) -> tuple[np.ndarray, np.ndarray]:
+    """For each index i, finds contiguous left/right bounds where frames stay within `mad_thr` of frame i."""
+    n, h, w = stack.shape
+    th, tw = max(1, h // 8), max(1, w // 8)
+    h_use, w_use = th * 8, tw * 8
+    cropped = stack[:, :h_use, :w_use]
+
+    left = np.arange(n, dtype=np.int32)
+    right = np.arange(n, dtype=np.int32)
+    active_r = np.ones(n, dtype=bool)
+    active_l = np.ones(n, dtype=bool)
+
+    for delta in range(1, min(max_radius + 1, n)):
+        m = n - delta
+        # Compare stack[0..m-1] against stack[delta..n-1] in chunks
+        same = np.empty(m, dtype=bool)
+        for st in range(0, m, 512):
+            en = min(m, st + 512)
+            a = cropped[st:en].astype(np.float32)
+            b = cropped[st + delta : en + delta].astype(np.float32)
+            tiles = np.abs(a - b).reshape(en - st, 8, th, 8, tw).mean(axis=(2, 4))
+            same[st:en] = tiles.reshape(en - st, -1).max(axis=1) <= mad_thr
+
+        # Extend right bounds for indices i in [0..m-1]
+        can_r = active_r[:m] & same
+        right[:m][can_r] = np.arange(m, dtype=np.int32)[can_r] + delta
+        active_r[:m] &= same
+        active_r[m:] = False
+
+        # Extend left bounds for indices j = i + delta in [delta..n-1]
+        can_l = active_l[delta:] & same
+        left[delta:][can_l] = np.arange(delta, n, dtype=np.int32)[can_l] - delta
+        active_l[delta:] &= same
+        active_l[:delta] = False
+
+        if not (active_r.any() or active_l.any()):
+            break
+
+    return left, right
+
+
+def extract_change_regions(
+    prev_rgb: np.ndarray,
+    cur_rgb: np.ndarray,
+    subtitle_band_detected: bool = False,
+    max_regions: int = 3,
+) -> tuple[list[dict[str, Any]], str, float]:
+    """Extracts up to `max_regions` localized bounding boxes describing where `cur_rgb` changed vs `prev_rgb`."""
+    sig_prev, _ = _frame_signature(prev_rgb)
+    sig_cur, _ = _frame_signature(cur_rgb)
+    diff = np.abs(sig_cur - sig_prev)
+    global_mad = float(np.mean(diff))
+    if global_mad >= 18.0:
+        return [], "全屏切换", global_mad
+
+    work_diff = diff.copy()
+    if subtitle_band_detected:
+        # Suppress bottom-center subtitle box if upper content has meaningful change
+        upper_peak = float(np.percentile(work_diff[: int(144 * 0.78), :], 98))
+        if upper_peak >= 12.0:
+            work_diff[int(144 * 0.78) :, int(256 * 0.15) : int(256 * 0.85)] = 0.0
+
+    p96 = float(np.percentile(work_diff, 96))
+    thr = max(14.0, p96 * 0.45)
+    mask = (work_diff >= thr).astype(np.uint8) * 255
+    if int(np.count_nonzero(mask)) < 12:
+        return [], "微弱变化", global_mad
+
+    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    kernel_dilate = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close)
+    mask = cv2.dilate(mask, kernel_dilate, iterations=1)
+
+    num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    raw_regions: list[tuple[int, list[float]]] = []
+    for lbl_id in range(1, num_labels):
+        x, y, w, h, area_px = [int(v) for v in stats[lbl_id]]
+        if area_px < 20 or w < 4 or h < 4:
+            continue
+        x0 = max(0.0, (x - 2) / 256.0)
+        y0 = max(0.0, (y - 2) / 144.0)
+        x1 = min(1.0, (x + w + 2) / 256.0)
+        y1 = min(1.0, (y + h + 2) / 144.0)
+        raw_regions.append((area_px, [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)]))
+
+    raw_regions.sort(key=lambda item: item[0], reverse=True)
+    regions: list[dict[str, Any]] = []
+    for _px, bbox in raw_regions[:max_regions]:
+        area = round(max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1]), 4)
+        regions.append({"bbox": bbox, "area": area, "loc": bbox_to_loc_zh(bbox)})
+
+    if not regions:
+        return [], "微弱变化", global_mad
+    main = regions[0]
+    total_area_pct = min(100, int(round(sum(r["area"] for r in regions) * 100)))
+    summary = f"局部变化 · {main['loc']} · 面积 {max(1, total_area_pct)}%"
+    return regions, summary, global_mad
+
+
+def render_delta_overlay(
+    rgb_array: np.ndarray,
+    badge_text: str,
+    change_regions: list[dict[str, Any]],
+) -> Image.Image:
+    """Draws non-occluding 2px amber outlines around `change_regions` plus a top-left badge."""
+    img = _annotate_frame_pil(rgb_array, badge_text)
+    if not change_regions:
+        return img
+    draw = ImageDraw.Draw(img, "RGBA")
+    w, h = img.size
+    line_w = max(2, int(round(min(w, h) * 0.004)))
+    for reg in change_regions:
+        b = reg.get("bbox") or []
+        if len(b) != 4:
+            continue
+        x0 = max(0, int(round(b[0] * w)))
+        y0 = max(0, int(round(b[1] * h)))
+        x1 = min(w - 1, int(round(b[2] * w)))
+        y1 = min(h - 1, int(round(b[3] * h)))
+        if x1 - x0 >= 4 and y1 - y0 >= 4:
+            draw.rectangle((x0, y0, x1, y1), outline=(245, 158, 11, 240), width=line_w)
+    return img
+
+
+def select_keyframes_by_surprise(
+    scan_result: dict[str, Any],
+    visual_events: list[dict[str, Any]] | None = None,
+    audio_anchors: list[dict[str, Any]] | None = None,
+    chapters: list[dict[str, Any]] | None = None,
+    total_duration: float = 0.0,
+    max_keyframes: int = 30,
+    use_events: bool = True,
+    use_anchors: bool = True,
+    dedup_revisits: bool = True,
+) -> list[dict[str, Any]]:
+    """Greedy surprise + coverage + revisit-deduplicated keyframe selector over the dense timeline."""
+    tl = scan_result.get("timeline") or {}
+    mem = scan_result.get("_internal") or {}
+    ts: list[float] = tl.get("t") or []
+    small_frames: list[np.ndarray] = mem.get("small_frames") or []
+    dhashes: list[int] = mem.get("dhashes") or []
+    n = len(ts)
+    if n == 0 or not small_frames:
+        return []
+
+    dur = max(float(total_duration or 0.0), ts[-1] if ts else 1.0, 1.0)
+    g = np.asarray(tl["g"], dtype=np.float32)
+    m8 = np.asarray(tl["m8"], dtype=np.float32)
+    bright = np.asarray(tl["brightness"], dtype=np.float32)
+    sharp = np.asarray(tl["sharpness"], dtype=np.float32)
+    sub_band = bool(tl.get("subtitle_band_detected"))
+
+    # Stack compact 128x72 frames (masking bottom subtitle strip if detected)
+    raw_stack = np.stack(small_frames, axis=0)  # (N, 72, 128) uint8
+    if sub_band:
+        keep_h = max(8, int(round(raw_stack.shape[1] * 0.78)))
+        stack = raw_stack[:, :keep_h, :]
+    else:
+        stack = raw_stack
+
+    t_arr = np.asarray(ts, dtype=np.float32)
+    prior = np.full(n, 0.15, dtype=np.float32)
+    reason_tag: list[str] = ["coverage"] * n
+    eligible = bright >= 10.0
+    if not eligible.any():
+        eligible[:] = True
+
+    # 1. Stability & sharpness shaping (prefer settled final states over mid-fade transitions)
+    next_g = np.empty(n, dtype=np.float32)
+    next_g[:-1] = g[1:]
+    next_g[-1] = 0.0
+    next_m8 = np.empty(n, dtype=np.float32)
+    next_m8[:-1] = m8[1:]
+    next_m8[-1] = 0.0
+
+    mid_fade = (g >= 13.0) & (next_g >= 10.0)
+    settled = (next_g < 4.0) & (next_m8 < 10.0) & (~mid_fade)
+    prior[mid_fade] -= 0.45
+    prior[settled] += 0.20
+
+    sharp_scale = float(np.percentile(sharp, 90)) if n > 0 else 1.0
+    if sharp_scale > 1.0:
+        prior += 0.08 * np.clip(sharp / sharp_scale, 0.0, 1.0)
+
+    def _nearest_idx(sec: float) -> int:
+        return int(np.argmin(np.abs(t_arr - sec)))
+
+    def _best_settled_in(lo_sec: float, hi_sec: float) -> int | None:
+        idxs = np.where((t_arr >= lo_sec) & (t_arr <= hi_sec) & eligible)[0]
+        if len(idxs) == 0:
+            return None
+        # Prefer settled & sharper frame inside window
+        scores = prior[idxs] + (0.25 * settled[idxs].astype(np.float32))
+        return int(idxs[int(np.argmax(scores))])
+
+    # 2. Transient spike detection: brief settled popup over a QUIET background that returns to baseline
+    if use_events and n >= 9:
+        for k in (3, 5):
+            if n <= 2 * k:
+                continue
+            m = n - 2 * k
+            h_eff, w_eff = stack.shape[1], stack.shape[2]
+            th, tw = max(1, h_eff // 8), max(1, w_eff // 8)
+            hc, wc = th * 8, tw * 8
+            for st in range(0, m, 512):
+                en = min(m, st + 512)
+                bef = stack[st:en, :hc, :wc].astype(np.float32)
+                mid = stack[st + k : en + k, :hc, :wc].astype(np.float32)
+                aft = stack[st + 2 * k : en + 2 * k, :hc, :wc].astype(np.float32)
+                d_b = np.abs(mid - bef).reshape(en - st, 8, th, 8, tw).mean(axis=(2, 4)).reshape(en - st, -1).max(axis=1)
+                d_a = np.abs(mid - aft).reshape(en - st, 8, th, 8, tw).mean(axis=(2, 4)).reshape(en - st, -1).max(axis=1)
+                d_ar = np.abs(aft - bef).reshape(en - st, 8, th, 8, tw).mean(axis=(2, 4)).reshape(en - st, -1).max(axis=1)
+                quiet_bg = (m8[st:en] < 8.0) & (m8[st + 2 * k : en + 2 * k] < 8.0)
+                is_trans = (d_b >= 35.0) & (d_a >= 35.0) & (d_ar <= 6.0) & quiet_bg
+                for off in np.where(is_trans)[0]:
+                    idx_t = st + k + int(off)
+                    if eligible[idx_t]:
+                        prior[idx_t] = max(prior[idx_t], 0.50)
+                        reason_tag[idx_t] = "transient"
+
+    # 3. Dynamic visual events -> subtle tie-breakers inside visual novelty & plateau coverage
+    if use_events:
+        silent_events = [ev for ev in (visual_events or []) if ev.get("type") == "silent_active" and float(ev.get("duration", 0.0)) >= 4.0]
+        silent_events.sort(key=lambda ev: float(ev.get("duration", 0.0)), reverse=True)
+        top_silent_ids = {id(ev) for ev in silent_events[:6]}
+
+        for ev in visual_events or []:
+            etype = ev.get("type", "")
+            ev_st = float(ev.get("start", ev.get("t", 0.0)))
+            ev_en = float(ev.get("end", ev_st))
+            if etype == "scene_cut":
+                # Outgoing slide/code/board is usually in its MOST COMPLETE final_state right BEFORE a scene cut
+                pre_idx = _best_settled_in(max(0.0, ev_st - 3.0), max(0.0, ev_st - 1.0))
+                if pre_idx is not None:
+                    prior[pre_idx] += 0.10
+                    if reason_tag[pre_idx] == "coverage":
+                        reason_tag[pre_idx] = "final_state"
+                post_idx = _best_settled_in(ev_en, min(dur, ev_en + 2.5))
+                if post_idx is not None:
+                    prior[post_idx] += 0.05
+                    if reason_tag[post_idx] == "coverage":
+                        reason_tag[post_idx] = "scene_cut"
+            elif etype == "local_change":
+                idx = _best_settled_in(ev_en, min(dur, ev_en + 2.0))
+                if idx is not None:
+                    prior[idx] += 0.08
+                    if reason_tag[idx] == "coverage":
+                        reason_tag[idx] = "local_change"
+            elif etype == "scroll":
+                idx = _best_settled_in(ev_en, min(dur, ev_en + 2.0))
+                if idx is not None:
+                    prior[idx] += 0.08
+                    if reason_tag[idx] == "coverage":
+                        reason_tag[idx] = "scroll"
+            elif etype == "continuous_motion":
+                mid_t = 0.5 * (ev_st + ev_en)
+                idx = _nearest_idx(mid_t)
+                if eligible[idx]:
+                    prior[idx] += 0.08
+                    if reason_tag[idx] == "coverage":
+                        reason_tag[idx] = "continuous_motion"
+            elif etype == "silent_active" and id(ev) in top_silent_ids:
+                idx = _best_settled_in(max(ev_st, ev_en - 1.0), min(dur, ev_en + 1.0))
+                if idx is not None:
+                    prior[idx] += 0.10
+                    if reason_tag[idx] == "coverage":
+                        reason_tag[idx] = "silent_active"
+
+    # 4. Spoken audio anchors (gentle tie-breakers so visual coverage isn't derailed by noisy ASR hits)
+    if use_anchors:
+        for anc in audio_anchors or []:
+            atype = anc.get("type", "")
+            at = float(anc.get("t", anc.get("start", 0.0)))
+            if atype == "deictic":
+                idx = _best_settled_in(at, min(dur, at + 2.5))
+                if idx is not None:
+                    prior[idx] += 0.18
+                    reason_tag[idx] = "deictic"
+            elif atype == "correction":
+                for target_t in (max(0.0, at - 1.5), min(dur, at + 3.0)):
+                    idx = _best_settled_in(max(0.0, target_t - 1.0), min(dur, target_t + 1.0))
+                    if idx is not None:
+                        prior[idx] += 0.15
+                        reason_tag[idx] = "correction"
+            elif atype == "emphasis":
+                idx = _best_settled_in(at, min(dur, at + 2.5))
+                if idx is not None:
+                    prior[idx] += 0.10
+                    if reason_tag[idx] == "coverage":
+                        reason_tag[idx] = "emphasis"
+
+    # 5. Chapter anchors
+    for ch in chapters or []:
+        c_st = float(ch.get("start_time") or 0.0)
+        idx = _best_settled_in(c_st + 1.0, min(dur, c_st + 4.5))
+        if idx is not None:
+            prior[idx] += 0.18
+            reason_tag[idx] = "chapter"
+
+    # 6. Precompute local plateau coverage bounds for O(N) representativeness gain per greedy step
+    left_cov, right_cov = _compute_plateau_bounds(stack, max_radius=24, mad_thr=15.0)
+    plateau_len = np.maximum(1, right_cov - left_cov + 1).astype(np.float32)
+    # Mild late-settled tie-breaker inside a plateau so completed slides/boards beat early incomplete frames
+    plateau_pos = (np.arange(n, dtype=np.float32) - left_cov) / plateau_len
+    prior += 0.08 * plateau_pos * settled.astype(np.float32)
+
+    # Coarse time segments for guaranteed coverage across the full video
+    seg_bounds: list[tuple[float, float]] = []
+    if chapters:
+        for ch in chapters:
+            seg_bounds.append((float(ch["start_time"]), float(ch["end_time"])))
+    else:
+        n_segs = max(1, min(max(1, max_keyframes // 3), int(math.ceil(dur / 480.0))))
+        seg_w = dur / n_segs
+        for s_i in range(n_segs):
+            seg_bounds.append((s_i * seg_w, (s_i + 1) * seg_w))
+
+    seg_of = np.zeros(n, dtype=np.int32)
+    for s_i, (s_lo, s_hi) in enumerate(seg_bounds):
+        seg_of[(t_arr >= s_lo) & (t_arr <= s_hi)] = s_i
+    seg_covered = np.zeros(len(seg_bounds), dtype=bool)
+
+    # Greedy surprise + facility-location + temporal dispersion selection
+    avg_gap = dur / max(1.0, float(max_keyframes))
+    min_gap = max(2.0, min(14.0, avg_gap * 0.32))
+    rep_norm = max(8.0, min(28.0, avg_gap))
+
+    selected_indices: list[tuple[int, str, float]] = []
+    min_dist = np.full(n, 255.0, dtype=np.float32)
+    min_hdist = np.full(n, 64, dtype=np.int32)
+    dt_nearest = np.full(n, dur, dtype=np.float32)
+    blocked = ~eligible
+
+    # Step 0: opening settled bright frame (strictly before first major scene cut)
+    first_cut_t = min(
+        (float(ev.get("start", ev.get("t", dur))) for ev in (visual_events or []) if ev.get("type") == "scene_cut" and float(ev.get("start", ev.get("t", dur))) >= 2.0),
+        default=dur,
+    )
+    open_hi = min(5.0, max(1.0, first_cut_t - 1.0), dur)
+    open_idx = _best_settled_in(0.0 if open_hi <= 2.0 else 1.0, open_hi)
+    if open_idx is None:
+        open_idx = int(np.argmax(eligible))
+    selected_indices.append((open_idx, "opening", 1.0))
+    seg_covered[seg_of[open_idx]] = True
+    is_transient_arr = np.asarray([r == "transient" for r in reason_tag], dtype=bool)
+    min_dist = np.minimum(min_dist, _tile_max_mad_batch(stack[open_idx], stack))
+    # Track distance to non-transient persistent scenes separately so distinct distant popups over quiet bg aren't suppressed
+    min_bg_dist = min_dist.copy()
+    if dhashes:
+        oh = dhashes[open_idx]
+        min_hdist = np.minimum(min_hdist, np.fromiter((dhash_distance(oh, h) for h in dhashes), dtype=np.int32, count=n))
+    dt_nearest = np.minimum(dt_nearest, np.abs(t_arr - t_arr[open_idx]))
+    blocked |= np.abs(t_arr - t_arr[open_idx]) < min_gap
+
+    # Steps 1..max_keyframes-1
+    for _ in range(1, max(1, int(max_keyframes))):
+        uncovered = (min_dist > 15.0).astype(np.int32)
+        ps = np.empty(n + 1, dtype=np.int32)
+        ps[0] = 0
+        np.cumsum(uncovered, out=ps[1:])
+        rep_gain = (ps[right_cov + 1] - ps[left_cov]).astype(np.float32)
+
+        eff_dist = np.where(is_transient_arr, min_bg_dist, min_dist)
+        nov = np.clip(eff_dist / 40.0, 0.0, 1.0)
+        rep = np.clip(rep_gain / rep_norm, 0.0, 1.0)
+        # Temporal dispersion term prevents starving long stretches of the video
+        temp_spread = np.clip(dt_nearest / max(10.0, avg_gap), 0.0, 1.6)
+        seg_bonus = (~seg_covered[seg_of]).astype(np.float32) * 0.45
+        score = 0.90 * nov + 0.50 * rep + 0.80 * prior + 0.75 * temp_spread + seg_bonus
+
+        valid = ~blocked
+        if dedup_revisits:
+            # Reject revisit / near-duplicate frames of ANY previously chosen persistent scene
+            dup_mask = (eff_dist < 5.0) | ((~is_transient_arr) & (min_hdist <= 3) & (min_dist < 6.5))
+            valid &= ~dup_mask
+        else:
+            valid &= eff_dist >= 2.0
+
+        if not valid.any():
+            break
+
+        masked_score = np.where(valid, score, -1e9)
+        best = int(np.argmax(masked_score))
+        if masked_score[best] <= -1e8:
+            break
+
+        surprise_val = round(float(min(1.0, max(0.0, masked_score[best] / 3.0))), 3)
+        best_rsn = reason_tag[best]
+        selected_indices.append((best, best_rsn, surprise_val))
+        seg_covered[seg_of[best]] = True
+        d_best = _tile_max_mad_batch(stack[best], stack)
+        min_dist = np.minimum(min_dist, d_best)
+        if best_rsn != "transient":
+            min_bg_dist = np.minimum(min_bg_dist, d_best)
+        if dhashes:
+            bh = dhashes[best]
+            min_hdist = np.minimum(
+                min_hdist, np.fromiter((dhash_distance(bh, h) for h in dhashes), dtype=np.int32, count=n)
+            )
+        dt_nearest = np.minimum(dt_nearest, np.abs(t_arr - t_arr[best]))
+        gap_use = max(min_gap, 10.0) if best_rsn == "transient" else min_gap
+        blocked |= np.abs(t_arr - t_arr[best]) < gap_use
+
+    selected_indices.sort(key=lambda item: ts[item[0]])
+    return [
+        {"timeline_index": idx, "timestamp": ts[idx], "reason": rsn, "surprise": surp}
+        for idx, rsn, surp in selected_indices
+    ]
+
+
+def _save_selected_keyframes_with_deltas(
+    target: ResolvedVideoTarget,
+    decoded: list[tuple[float, np.ndarray]],
+    picks: list[dict[str, Any]],
+    visual_dir: Path,
+    subtitle_band_detected: bool = False,
+    source_label: str = "video_stream_720p",
+) -> dict[str, Any]:
+    """Saves clean keyframes + amber-outlined delta frames + 3x3 delta storyboards."""
+    frames_dir = visual_dir / "keyframes"
+    sheets_dir = visual_dir / "storyboards"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for old_f in frames_dir.glob("*.jpg"):
+        old_f.unlink(missing_ok=True)
+    for old_s in sheets_dir.glob("*.jpg"):
+        old_s.unlink(missing_ok=True)
+
+    if not decoded:
+        return {"keyframes": [], "storyboards": [], "visual_source": "unavailable"}
+
+    # Align each decoded frame with its closest pick metadata
+    keyframes_meta: list[dict[str, Any]] = []
+    prev_rgb: np.ndarray | None = None
+
+    for idx, (ts, rgb) in enumerate(decoded, start=1):
+        match = min(picks, key=lambda p: abs(float(p["timestamp"]) - ts)) if picks else {"reason": "coverage", "surprise": 0.5}
+        reason = str(match.get("reason") or "coverage")
+        surprise = float(match.get("surprise") or 0.5)
+        lbl = format_timestamp(ts)
+
+        # Resize down if > 1280px wide before saving
+        work_rgb = rgb
+        if work_rgb.shape[1] > 1280:
+            new_h = int(work_rgb.shape[0] * (1280 / work_rgb.shape[1]))
+            work_rgb = cv2.resize(work_rgb, (1280, new_h), interpolation=cv2.INTER_AREA)
+
+        clean_img = _annotate_frame_pil(work_rgb, f"#{idx:02d}  [{lbl}]")
+        fname = f"kf_{idx:03d}_{int(ts):05d}s.jpg"
+        fpath = frames_dir / fname
+        clean_img.save(fpath, format="JPEG", quality=88, optimize=True)
+
+        if prev_rgb is None:
+            regions: list[dict[str, Any]] = []
+            summary = "开场画面"
+            delta_path = str(fpath.resolve())
+        else:
+            regions, summary, g_mad = extract_change_regions(
+                prev_rgb, work_rgb, subtitle_band_detected=subtitle_band_detected
+            )
+            if regions:
+                delta_badge = f"#{idx:02d} [{lbl}] Δ {regions[0]['loc']}"
+            elif g_mad >= 18.0:
+                delta_badge = f"#{idx:02d} [{lbl}] 全屏切换"
+            else:
+                delta_badge = f"#{idx:02d} [{lbl}]"
+            delta_img = render_delta_overlay(work_rgb, delta_badge, regions)
+            dfpath = frames_dir / f"kf_{idx:03d}_{int(ts):05d}s_delta.jpg"
+            delta_img.save(dfpath, format="JPEG", quality=88, optimize=True)
+            delta_path = str(dfpath.resolve())
+
+        prev_rgb = work_rgb
+        keyframes_meta.append(
+            {
+                "index": idx,
+                "timestamp": ts,
+                "timestamp_label": lbl,
+                "reason": reason,
+                "surprise": surprise,
+                "change_regions": regions,
+                "change_summary": summary,
+                "path": str(fpath.resolve()),
+                "delta_path": delta_path,
+                "deep_link": build_timestamp_url(target, ts),
+            }
+        )
+
+    storyboards = build_storyboards(keyframes_meta, sheets_dir, use_delta=True)
+    return {
+        "keyframes": keyframes_meta,
+        "storyboards": storyboards,
+        "visual_source": source_label,
+    }
 
 
 def _select_and_save_keyframes(
@@ -1001,8 +1562,11 @@ def extract_smart_keyframes(
     chapters: list[dict[str, Any]] | None = None,
     max_keyframes: int = 36,
     audio_anchors: list[dict[str, Any]] | None = None,
+    use_events: bool = True,
+    use_anchors: bool = True,
+    dedup_revisits: bool = True,
 ) -> dict[str, Any]:
-    """Scans the full video stream for dynamic visual events, timeline, keyframes, and storyboards."""
+    """Scans the full video stream at 1fps, classifies dynamic events, and picks surprise-ranked keyframes + deltas."""
     if total_duration <= 0:
         cap = cv2.VideoCapture(str(video_path))
         if cap.isOpened():
@@ -1015,30 +1579,57 @@ def extract_smart_keyframes(
         total_duration = 300.0
 
     scan = scan_visual_timeline(video_path, total_duration=total_duration)
-    visual_events = classify_visual_events(scan, audio_anchors=audio_anchors)
+    visual_events = classify_visual_events(scan, audio_anchors=audio_anchors) if use_events else []
 
-    candidate_count = min(180, max(45, max_keyframes * 4))
-    step = max(3.0, total_duration / candidate_count)
-    candidates: list[float] = [round(i * step, 2) for i in range(int(total_duration // step) + 1)]
-    if candidates and candidates[0] < 1.5 and total_duration > 10.0:
-        candidates[0] = 2.0
-
-    chapter_anchors: set[float] = set()
-    for ch in chapters or []:
-        anchor = min(max(1.0, float(ch["start_time"]) + 2.5), max(1.0, total_duration - 1.0))
-        candidates.append(round(anchor, 2))
-        chapter_anchors.add(round(anchor, 2))
-
-    decoded = _decode_frames_at_timestamps(video_path, candidates)
-    out = _select_and_save_keyframes(
-        target,
-        decoded=decoded,
-        visual_dir=visual_dir,
+    picks = select_keyframes_by_surprise(
+        scan,
+        visual_events=visual_events,
+        audio_anchors=audio_anchors if use_anchors else [],
+        chapters=chapters,
         total_duration=total_duration,
-        chapter_anchors=chapter_anchors,
         max_keyframes=max_keyframes,
-        source_label="video_stream_720p",
+        use_events=use_events,
+        use_anchors=use_anchors,
+        dedup_revisits=dedup_revisits,
     )
+    if picks:
+        win_ts = [float(p["timestamp"]) for p in picks]
+        decoded = _decode_frames_at_timestamps(video_path, win_ts)
+        sub_band = bool((scan.get("timeline") or {}).get("subtitle_band_detected"))
+        out = _save_selected_keyframes_with_deltas(
+            target,
+            decoded=decoded,
+            picks=picks,
+            visual_dir=visual_dir,
+            subtitle_band_detected=sub_band,
+            source_label="video_stream_720p",
+        )
+    else:
+        # Fallback if timeline scan produced zero frames
+        candidate_count = min(180, max(45, max_keyframes * 4))
+        step = max(3.0, total_duration / candidate_count)
+        candidates: list[float] = [round(i * step, 2) for i in range(int(total_duration // step) + 1)]
+        decoded = _decode_frames_at_timestamps(video_path, candidates)
+        out = _select_and_save_keyframes(
+            target,
+            decoded=decoded,
+            visual_dir=visual_dir,
+            total_duration=total_duration,
+            chapter_anchors=set(),
+            max_keyframes=max_keyframes,
+            source_label="video_stream_720p",
+        )
+
+    # Link revisit events to their matching kept keyframe index
+    kfs = out.get("keyframes") or []
+    if kfs and visual_events:
+        for ev in visual_events:
+            if ev.get("type") == "revisit" and ev.get("revisit_of_t") is not None:
+                ref_t = float(ev["revisit_of_t"])
+                nearest = min(kfs, key=lambda k: abs(float(k["timestamp"]) - ref_t))
+                if abs(float(nearest["timestamp"]) - ref_t) <= 15.0:
+                    ev["revisit_of_index"] = nearest["index"]
+
     out["visual_timeline"] = scan["timeline"]
     out["visual_events"] = visual_events
     return out
@@ -1283,6 +1874,48 @@ def build_motion_burst_sheets(
     return sheet_paths
 
 
+_NAMED_REGIONS: dict[str, tuple[float, float, float, float]] = {
+    "左上": (0.0, 0.0, 0.55, 0.55),
+    "上中": (0.20, 0.0, 0.80, 0.55),
+    "右上": (0.45, 0.0, 1.0, 0.55),
+    "中左": (0.0, 0.20, 0.55, 0.80),
+    "中央": (0.18, 0.18, 0.82, 0.82),
+    "中右": (0.45, 0.20, 1.0, 0.80),
+    "左下": (0.0, 0.45, 0.55, 1.0),
+    "下中": (0.20, 0.45, 0.80, 1.0),
+    "右下": (0.45, 0.45, 1.0, 1.0),
+    "top-left": (0.0, 0.0, 0.55, 0.55),
+    "top": (0.20, 0.0, 0.80, 0.55),
+    "top-right": (0.45, 0.0, 1.0, 0.55),
+    "left": (0.0, 0.20, 0.55, 0.80),
+    "center": (0.18, 0.18, 0.82, 0.82),
+    "right": (0.45, 0.20, 1.0, 0.80),
+    "bottom-left": (0.0, 0.45, 0.55, 1.0),
+    "bottom": (0.20, 0.45, 0.80, 1.0),
+    "bottom-right": (0.45, 0.45, 1.0, 1.0),
+}
+
+
+def parse_zoom_region(region: str) -> tuple[float, float, float, float] | None:
+    """Parses a named location ('右下', 'center') or normalized bbox ('0.5,0.6,1.0,1.0')."""
+    raw = (region or "").strip().lower()
+    if not raw:
+        return None
+    if raw in _NAMED_REGIONS:
+        return _NAMED_REGIONS[raw]
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) == 4:
+        try:
+            x0, y0, x1, y1 = [float(p) for p in parts]
+            x0, x1 = max(0.0, min(1.0, x0)), max(0.0, min(1.0, x1))
+            y0, y1 = max(0.0, min(1.0, y0)), max(0.0, min(1.0, y1))
+            if x1 - x0 >= 0.05 and y1 - y0 >= 0.05:
+                return (x0, y0, x1, y1)
+        except ValueError:
+            return None
+    return None
+
+
 def extract_precision_frames(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -1290,8 +1923,9 @@ def extract_precision_frames(
     timestamps: list[float],
     cookies_from_browser: str = "",
     cookie_file: str = "",
+    zoom_region: str = "",
 ) -> tuple[list[dict[str, Any]], str]:
-    """Extracts high-resolution frames (up to 1080p, max 36 frames) at exact or sub-second burst timestamps."""
+    """Extracts high-resolution frames (up to 1080p, max 36 frames) at exact or sub-second burst timestamps, with optional spatial crop."""
     video_path, err = ensure_video_stream(
         target,
         media_cache_dir=media_cache_dir,
@@ -1318,14 +1952,25 @@ def extract_precision_frames(
     # Show centiseconds when timestamps are sub-second spaced or collide on integer seconds
     int_secs = [int(t) for t in clamped]
     show_subsec = len(set(int_secs)) < len(int_secs) or any(abs(t - round(t)) >= 0.01 for t in clamped)
+    crop_box = parse_zoom_region(zoom_region)
 
     decoded = _decode_frames_at_timestamps(video_path, clamped)
     results: list[dict[str, Any]] = []
     for idx, (ts, rgb) in enumerate(decoded, start=1):
         lbl = _format_precision_ts_label(ts, show_subsec=show_subsec)
-        badge = f"#{idx:02d} [{lbl}]" if len(decoded) >= 4 else f"ZOOM [{lbl}]"
-        pil_img = _annotate_frame_pil(rgb, badge)
-        fpath = inspect_dir / f"zoom_{int(ts):05d}s_{int((ts % 1) * 100):02d}.jpg"
+        work_rgb = rgb
+        crop_suffix = ""
+        if crop_box is not None:
+            h, w = work_rgb.shape[:2]
+            cx0, cy0 = int(round(crop_box[0] * w)), int(round(crop_box[1] * h))
+            cx1, cy1 = int(round(crop_box[2] * w)), int(round(crop_box[3] * h))
+            if cx1 - cx0 >= 32 and cy1 - cy0 >= 32:
+                work_rgb = work_rgb[cy0:cy1, cx0:cx1]
+                crop_suffix = "_crop"
+        region_tag = f" ({zoom_region.strip()})" if crop_suffix else ""
+        badge = f"#{idx:02d} [{lbl}]{region_tag}" if len(decoded) >= 4 else f"ZOOM [{lbl}]{region_tag}"
+        pil_img = _annotate_frame_pil(work_rgb, badge)
+        fpath = inspect_dir / f"zoom_{int(ts):05d}s_{int((ts % 1) * 100):02d}{crop_suffix}.jpg"
         pil_img.save(fpath, format="JPEG", quality=92, optimize=True)
         results.append(
             {
@@ -1333,6 +1978,7 @@ def extract_precision_frames(
                 "timestamp_label": lbl,
                 "path": str(fpath.resolve()),
                 "deep_link": build_timestamp_url(target, ts),
+                "region": zoom_region.strip() if crop_suffix else "",
             }
         )
     return results, ""
