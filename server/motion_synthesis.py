@@ -227,10 +227,309 @@ def _draw_header_with_gradient(
     return canvas, header_h
 
 
+def _detect_reversals(
+    pts: list[tuple[int, float, float]],
+    min_seg: float = 0.02,
+    min_spacing: float = 0.04,
+) -> list[tuple[int, float, float]]:
+    """Finds sharp turning / reversal points (angle > ~110 deg) along a normalized track."""
+    if len(pts) < 3:
+        return []
+    # Coalesce tiny jitter steps so resting / apex pauses don't emit false reversals
+    key_pts: list[tuple[int, float, float]] = [pts[0]]
+    for pt in pts[1:]:
+        if math.hypot(pt[1] - key_pts[-1][1], pt[2] - key_pts[-1][2]) >= min_seg:
+            key_pts.append(pt)
+    if len(key_pts) < 3:
+        return []
+
+    reversals: list[tuple[int, float, float]] = []
+    for i in range(1, len(key_pts) - 1):
+        v0x = key_pts[i][1] - key_pts[i - 1][1]
+        v0y = key_pts[i][2] - key_pts[i - 1][2]
+        v1x = key_pts[i + 1][1] - key_pts[i][1]
+        v1y = key_pts[i + 1][2] - key_pts[i][2]
+        n0 = math.hypot(v0x, v0y)
+        n1 = math.hypot(v1x, v1y)
+        if n0 < 1e-6 or n1 < 1e-6:
+            continue
+        cos_a = (v0x * v1x + v0y * v1y) / (n0 * n1)
+        if cos_a < -0.35:
+            cand = key_pts[i]
+            if not reversals or math.hypot(cand[1] - reversals[-1][1], cand[2] - reversals[-1][2]) >= min_spacing:
+                reversals.append(cand)
+    return reversals
+
+
+def _build_subject_tracks(
+    frame_comps: list[list[tuple[int, float, float, np.ndarray]]],
+    w: int,
+    h: int,
+    m: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Associates moving components across frames into up to 3 coherent subject tracks using
+    linear-velocity prediction + appearance color consistency (prevents identity swaps when
+    two subjects cross paths).
+
+    Returns (coherent_tracks_sorted, longest_fallback_track_or_None).
+    """
+    active: list[list[tuple[int, float, float, float, np.ndarray]]] = []
+    finished: list[list[tuple[int, float, float, float, np.ndarray]]] = []
+
+    for k, comps in enumerate(frame_comps):
+        # Retire stale tracks that haven't been seen in > 3 frames (tolerates 2-frame crossing occlusions)
+        still_active: list[list[tuple[int, float, float, float, np.ndarray]]] = []
+        for tr in active:
+            if k - tr[-1][0] <= 3:
+                still_active.append(tr)
+            else:
+                finished.append(tr)
+        active = still_active
+
+        if not comps:
+            continue
+        # Keep up to top 4 prominent components per frame
+        top_comps = sorted(comps, key=lambda c: c[0], reverse=True)
+        max_a = top_comps[0][0]
+        top_comps = [c for c in top_comps[:4] if c[0] >= max(36, int(max_a * 0.12))]
+
+        # Compute pairwise matching costs between active tracks and current components
+        pairs: list[tuple[float, int, int]] = []
+        for ti, tr in enumerate(active):
+            lk, lx, ly, la, lrgb = tr[-1]
+            dk = max(1, k - lk)
+            if len(tr) >= 2:
+                pk, px, py, _, _ = tr[-2]
+                pdk = max(1, lk - pk)
+                vx = (lx - px) / pdk
+                vy = (ly - py) / pdk
+                pred_x = lx + vx * dk
+                pred_y = ly + vy * dk
+            else:
+                pred_x, pred_y = lx, ly
+
+            for ci, (ca, cx_px, cy_px, crgb) in enumerate(top_comps):
+                cx_n, cy_n = cx_px / w, cy_px / h
+                d_pred = math.hypot(cx_n - pred_x, cy_n - pred_y)
+                d_last = math.hypot(cx_n - lx, cy_n - ly)
+                d_pos = min(d_pred, d_last)
+                r_a = max(ca, la) / max(1.0, min(ca, la))
+                if d_pos > 0.28 * dk or r_a > 3.2:
+                    continue
+                d_col = float(np.linalg.norm(crgb - lrgb)) / 255.0
+                cost = d_pred * 0.8 + d_last * 0.2 + 0.14 * d_col + 0.04 * (r_a - 1.0)
+                pairs.append((cost, ti, ci))
+
+        pairs.sort(key=lambda item: item[0])
+        used_t: set[int] = set()
+        used_c: set[int] = set()
+        for _, ti, ci in pairs:
+            if ti in used_t or ci in used_c:
+                continue
+            ca, cx_px, cy_px, crgb = top_comps[ci]
+            active[ti].append((k, cx_px / w, cy_px / h, float(ca), crgb))
+            used_t.add(ti)
+            used_c.add(ci)
+
+        # Spawn new tracks for unmatched prominent components
+        for ci, (ca, cx_px, cy_px, crgb) in enumerate(top_comps):
+            if ci not in used_c and len(active) < 6:
+                active.append([(k, cx_px / w, cy_px / h, float(ca), crgb)])
+
+    all_tracks = finished + active
+    if not all_tracks:
+        return [], None
+
+    evaluated: list[dict[str, Any]] = []
+    for tr in all_tracks:
+        pts = [(p[0], p[1], p[2]) for p in tr]
+        areas = [p[3] for p in tr]
+        speeds: list[float] = []
+        jump_breaks = 0
+        cont_ok = 0
+        n_pairs = 0
+        path_len = 0.0
+        for i in range(1, len(tr)):
+            k0, cx0, cy0, a0, _ = tr[i - 1]
+            k1, cx1, cy1, a1, _ = tr[i]
+            dk = max(1, k1 - k0)
+            step_d = math.hypot(cx1 - cx0, cy1 - cy0)
+            path_len += step_d
+            if step_d > 0.38:
+                jump_breaks += 1
+            else:
+                speeds.append(step_d / dk)
+            ratio = max(1.0, a1) / max(1.0, a0)
+            d_px = math.hypot((cx1 - cx0) * w, (cy1 - cy0) * h)
+            lim = max(3.0 * math.sqrt(max(a0, a1)), 0.12 * w) * dk
+            n_pairs += 1
+            if 0.4 <= ratio <= 2.5 and d_px <= lim and dk <= 3:
+                cont_ok += 1
+
+        presence = len(tr) / max(1, m)
+        continuity = cont_ok / max(1, n_pairs) if n_pairs > 0 else 0.0
+        coherent_steps = len(speeds) >= 1 and jump_breaks <= max(1, len(tr) // 5)
+        med_area_px = float(np.median(areas))
+        is_valid = (
+            len(tr) >= 3
+            and coherent_steps
+            and presence >= 0.55
+            and continuity >= 0.70
+            and path_len >= 0.03
+        )
+        evaluated.append(
+            {
+                "pts": pts,
+                "areas": areas,
+                "speeds": speeds,
+                "path_len": path_len,
+                "presence": presence,
+                "continuity": continuity,
+                "coherent": coherent_steps,
+                "valid": is_valid,
+                "score": len(tr) * math.sqrt(max(1.0, med_area_px)),
+            }
+        )
+
+    evaluated.sort(key=lambda t: t["score"], reverse=True)
+    valid_tracks = [t for t in evaluated if t["valid"]][:3]
+    # Keep only genuinely distinct secondary tracks (avoid duplicate fragment of the same body)
+    distinct: list[dict[str, Any]] = []
+    for tr in valid_tracks:
+        if not distinct:
+            distinct.append(tr)
+            continue
+        # Compare mean distance over shared frames
+        is_dup = False
+        for kept in distinct:
+            kmap = {p[0]: (p[1], p[2]) for p in kept["pts"]}
+            dists = [
+                math.hypot(p[1] - kmap[p[0]][0], p[2] - kmap[p[0]][1])
+                for p in tr["pts"]
+                if p[0] in kmap
+            ]
+            if dists and float(np.mean(dists)) < 0.06:
+                is_dup = True
+                break
+        if not is_dup:
+            distinct.append(tr)
+    return distinct, evaluated[0]
+
+
+def _draw_track_overlay(
+    canvas: np.ndarray,
+    pts: list[tuple[int, float, float]],
+    reversals: list[tuple[int, float, float]],
+    m: int,
+    w: int,
+    h: int,
+    start_tag: str = "S",
+    end_tag: str = "E",
+    draw_turn_tags: bool = True,
+) -> None:
+    """Draws a trajectory polyline with parallel return-leg offset, reversal badges, and non-overlapping S/E markers."""
+    if len(pts) < 2:
+        return
+    pts_px = [(k, int(round(cx * w)), int(round(cy * h)), cx, cy) for k, cx, cy in pts]
+    rev_ks = {r[0] for r in reversals}
+
+    # Assign leg index (increments at each reversal) and slightly offset return legs so outbound/return
+    # arrows sit cleanly side-by-side instead of obliterating each other on out-and-back / pendulum paths.
+    leg_offsets = [0.0, 6.0, -6.0, 11.0, -11.0]
+    leg_idx = 0
+    draw_pts: list[tuple[int, int, int, int]] = []  # (k, x_off, y_off, leg_idx)
+    for idx_p, (k, px, py, _, _) in enumerate(pts_px):
+        if idx_p > 0 and k in rev_ks:
+            leg_idx += 1
+        off = leg_offsets[leg_idx % len(leg_offsets)] if reversals else 0.0
+        ox, oy = px, py
+        if off != 0.0:
+            # Local tangent -> perpendicular normal
+            if idx_p < len(pts_px) - 1:
+                tx = pts_px[idx_p + 1][1] - px
+                ty = pts_px[idx_p + 1][2] - py
+            else:
+                tx = px - pts_px[idx_p - 1][1]
+                ty = py - pts_px[idx_p - 1][2]
+            tn = math.hypot(tx, ty)
+            if tn >= 1.0:
+                nx, ny = -ty / tn, tx / tn
+                ox = int(round(max(8, min(w - 9, px + nx * off))))
+                oy = int(round(max(8, min(h - 9, py + ny * off))))
+        draw_pts.append((k, ox, oy, leg_idx))
+
+    for idx_p in range(1, len(draw_pts)):
+        k0, x0, y0, _ = draw_pts[idx_p - 1]
+        k1, x1, y1, _ = draw_pts[idx_p]
+        if math.hypot(pts_px[idx_p][3] - pts_px[idx_p - 1][3], pts_px[idx_p][4] - pts_px[idx_p - 1][4]) > 0.38:
+            continue
+        col_seg = _temporal_color(k1 / max(1, m - 1))
+        cv2.line(canvas, (x0, y0), (x1, y1), (15, 23, 42), thickness=4, lineType=cv2.LINE_AA)
+        is_leg_end = (idx_p == len(draw_pts) - 1) or (draw_pts[idx_p][0] in rev_ks)
+        if is_leg_end or (idx_p % max(1, len(draw_pts) // 3) == 0):
+            _draw_arrow_cv(canvas, (x0, y0), (x1, y1), col_seg, thickness=2, tip_px=11.0)
+        else:
+            cv2.line(canvas, (x0, y0), (x1, y1), col_seg, thickness=2, lineType=cv2.LINE_AA)
+
+    # Intermediate pacing dots
+    for idx_p in range(1, len(draw_pts) - 1):
+        k, ox, oy, _ = draw_pts[idx_p]
+        col_dot = _temporal_color(k / max(1, m - 1))
+        cv2.circle(canvas, (ox, oy), 5, (15, 23, 42), -1, lineType=cv2.LINE_AA)
+        cv2.circle(canvas, (ox, oy), 4, col_dot, -1, lineType=cv2.LINE_AA)
+
+    # Start & End badges with collision-avoidance offset when E returns close to S
+    sk, sx, sy, _, _ = pts_px[0]
+    ek, ex, ey, _, _ = pts_px[-1]
+    s_bx, s_by = sx, sy
+    e_bx, e_by = ex, ey
+    if math.hypot(ex - sx, ey - sy) < 22.0:
+        s_bx = max(12, min(w - 13, sx - 11))
+        s_by = max(12, min(h - 13, sy - 11))
+        e_bx = max(12, min(w - 13, ex + 11))
+        e_by = max(12, min(h - 13, ey + 11))
+        cv2.line(canvas, (sx, sy), (s_bx, s_by), (241, 245, 249), 1, lineType=cv2.LINE_AA)
+        cv2.line(canvas, (ex, ey), (e_bx, e_by), (241, 245, 249), 1, lineType=cv2.LINE_AA)
+
+    # Numbered reversal markers (T1, T2, ...): draw leader lines first so S/E badges stay crisp on top
+    turn_boxes: list[tuple[int, int, int]] = []
+    if draw_turn_tags and reversals:
+        occupied = [(s_bx, s_by), (e_bx, e_by)]
+        for ti, (rk, rcx, rcy) in enumerate(reversals[:4], start=1):
+            rx = int(round(rcx * w))
+            ry = int(round(rcy * h))
+            dy_off = -24 if ry >= 34 else 28
+            bx = max(10, min(w - 26, rx - 9))
+            by = max(16, min(h - 8, ry + dy_off))
+            for ox, oy in occupied:
+                if abs((bx + 9) - ox) < 22 and abs((by - 4) - oy) < 18:
+                    by = max(16, by - 18) if by > 34 else min(h - 8, by + 20)
+            occupied.append((bx + 9, by - 4))
+            ly_end = by + 3 if dy_off < 0 else by - 11
+            cv2.line(canvas, (rx, ry), (bx + 9, ly_end), (15, 23, 42), 2, lineType=cv2.LINE_AA)
+            cv2.line(canvas, (rx, ry), (bx + 9, ly_end), (250, 204, 21), 1, lineType=cv2.LINE_AA)
+            turn_boxes.append((ti, bx, by))
+
+    r_badge = 9 if len(start_tag) > 1 else 7
+    s_col = _temporal_color(sk / max(1, m - 1))
+    e_col = _temporal_color(ek / max(1, m - 1))
+    for bx, by, col_b, tag in ((s_bx, s_by, s_col, start_tag), (e_bx, e_by, e_col, end_tag)):
+        cv2.circle(canvas, (bx, by), r_badge + 1, (15, 23, 42), -1, lineType=cv2.LINE_AA)
+        cv2.circle(canvas, (bx, by), r_badge, col_b, -1, lineType=cv2.LINE_AA)
+        tx_off = -7 if len(tag) > 1 else -4
+        cv2.putText(canvas, tag, (bx + tx_off, by + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
+
+    for ti, bx, by in turn_boxes:
+        cv2.rectangle(canvas, (bx - 2, by - 11), (bx + 19, by + 3), (15, 23, 42), -1)
+        cv2.rectangle(canvas, (bx - 2, by - 11), (bx + 19, by + 3), (250, 204, 21), 1)
+        cv2.putText(canvas, f"T{ti}", (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (254, 240, 138), 1, cv2.LINE_AA)
+
+
 def build_motion_composite(
     frames: list[dict[str, Any]] | list[tuple[float, np.ndarray]],
     out_dir: Path,
     max_width: int = 1280,
+    save_unreliable: bool = True,
 ) -> dict[str, Any] | None:
     """Synthesizes a color-coded onion-skin motion composite + trajectory + telemetry from >= 3 burst frames.
 
@@ -266,12 +565,14 @@ def build_motion_composite(
     kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
-    centroids: list[tuple[int, float, float]] = []
-    track_areas: list[float] = []
+    frame_comps: list[list[tuple[int, float, float, np.ndarray]]] = []
     fg_areas: list[float] = []
     comp_counts: list[int] = []
     step_energy: list[float] = []
     union_fg = np.zeros((h, w), dtype=bool)
+    start_fg_mask: np.ndarray | None = None
+    start_contours: list[np.ndarray] = []
+    start_overlapped = False
 
     for k in range(m):
         u = k / max(1, m - 1)
@@ -302,7 +603,7 @@ def build_motion_composite(
         # Keep only components with real adjacent-frame motion support (eliminates resting-pose empty ghosts)
         fg_mask = np.zeros((h, w), dtype=np.uint8)
         num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(raw_mask, connectivity=8)
-        comp_candidates: list[tuple[int, int, float, float]] = []
+        comp_candidates: list[tuple[int, float, float, np.ndarray]] = []
         for lid in range(1, num_lbl):
             area_px = int(stats[lid, cv2.CC_STAT_AREA])
             if area_px < 16:
@@ -316,40 +617,43 @@ def build_motion_composite(
             if motion_support >= 0.15 or (k in (0, m - 1) and motion_support >= 0.08):
                 fg_mask[comp_bool] = 255
                 ys, xs = np.where(comp_bool)
-                comp_candidates.append((area_px, lid, float(xs.mean()), float(ys.mean())))
+                mean_rgb = cur_f[comp_bool].mean(axis=0)
+                comp_candidates.append((area_px, float(xs.mean()), float(ys.mean()), mean_rgb))
         comp_counts.append(len(comp_candidates))
 
         fg_bool = fg_mask > 0
         area_frac = float(np.mean(fg_bool))
         fg_areas.append(area_frac)
         union_fg |= fg_bool
-
-        if comp_candidates and area_frac < 0.65:
-            # Track the largest coherent moving component (preferring spatial continuity over far UI clicks)
-            if centroids:
-                prev_cx, prev_cy = centroids[-1][1], centroids[-1][2]
-                best_comp = max(
-                    comp_candidates,
-                    key=lambda c: c[0] / (1.0 + 4.0 * math.hypot(c[2] / w - prev_cx, c[3] / h - prev_cy)),
-                )
-            else:
-                best_comp = max(comp_candidates, key=lambda c: c[0])
-            centroids.append((k, best_comp[2] / w, best_comp[3] / h))
-            track_areas.append(float(best_comp[0]))
+        frame_comps.append(comp_candidates if (comp_candidates and area_frac < 0.65) else [])
 
         # Paint time-tinted translucent silhouette + crisp 1px contour outline
-        # (light tint keeps the subject's own colour readable; time is carried mainly by the contour colour)
+        # (light tint keeps subject color readable; capped alpha <= 0.72 keeps early frames visible under returns)
         if fg_bool.any():
-            alpha = 0.55 + 0.35 * u
+            alpha = 0.50 + 0.22 * u
             tinted = 0.35 * col[None, :] + 0.65 * cur_f[fg_bool]
             canvas_f[fg_bool] = (1.0 - alpha) * canvas_f[fg_bool] + alpha * tinted
             contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if start_fg_mask is None and k <= 1:
+                start_fg_mask = fg_bool.copy()
+                start_contours = list(contours)
+            elif start_fg_mask is not None and k >= max(2, m // 2):
+                if int(np.count_nonzero(fg_bool & start_fg_mask)) >= 20:
+                    start_overlapped = True
             col_int = tuple(int(c) for c in col)
             canvas_u8_tmp = np.clip(canvas_f, 0, 255).astype(np.uint8)
             cv2.drawContours(canvas_u8_tmp, contours, -1, col_int, thickness=max(1, w // 640), lineType=cv2.LINE_AA)
             canvas_f = canvas_u8_tmp.astype(np.float32)
 
     canvas = np.clip(canvas_f, 0, 255).astype(np.uint8)
+    # If later frames painted back over the starting silhouette (out-and-back / loop), re-stroke the
+    # starting blue contour on top so the initial pose remains clearly visible.
+    if start_overlapped and start_contours:
+        cv2.drawContours(canvas, start_contours, -1, _temporal_color(0.0), thickness=max(1, w // 540), lineType=cv2.LINE_AA)
+
+    valid_tracks, fallback_track = _build_subject_tracks(frame_comps, w=w, h=h, m=m)
+    primary_track = valid_tracks[0] if valid_tracks else fallback_track
+    centroids: list[tuple[int, float, float]] = primary_track["pts"] if primary_track else []
 
     # Accumulative content (hand drawing / whiteboard / progressive build) -> drawing-order map instead of
     # onion-skin: each newly added pixel is coloured by WHEN it first appeared and stayed.
@@ -370,7 +674,11 @@ def build_motion_composite(
         and area_k[-1] <= 0.10 * h * w
     )
     if is_drawing:
-        # Real ink is thin connected strokes: reject thick blobs (hands/arms) AND tiny disconnected text glyphs (typing)
+        # Real drawing grows gradually across multiple frames (rejects 1-frame subtitle/banner popups),
+        # uses thin connected strokes (rejects thick hands/arms and tiny disconnected typing glyphs).
+        step_deltas = [max(0, b - a) for a, b in zip(area_k[:-1], area_k[1:])]
+        max_jump_frac = (max(step_deltas) / max(1, area_k[-1])) if step_deltas else 1.0
+        grow_steps = sum(1 for d in step_deltas if d >= 0.02 * area_k[-1])
         ink_u8 = diff_to_first[-1].astype(np.uint8)
         dist = cv2.distanceTransform(ink_u8, cv2.DIST_L2, 3)
         thick = 2.0 * float(np.percentile(dist[ink_u8 > 0], 90)) if np.any(ink_u8) else 99.0
@@ -378,7 +686,9 @@ def build_motion_composite(
         ink_areas = sorted((int(ink_stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_ink_lbl)), reverse=True)
         top3_frac = sum(ink_areas[:3]) / max(1, area_k[-1])
         if (
-            thick > max(10.0, 0.016 * w)
+            max_jump_frac > 0.40
+            or grow_steps < max(3, (m - 1) // 2)
+            or thick > max(10.0, 0.016 * w)
             or not ink_areas
             or ink_areas[0] < max(120, int(0.0005 * h * w))
             or top3_frac < 0.25
@@ -401,6 +711,8 @@ def build_motion_composite(
         canvas_f[ink_dil] = 0.15 * canvas_f[ink_dil] + 0.85 * lut[np.clip(fk[ink_dil], 0, m - 1)]
         canvas = np.clip(canvas_f, 0, 255).astype(np.uint8)
         centroids = []  # trajectory/S-E markers are meaningless for drawings
+        valid_tracks = []
+        primary_track = None
 
     # Sparse optical flow arrows when whole-scene / camera motion dominates or foreground mask is fragmented
     med_area = float(np.median(fg_areas)) if fg_areas else 0.0
@@ -430,47 +742,50 @@ def build_motion_composite(
                     p1 = (int(round((gx + fx * scale) * sx)), int(round((gy + fy * scale) * sy)))
                     _draw_arrow_cv(canvas, p0, p1, (245, 158, 11), thickness=2, tip_px=10.0)
 
-    # Draw centroid trajectory polyline with spacing dots + Start/End markers (breaking on wild UI jumps)
-    centroid_speeds: list[float] = []
-    jump_breaks = 0
-    coherent_track = False
-    if len(centroids) >= 2:
-        pts_px = [(k, int(round(cx * w)), int(round(cy * h)), cx, cy) for k, cx, cy in centroids]
-        jump_breaks = 0
-        for idx_p in range(1, len(pts_px)):
-            k0, x0, y0, cx0, cy0 = pts_px[idx_p - 1]
-            k1, x1, y1, cx1, cy1 = pts_px[idx_p]
-            dk = max(1, k1 - k0)
-            step_d = math.hypot(cx1 - cx0, cy1 - cy0)
-            if step_d > 0.38:
-                jump_breaks += 1
-                continue
-            centroid_speeds.append(step_d / dk)
+    # Draw trajectory overlay(s) for coherent subject track(s) (1..3 subjects)
+    centroid_speeds: list[float] = primary_track["speeds"] if primary_track else []
+    coherent_track = bool(primary_track and primary_track["coherent"])
+    primary_reversals: list[tuple[int, float, float]] = []
+    tracks_to_draw = valid_tracks if valid_tracks else ([primary_track] if (primary_track and coherent_track) else [])
+    multi_subject = len(valid_tracks) >= 2
+    subjects_meta: list[dict[str, Any]] = []
 
-        # Only draw connected trajectory lines if motion is coherent (not multi-panel UI focus jumping)
-        coherent_track = len(centroid_speeds) >= 1 and jump_breaks <= max(1, len(pts_px) // 5)
-        if coherent_track:
-            for idx_p in range(1, len(pts_px)):
-                k0, x0, y0, cx0, cy0 = pts_px[idx_p - 1]
-                k1, x1, y1, cx1, cy1 = pts_px[idx_p]
-                if math.hypot(cx1 - cx0, cy1 - cy0) > 0.38:
-                    continue
-                col_seg = _temporal_color(k1 / max(1, m - 1))
-                cv2.line(canvas, (x0, y0), (x1, y1), (15, 23, 42), thickness=4, lineType=cv2.LINE_AA)
-                if idx_p == len(pts_px) - 1 or (idx_p % max(1, len(pts_px) // 3) == 0):
-                    _draw_arrow_cv(canvas, (x0, y0), (x1, y1), col_seg, thickness=2, tip_px=11.0)
-                else:
-                    cv2.line(canvas, (x0, y0), (x1, y1), col_seg, thickness=2, lineType=cv2.LINE_AA)
-
-            for idx_p, (k, px, py, _, _) in enumerate(pts_px):
-                col_dot = _temporal_color(k / max(1, m - 1))
-                r = 7 if idx_p in (0, len(pts_px) - 1) else 4
-                cv2.circle(canvas, (px, py), r + 1, (15, 23, 42), -1, lineType=cv2.LINE_AA)
-                cv2.circle(canvas, (px, py), r, col_dot, -1, lineType=cv2.LINE_AA)
-                if idx_p == 0:
-                    cv2.putText(canvas, "S", (px - 4, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
-                elif idx_p == len(pts_px) - 1:
-                    cv2.putText(canvas, "E", (px - 4, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
+    for idx_t, tr in enumerate(tracks_to_draw, start=1):
+        t_pts = tr["pts"]
+        t_revs = _detect_reversals(t_pts)
+        if idx_t == 1:
+            primary_reversals = t_revs
+        s_tag = f"S{idx_t}" if multi_subject else "S"
+        e_tag = f"E{idx_t}" if multi_subject else "E"
+        _draw_track_overlay(
+            canvas,
+            t_pts,
+            t_revs,
+            m=m,
+            w=w,
+            h=h,
+            start_tag=s_tag,
+            end_tag=e_tag,
+            draw_turn_tags=not multi_subject,
+        )
+        if len(t_pts) >= 2:
+            tdx = t_pts[-1][1] - t_pts[0][1]
+            tdy = t_pts[-1][2] - t_pts[0][2]
+            tplen = tr["path_len"]
+            tstr = math.hypot(tdx, tdy) / max(1e-6, tplen) if tplen > 1e-4 else 1.0
+            tdir = _direction_label_zh(tdx, tdy, tstr, tplen)
+            if t_revs and tstr < 0.55:
+                tdir = f"往复运动（{len(t_revs)}次折返）"
+            subjects_meta.append(
+                {
+                    "id": idx_t,
+                    "direction": tdir,
+                    "pacing": _pacing_label_zh(tr["speeds"]),
+                    "reversals": len(t_revs),
+                    "start_pos": [round(t_pts[0][1], 3), round(t_pts[0][2], 3)],
+                    "end_pos": [round(t_pts[-1][1], 3), round(t_pts[-1][2], 3)],
+                }
+            )
 
     # Compute structured motion telemetry
     if len(centroids) >= 2:
@@ -478,10 +793,7 @@ def build_motion_composite(
         ex_n, ey_n = centroids[-1][1], centroids[-1][2]
         net_dx = ex_n - sx_n
         net_dy = ey_n - sy_n
-        path_len = sum(
-            math.hypot(centroids[i][1] - centroids[i - 1][1], centroids[i][2] - centroids[i - 1][2])
-            for i in range(1, len(centroids))
-        )
+        path_len = primary_track["path_len"] if primary_track else 0.0
         net_disp = math.hypot(net_dx, net_dy)
         straightness = net_disp / max(1e-6, path_len) if path_len > 1e-4 else 1.0
         start_loc = bbox_to_loc_zh([sx_n - 0.05, sy_n - 0.05, sx_n + 0.05, sy_n + 0.05])
@@ -499,9 +811,13 @@ def build_motion_composite(
         pacing = _pacing_label_zh(step_energy)
 
     direction = _direction_label_zh(net_dx, net_dy, straightness, path_len)
+    if primary_reversals and straightness < 0.55 and not multi_subject:
+        direction = f"往复运动（{len(primary_reversals)}次折返）"
+    elif multi_subject:
+        direction = f"{len(subjects_meta)}个主体：" + " / ".join(f"#{s['id']} {s['direction']}" for s in subjects_meta)
     coverage_pct = round(float(np.mean(union_fg)) * 100.0, 1)
 
-    # Reliability gate: the onion-skin + telemetry only make sense for a coherent moving subject over a
+    # Reliability gate: the onion-skin + telemetry only make sense for coherent moving subject(s) over a
     # mostly static scene. Camera moves, scene cuts, text editing and multi-region UI changes are flagged.
     med_comps = float(np.median(comp_counts)) if comp_counts else 0.0
     unreliable_reasons: list[str] = []
@@ -511,26 +827,8 @@ def build_motion_composite(
         unreliable_reasons.append("多区域碎片化变化（如文字编辑/多面板 UI）")
     if len(centroids) < 3 or not coherent_track:
         unreliable_reasons.append("未能稳定追踪单一运动主体")
-    else:
-        # Subject continuity: a genuinely moving object is present in most frames with a stable size and
-        # small per-step jumps. Pop-ins / fades / subtitle swaps produce unrelated blobs that the tracker
-        # would otherwise chain into a fake trajectory.
-        cont_ok = 0
-        n_pairs = 0
-        for i in range(1, len(centroids)):
-            k0, cx0, cy0 = centroids[i - 1]
-            k1, cx1, cy1 = centroids[i]
-            a0, a1 = max(1.0, track_areas[i - 1]), max(1.0, track_areas[i])
-            ratio = a1 / a0
-            d_px = math.hypot((cx1 - cx0) * w, (cy1 - cy0) * h)
-            lim = max(3.0 * math.sqrt(max(a0, a1)), 0.12 * w) * max(1, k1 - k0)
-            n_pairs += 1
-            if 0.4 <= ratio <= 2.5 and d_px <= lim and k1 - k0 <= 2:
-                cont_ok += 1
-        presence = len(centroids) / max(1, m)
-        continuity = cont_ok / max(1, n_pairs)
-        if presence < 0.6 or continuity < 0.7:
-            unreliable_reasons.append("变化更像元素出现/淡入/切换，而非单一物体连续移动")
+    elif not valid_tracks:
+        unreliable_reasons.append("变化更像元素出现/淡入/切换，而非单一物体连续移动")
     reliable = not unreliable_reasons
     if is_drawing:
         unreliable_reasons = []
@@ -538,22 +836,26 @@ def build_motion_composite(
         direction = "逐步绘制/累积出现"
         pacing = "颜色=绘制先后"
 
-    st_lbl = _fmt_subsec_ts(ts_list[0])
-    et_lbl = _fmt_subsec_ts(ts_list[-1])
-    if is_drawing:
-        title = f"Drawing Order | {st_lbl} -> {et_lbl} ({m}f) | 笔画颜色=出现先后：蓝(先) → 红(后)"
-    elif reliable:
-        title = f"Motion Composite | {st_lbl} -> {et_lbl} ({m}f) | {direction} · {pacing}"
-    else:
-        title = f"Motion Composite | {st_lbl} -> {et_lbl} ({m}f) | 低可信：{unreliable_reasons[0]}，请以连拍为准"
-    final_pil, header_h = _draw_header_with_gradient(canvas, title, st_lbl[:5], et_lbl[:5], show_gradient=True)
+    header_h = 0
+    saved_path = ""
+    if reliable or save_unreliable:
+        st_lbl = _fmt_subsec_ts(ts_list[0])
+        et_lbl = _fmt_subsec_ts(ts_list[-1])
+        if is_drawing:
+            title = f"Drawing Order | {st_lbl} -> {et_lbl} ({m}f) | 笔画颜色=出现先后：蓝(先) → 红(后)"
+        elif reliable:
+            title = f"Motion Composite | {st_lbl} -> {et_lbl} ({m}f) | {direction} · {pacing}"
+        else:
+            title = f"Motion Composite | {st_lbl} -> {et_lbl} ({m}f) | 低可信：{unreliable_reasons[0]}，请以连拍为准"
+        final_pil, header_h = _draw_header_with_gradient(canvas, title, st_lbl[:5], et_lbl[:5], show_gradient=True)
 
-    fname = f"motion_{int(ts_list[0]):05d}s_{int(ts_list[-1]):05d}s_{m}f.jpg"
-    out_path = out_dir / fname
-    final_pil.save(out_path, format="JPEG", quality=91, optimize=True)
+        fname = f"motion_{int(ts_list[0]):05d}s_{int(ts_list[-1]):05d}s_{m}f.jpg"
+        out_path = out_dir / fname
+        final_pil.save(out_path, format="JPEG", quality=91, optimize=True)
+        saved_path = str(out_path.resolve())
 
     return {
-        "path": str(out_path.resolve()),
+        "path": saved_path,
         "header_h": header_h,
         "start": round(ts_list[0], 2),
         "end": round(ts_list[-1], 2),
@@ -571,6 +873,9 @@ def build_motion_composite(
         "start_loc": start_loc,
         "end_loc": end_loc,
         "tracked_points": len(centroids),
+        "reversals": len(primary_reversals),
+        "subject_count": len(subjects_meta) if reliable and not is_drawing else 0,
+        "subjects": subjects_meta if multi_subject else [],
         "reliable": reliable,
         "mode": "drawing_order" if is_drawing else "onion_skin",
         "unreliable_reasons": unreliable_reasons,
@@ -773,12 +1078,12 @@ def stitch_scroll_panorama(
     crops_rgb = [pair[1][vy0:vy1, vx0:vx1] for pair in seq]
     crops_g = [g[vy0:vy1, vx0:vx1] for g in grays]
 
-    def _measure(cg: list[np.ndarray]) -> list[tuple[int, int, float]]:
-        out_steps: list[tuple[int, int, float]] = []
+    def _measure(cg: list[np.ndarray]) -> list[tuple[int, int, float, float]]:
+        out_steps: list[tuple[int, int, float, float]] = []
         for k in range(1, m):
             dy, dx, corr, gain = _estimate_vertical_shift(cg[k - 1], cg[k])
             if abs(dy) >= 4 and abs(dx) <= max(4, int(abs(dy) * 0.25)) and corr >= 0.80 and gain >= 0.20:
-                out_steps.append((k, dy, corr))
+                out_steps.append((k, dy, corr, gain))
         return out_steps
 
     # Measure pairwise vertical shifts
@@ -792,7 +1097,7 @@ def stitch_scroll_panorama(
     fixed_votes = np.zeros(vh, dtype=np.float32)
     valid_votes = np.zeros(vh, dtype=np.float32)
     half_h = vh // 2
-    for k, dy, _ in step_shifts:
+    for k, dy, _, _ in step_shifts:
         a, b = crops_g[k - 1], crops_g[k]
         s = abs(dy)
         err_static = np.abs(a - b).mean(axis=1)
@@ -849,8 +1154,8 @@ def stitch_scroll_panorama(
                 return None
 
     # Determine dominant vertical scroll direction
-    down_px = sum(-dy for _, dy, _ in step_shifts if dy < 0)
-    up_px = sum(dy for _, dy, _ in step_shifts if dy > 0)
+    down_px = sum(-dy for _, dy, _, _ in step_shifts if dy < 0)
+    up_px = sum(dy for _, dy, _, _ in step_shifts if dy > 0)
     if max(down_px, up_px) < max(20, int(vh * 0.20)):
         return None
     direction = "down" if down_px >= up_px else "up"
@@ -860,7 +1165,8 @@ def stitch_scroll_panorama(
     cur_y = 0
     valid_steps = 0
     corrs: list[float] = []
-    for k, dy, corr in step_shifts:
+    gains: list[float] = []
+    for k, dy, corr, gain in step_shifts:
         if direction == "down" and dy < 0:
             step_px = -dy
             if cur_y + vh + step_px > max_canvas_height:
@@ -869,6 +1175,7 @@ def stitch_scroll_panorama(
             placements.append((k, cur_y))
             valid_steps += 1
             corrs.append(corr)
+            gains.append(gain)
         elif direction == "up" and dy > 0:
             step_px = dy
             if abs(cur_y - step_px) + vh > max_canvas_height:
@@ -877,8 +1184,12 @@ def stitch_scroll_panorama(
             placements.append((k, cur_y))
             valid_steps += 1
             corrs.append(corr)
+            gains.append(gain)
 
     if valid_steps < min_valid_steps:
+        return None
+    # Single-step panoramas need extra-high confidence to prevent false matches on hand/camera shifts
+    if valid_steps == 1 and (corrs[0] < 0.88 or gains[0] < 0.25):
         return None
 
     # Normalize offsets so top of document is y = 0

@@ -23,6 +23,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR / "server"))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
 
+from attention import build_attention_hints, format_attention_hints_markdown  # noqa: E402
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama  # noqa: E402
 from synth_dynamic import (  # noqa: E402
     CODE_CANVAS,
@@ -277,6 +278,99 @@ def test_scroll_panorama_fast_step_and_fixed_band_trim() -> None:
         assert yellow_frac < 0.005, f"Fixed status bar leaked into stitched panorama ({yellow_frac:.4%})"
 
 
+def test_out_and_back_and_pendulum_reversals() -> None:
+    """Out-and-back and pendulum paths must report exact reversals and keep S/E badges non-overlapping."""
+    # 1. Out-and-back returning to exact start pixel (x=120 -> 500 -> 120)
+    m5_frames = []
+    for i in range(11):
+        u = i / 5.0 if i <= 5 else (10 - i) / 5.0
+        x = int(round(120 + 380 * u))
+        canvas = np.full((H, W, 3), 245, dtype=np.uint8)
+        cv2.circle(canvas, (x, 180), 20, (40, 70, 210), -1)
+        m5_frames.append((round(i * 0.25, 2), canvas))
+    with tempfile.TemporaryDirectory() as tmp:
+        res = build_motion_composite(m5_frames, Path(tmp))
+        assert res is not None and res["reliable"] is True
+        assert res["reversals"] == 1, f"Expected 1 reversal on out-and-back, got {res}"
+        assert "1次折返" in res["dominant_direction"], res["dominant_direction"]
+        # Verify S badge (shifted up-left) is distinctly blue and E badge (shifted down-right) is distinctly red
+        img = np.asarray(Image.open(res["path"]).convert("RGB"), dtype=np.float32)
+        hh = int(res["header_h"])
+        s_patch = img[hh + 180 - 15 : hh + 180 - 7, 120 - 15 : 120 - 7]
+        e_patch = img[hh + 180 + 7 : hh + 180 + 15, 120 + 7 : 120 + 15]
+        assert float(s_patch[:, :, 2].mean()) > float(s_patch[:, :, 0].mean()) + 25.0, f"S badge occluded: {s_patch.mean(axis=(0,1))}"
+        assert float(e_patch[:, :, 0].mean()) > float(e_patch[:, :, 2].mean()) + 25.0, f"E badge occluded: {e_patch.mean(axis=(0,1))}"
+
+    # 2. 1.5-period pendulum (2 reversals: left extreme T1 and right extreme T2)
+    h2_frames = []
+    for i in range(24):
+        ang = np.pi * 3.0 * i / 23.0
+        x = int(round(320 + 210 * np.cos(ang)))
+        y = int(round(140 + 90 * abs(np.sin(ang))))
+        canvas = np.full((H, W, 3), 245, dtype=np.uint8)
+        cv2.circle(canvas, (x, y), 18, (45, 45, 45), -1)
+        h2_frames.append((round(i * 0.12, 2), canvas))
+    with tempfile.TemporaryDirectory() as tmp:
+        res2 = build_motion_composite(h2_frames, Path(tmp))
+        assert res2 is not None and res2["reliable"] is True
+        assert res2["reversals"] == 2, f"Expected 2 reversals on 1.5-period pendulum, got {res2}"
+        assert "2次折返" in res2["dominant_direction"], res2["dominant_direction"]
+
+
+def test_multi_subject_crossing_no_identity_swap() -> None:
+    """Two crossing colored balls (2-frame overlap in center) must track as 2 independent subjects without swapping."""
+    frames = []
+    for i in range(24):
+        t = i / 23.0
+        canvas = np.full((H, W, 3), 245, dtype=np.uint8)
+        cv2.circle(canvas, (int(round(80 + 480 * t)), int(round(70 + 220 * t))), 18, (210, 45, 45), -1)
+        cv2.circle(canvas, (int(round(560 - 480 * t)), int(round(70 + 220 * t))), 18, (45, 90, 220), -1)
+        frames.append((round(i * 0.12, 2), canvas))
+    with tempfile.TemporaryDirectory() as tmp:
+        res = build_motion_composite(frames, Path(tmp))
+        assert res is not None and res["reliable"] is True
+        assert res["subject_count"] == 2, f"Expected 2 subjects, got {res}"
+        assert len(res["subjects"]) == 2
+        # Verify one track goes TL->BR and the other TR->BL (no identity swap at center!)
+        paths = sorted((s["start_pos"][0], s["end_pos"][0]) for s in res["subjects"])
+        assert paths[0][0] < 0.20 and paths[0][1] > 0.80, f"Track 1 swapped or drifted: {paths}"
+        assert paths[1][0] > 0.80 and paths[1][1] < 0.20, f"Track 2 swapped or drifted: {paths}"
+
+
+def test_subtitle_popup_rejected_and_no_unreliable_disk_leak() -> None:
+    """A 1-frame burned-in banner/subtitle popup must NOT trigger drawing_order and must not leak a JPEG when save_unreliable=False."""
+    frames = []
+    for i in range(13):
+        canvas = np.full((H, W, 3), 50, dtype=np.uint8)
+        if i >= 2:
+            # Mid-screen banner pops in all at once on frame 2 and persists
+            cv2.rectangle(canvas, (120, 170), (520, 206), (240, 210, 80), -1)
+            cv2.putText(canvas, "POPUP SUBTITLE BANNER TEXT", (135, 195), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (20, 140, 160), 2)
+        frames.append((round(i * 0.25, 2), canvas))
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        res = build_motion_composite(frames, tmp_p, save_unreliable=False)
+        assert res is not None
+        assert res["mode"] != "drawing_order", f"1-frame banner popup wrongly triggered drawing_order: {res}"
+        assert res["reliable"] is False, f"Static banner popup should be unreliable: {res}"
+        assert res["path"] == ""
+        assert list(tmp_p.glob("*.jpg")) == [], f"Orphan JPEG leaked when save_unreliable=False: {list(tmp_p.glob('*.jpg'))}"
+
+
+def test_attention_hints_scroll_sampling_and_micro_filter() -> None:
+    """Attention Hints must ignore 1s micro-scrolls and sample short real scrolls at @0.5 with padding + zoom_mode=panorama."""
+    events = [
+        {"type": "scroll", "start": 20.0, "end": 21.0, "dir": "down", "loc": "全屏"},  # 1s twitch -> ignored
+        {"type": "scroll", "start": 100.0, "end": 103.0, "dir": "down", "loc": "全屏"},  # 3s real scroll -> @0.5
+    ]
+    hints = build_attention_hints(audio_anchors=[], visual_events=events, keyframes=[], total_duration=200.0)
+    scroll_hints = [h for h in hints if h["kind"] == "scroll"]
+    assert len(scroll_hints) == 1, f"Expected 1s micro-scroll filtered out, got {scroll_hints}"
+    assert "@0.5" in scroll_hints[0]["zoom"], f"Expected @0.5 sampling for 3s scroll, got {scroll_hints[0]}"
+    md = format_attention_hints_markdown(hints)
+    assert 'zoom_mode="panorama"' in md, md
+
+
 def test_mcp_read_video_segment_zoom_modes() -> None:
     """End-to-end test of read_video_segment(zoom_mode='auto'|'motion'|'panorama'|'frames') on synthetic video."""
     orig_data_dir = video_reader_mcp.DATA_DIR
@@ -366,5 +460,9 @@ if __name__ == "__main__":
     test_drawing_order_mode_and_thick_blob_rejection()
     test_reliability_gate_rejects_pan_and_fragmented_ui()
     test_scroll_panorama_fast_step_and_fixed_band_trim()
+    test_out_and_back_and_pendulum_reversals()
+    test_multi_subject_crossing_no_identity_swap()
+    test_subtitle_popup_rejected_and_no_unreliable_disk_leak()
+    test_attention_hints_scroll_sampling_and_micro_filter()
     test_mcp_read_video_segment_zoom_modes()
     print("ALL_V1_6_MOTION_SYNTHESIS_TESTS_PASSED")

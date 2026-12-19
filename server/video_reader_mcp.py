@@ -618,7 +618,7 @@ def read_video_segment(
                 mc: dict[str, Any] | None = None
                 skip_motion_for_pure_scroll = z_mode == "auto" and pano is not None and float(pano.get("mean_corr", 0.0)) >= 0.80
                 if z_mode in ("auto", "motion") and len(z_frames) >= 3 and not skip_motion_for_pure_scroll:
-                    mc = build_motion_composite(z_frames, inspected_dir)
+                    mc = build_motion_composite(z_frames, inspected_dir, save_unreliable=(z_mode == "motion"))
                     if mc and (mc.get("reliable") or z_mode == "motion"):
                         if mc.get("mode") == "drawing_order":
                             out.append(
@@ -629,11 +629,22 @@ def read_video_segment(
                             )
                         else:
                             if mc.get("reliable"):
-                                telemetry = (
-                                    f"- **运动遥测**: 方向 `{mc['dominant_direction']}` | 节奏 `{mc['pacing']}` | "
-                                    f"起点 `{mc['start_loc']} {mc['start_pos']}` → 终点 `{mc['end_loc']} {mc['end_pos']}` | "
-                                    f"平直度 `{mc['straightness']}` | 运动面积 `{mc['motion_coverage_pct']}%`"
-                                )
+                                if mc.get("subjects"):
+                                    subj_bits = "；".join(
+                                        f"#{s['id']} `{s['direction']}`（{s['pacing']}，`{s['start_pos']}`→`{s['end_pos']}`）"
+                                        for s in mc["subjects"]
+                                    )
+                                    telemetry = (
+                                        f"- **多主体运动遥测（共 {len(mc['subjects'])} 个独立主体）**: {subj_bits} | "
+                                        f"运动面积 `{mc['motion_coverage_pct']}%`"
+                                    )
+                                else:
+                                    rev_note = f" | 折返次数 `{mc['reversals']}`" if mc.get("reversals") else ""
+                                    telemetry = (
+                                        f"- **运动遥测**: 方向 `{mc['dominant_direction']}` | 节奏 `{mc['pacing']}` | "
+                                        f"起点 `{mc['start_loc']} {mc['start_pos']}` → 终点 `{mc['end_loc']} {mc['end_pos']}` | "
+                                        f"平直度 `{mc['straightness']}`{rev_note} | 运动面积 `{mc['motion_coverage_pct']}%`"
+                                    )
                             else:
                                 telemetry = (
                                     f"- ⚠️ **低可信**：{'；'.join(mc['unreliable_reasons'])}。残影图仅供参考，方向/节奏遥测已省略，请以下方连拍拼图为准。"
