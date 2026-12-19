@@ -154,6 +154,129 @@ def test_scroll_panorama_matches_ground_truth_canvas() -> None:
         assert stitch_scroll_panorama(motion_frames, Path(tmp)) is None
 
 
+def test_drawing_order_mode_and_thick_blob_rejection() -> None:
+    """Progressive thin strokes must trigger drawing_order (blue=early -> red=late), while thick blobs must not."""
+    # 1. Progressive circle drawn clockwise from top (angle -90 -> +270) over 13 frames
+    draw_frames = []
+    cx, cy, rad = 320, 180, 95
+    for i in range(13):
+        canvas = np.full((H, W, 3), 248, dtype=np.uint8)
+        end_deg = -90 + int(340 * (i / 12.0))
+        if i > 0:
+            cv2.ellipse(canvas, (cx, cy), (rad, rad), 0, -90, end_deg, (25, 25, 25), thickness=4, lineType=cv2.LINE_AA)
+        draw_frames.append((round(i * 0.25, 2), canvas))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        res = build_motion_composite(draw_frames, Path(tmp))
+        assert res is not None
+        assert res["mode"] == "drawing_order", f"Expected drawing_order mode, got {res}"
+        assert res["reliable"] is True
+        img = np.asarray(Image.open(res["path"]).convert("RGB"), dtype=np.float32)
+        hh = int(res["header_h"])
+        # Early stroke near top-right (~-45 deg): blue > red
+        ex = int(round(cx + rad * np.cos(np.deg2rad(-45))))
+        ey = int(round(cy + rad * np.sin(np.deg2rad(-45))))
+        early_patch = img[hh + ey - 4 : hh + ey + 5, ex - 4 : ex + 5]
+        # Late stroke near top-left (~+230 deg): red > blue
+        lx = int(round(cx + rad * np.cos(np.deg2rad(230))))
+        ly = int(round(cy + rad * np.sin(np.deg2rad(230))))
+        late_patch = img[hh + ly - 4 : hh + ly + 5, lx - 4 : lx + 5]
+        assert float(early_patch[:, :, 2].mean()) > float(early_patch[:, :, 0].mean()) + 20.0, (
+            f"Early drawn stroke should be blue, RGB={early_patch.mean(axis=(0,1))}"
+        )
+        assert float(late_patch[:, :, 0].mean()) > float(late_patch[:, :, 2].mean()) + 20.0, (
+            f"Late drawn stroke should be red, RGB={late_patch.mean(axis=(0,1))}"
+        )
+
+    # 2. Thick solid arm/bar sliding into frame and staying (mimics a real hand entering whiteboard) -> NOT drawing_order
+    blob_frames = []
+    for i in range(13):
+        canvas = np.full((H, W, 3), 245, dtype=np.uint8)
+        x_end = 10 + i * 26  # thick 70px tall rectangle growing monotonically
+        cv2.rectangle(canvas, (0, 145), (x_end, 215), (90, 65, 55), -1)
+        blob_frames.append((round(i * 0.25, 2), canvas))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        res_blob = build_motion_composite(blob_frames, Path(tmp))
+        assert res_blob is not None
+        assert res_blob["mode"] == "onion_skin", f"Thick blob should NOT trigger drawing_order: {res_blob}"
+
+
+def test_reliability_gate_rejects_pan_and_fragmented_ui() -> None:
+    """Global camera pan and fragmented multi-region UI changes must be flagged reliable=False."""
+    # 1. Global camera pan across a rich textured grid
+    rng = np.random.default_rng(42)
+    big_bg = np.full((H, W + 240, 3), 230, dtype=np.uint8)
+    for _ in range(160):
+        px = int(rng.integers(0, W + 200))
+        py = int(rng.integers(0, H - 20))
+        col = tuple(int(c) for c in rng.integers(30, 190, size=3))
+        cv2.rectangle(big_bg, (px, py), (px + 28, py + 18), col, -1)
+    pan_frames = [(round(i * 0.25, 2), big_bg[:, i * 18 : i * 18 + W].copy()) for i in range(9)]
+    with tempfile.TemporaryDirectory() as tmp:
+        res_pan = build_motion_composite(pan_frames, Path(tmp))
+        assert res_pan is not None
+        assert res_pan["reliable"] is False, f"Camera pan should be flagged unreliable: {res_pan}"
+        assert any("全局" in r for r in res_pan["unreliable_reasons"]), res_pan["unreliable_reasons"]
+
+    # 2. Fragmented multi-region UI pops (8 disjoint boxes flickering across the screen)
+    ui_frames = []
+    coords = [(40, 40), (180, 40), (340, 40), (500, 40), (40, 190), (180, 190), (340, 190), (500, 190)]
+    for i in range(9):
+        canvas = np.full((H, W, 3), 240, dtype=np.uint8)
+        for j, (bx, by) in enumerate(coords):
+            if (i + j) % 2 == 0:
+                cv2.rectangle(canvas, (bx, by), (bx + 44, by + 30), (35, 95, 190), -1)
+        ui_frames.append((round(i * 0.25, 2), canvas))
+    with tempfile.TemporaryDirectory() as tmp:
+        res_ui = build_motion_composite(ui_frames, Path(tmp))
+        assert res_ui is not None
+        assert res_ui["reliable"] is False, f"Fragmented UI should be flagged unreliable: {res_ui}"
+        assert res_ui["unreliable_reasons"], res_ui
+
+
+def test_scroll_panorama_fast_step_and_fixed_band_trim() -> None:
+    """Verifies large-step (>60% viewport/frame) scroll stitching and automatic trimming of fixed bottom status/subtitle bars."""
+    # 1. Fast scroll: 126px per step on ~206px editor viewport (~61% viewport per frame!)
+    fast_frames = [
+        (round(float(i), 2), _rgb(_ide_frame(scroll_px=126.0 * i, typed_chars=TOTAL_TERMINAL_CHARS)))
+        for i in range(5)  # total scroll = 504px
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        pano = stitch_scroll_panorama(fast_frames, Path(tmp))
+        assert pano is not None, "Fast scroll (>60% viewport/step) should still stitch cleanly"
+        assert pano["direction"] == "down"
+        assert abs(pano["total_scroll_px"] - 504) <= 12, f"Expected ~504px fast scroll, got {pano['total_scroll_px']}"
+        assert pano["mean_corr"] >= 0.88, f"Expected high NCC on fast scroll, got {pano['mean_corr']}"
+
+    # 2. Scrolling editor with a bright FIXED bottom status bar + burned-in subtitle overlay inside the viewport
+    #    The stitched panorama must trim the fixed band rather than stamping it repeatedly every step!
+    bar_frames = []
+    bar_h = 34
+    for i in range(7):
+        frame = _rgb(_ide_frame(scroll_px=70.0 * i, typed_chars=TOTAL_TERMINAL_CHARS)).copy()
+        # Paint a fixed bright magenta/yellow banner across the bottom 34px of the editor viewport (y=214..248)
+        y_end = 42 + EDITOR_VIEW_H
+        cv2.rectangle(frame, (112, y_end - bar_h), (630, y_end), (250, 215, 20), -1)
+        cv2.putText(frame, "FIXED STATUS BAR SUBTITLE", (130, y_end - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 20), 2)
+        bar_frames.append((round(float(i), 2), frame))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pano_bar = stitch_scroll_panorama(bar_frames, Path(tmp))
+        assert pano_bar is not None, "Scroll with fixed bottom status bar should still stitch"
+        assert abs(pano_bar["total_scroll_px"] - 420) <= 12, f"Expected ~420px scroll, got {pano_bar['total_scroll_px']}"
+        # Viewport height must have shrunk to exclude the 34px fixed yellow band
+        assert pano_bar["viewport_h"] <= EDITOR_VIEW_H - bar_h + 6, (
+            f"Fixed bottom status bar was NOT trimmed: viewport_h={pano_bar['viewport_h']} vs editor={EDITOR_VIEW_H}"
+        )
+        # Verify the stitched document body contains near-zero bright yellow status-bar pixels (no repeated stamps!)
+        stitched = np.asarray(Image.open(pano_bar["path"]).convert("RGB"))
+        doc = stitched[pano_bar["header_h"] :, pano_bar["gutter_w"] :]
+        yellow_mask = (doc[:, :, 0] > 210) & (doc[:, :, 1] > 180) & (doc[:, :, 2] < 70)
+        yellow_frac = float(np.mean(yellow_mask))
+        assert yellow_frac < 0.005, f"Fixed status bar leaked into stitched panorama ({yellow_frac:.4%})"
+
+
 def test_mcp_read_video_segment_zoom_modes() -> None:
     """End-to-end test of read_video_segment(zoom_mode='auto'|'motion'|'panorama'|'frames') on synthetic video."""
     orig_data_dir = video_reader_mcp.DATA_DIR
@@ -212,7 +335,20 @@ def test_mcp_read_video_segment_zoom_modes() -> None:
             assert "向下滚动" in out_pano
             assert "运动残影轨迹图" not in out_pano
 
-            # 3. frames mode -> raw zoom + burst only
+            # 3. Auto mode on terminal typing (fragmented/unreliable motion) -> auto-omits misleading composite;
+            #    explicit zoom_mode="motion" still renders with low-confidence warning.
+            out_typing_auto = video_reader_mcp.read_video_segment(
+                vkey, start_segment=1, zoom_timestamps="00:10-00:20@1", zoom_mode="auto"
+            )
+            assert "运动残影图已自动省略" in out_typing_auto, out_typing_auto[:600]
+            assert "运动残影轨迹图" not in out_typing_auto
+
+            out_typing_force = video_reader_mcp.read_video_segment(
+                vkey, start_segment=1, zoom_timestamps="00:10-00:20@1", zoom_mode="motion"
+            )
+            assert "低可信" in out_typing_force, out_typing_force[:600]
+
+            # 4. frames mode -> raw zoom + burst only
             out_frames = video_reader_mcp.read_video_segment(
                 vkey, start_segment=1, zoom_timestamps="00:45-00:50@1", zoom_mode="frames"
             )
@@ -227,5 +363,8 @@ if __name__ == "__main__":
     test_parabolic_jump_arc_and_apex_pacing()
     test_resting_pose_no_ghost()
     test_scroll_panorama_matches_ground_truth_canvas()
+    test_drawing_order_mode_and_thick_blob_rejection()
+    test_reliability_gate_rejects_pan_and_fragmented_ui()
+    test_scroll_panorama_fast_step_and_fixed_band_trim()
     test_mcp_read_video_segment_zoom_modes()
     print("ALL_V1_6_MOTION_SYNTHESIS_TESTS_PASSED")

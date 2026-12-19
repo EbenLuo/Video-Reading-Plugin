@@ -615,24 +615,56 @@ def read_video_segment(
                         out.append("\n> 滚动全景拼接提示：该区间未检测到稳定一致的垂直滚动位移，请检查区间或改用 `zoom_mode=\"motion\"`。")
 
                 # In auto mode, synthesize Motion Composite unless a high-confidence scroll panorama already captured pure scrolling
+                mc: dict[str, Any] | None = None
                 skip_motion_for_pure_scroll = z_mode == "auto" and pano is not None and float(pano.get("mean_corr", 0.0)) >= 0.80
                 if z_mode in ("auto", "motion") and len(z_frames) >= 3 and not skip_motion_for_pure_scroll:
                     mc = build_motion_composite(z_frames, inspected_dir)
-                    if mc:
+                    if mc and (mc.get("reliable") or z_mode == "motion"):
+                        if mc.get("mode") == "drawing_order":
+                            out.append(
+                                "\n## 绘制顺序图（Drawing Order：蓝=先画 → 青 → 黄 → 红=后画，请用 `read_file` 一图看清笔画出现先后）\n"
+                                f"- **绘制顺序图路径**: `{mc['path']}`\n"
+                                f"- **绘制遥测**: 累积绘制（Drawing Order） | 笔画覆盖面积 `{mc['motion_coverage_pct']}%` | "
+                                f"时长 `{mc['duration_sec']}s`（`{mc['frame_count']}` 帧）"
+                            )
+                        else:
+                            if mc.get("reliable"):
+                                telemetry = (
+                                    f"- **运动遥测**: 方向 `{mc['dominant_direction']}` | 节奏 `{mc['pacing']}` | "
+                                    f"起点 `{mc['start_loc']} {mc['start_pos']}` → 终点 `{mc['end_loc']} {mc['end_pos']}` | "
+                                    f"平直度 `{mc['straightness']}` | 运动面积 `{mc['motion_coverage_pct']}%`"
+                                )
+                            else:
+                                telemetry = (
+                                    f"- ⚠️ **低可信**：{'；'.join(mc['unreliable_reasons'])}。残影图仅供参考，方向/节奏遥测已省略，请以下方连拍拼图为准。"
+                                )
+                            out.append(
+                                "\n## 运动残影轨迹图（Motion Composite：蓝=起点 → 青 → 黄 → 红=终点，请用 `read_file` 一图看懂运动弧线与节奏）\n"
+                                f"- **残影图路径**: `{mc['path']}`\n" + telemetry
+                            )
+                    elif mc:
                         out.append(
-                            "\n## 运动残影轨迹图（Motion Composite：蓝=起点 → 青 → 黄 → 红=终点，请用 `read_file` 一图看懂运动弧线与节奏）\n"
-                            f"- **残影图路径**: `{mc['path']}`\n"
-                            f"- **运动遥测**: 方向 `{mc['dominant_direction']}` | 节奏 `{mc['pacing']}` | "
-                            f"起点 `{mc['start_loc']} {mc['start_pos']}` → 终点 `{mc['end_loc']} {mc['end_pos']}` | "
-                            f"平直度 `{mc['straightness']}` | 运动面积 `{mc['motion_coverage_pct']}%`"
+                            f"\n> 运动残影图已自动省略：{'；'.join(mc['unreliable_reasons'])}，残影叠加会产生误导。请直接审看下方连拍拼图（如确需查看可传 `zoom_mode=\"motion\"`）。"
                         )
 
+                has_reliable_synth = bool(pano) or bool(mc and mc.get("reliable"))
                 burst_sheets = build_motion_burst_sheets(z_frames, inspected_dir)
                 if burst_sheets:
-                    out.append(f"\n## 高密动作连拍拼图（Motion Burst Contact Sheet，共 {len(burst_sheets)} 张，请用 `read_file` 连续审看动作过程）")
+                    if pano:
+                        b_hint = f"备选：上方滚动全景图已完整可读时可跳过，仅需核对局部时刻再用 `read_file` 查看，共 {len(burst_sheets)} 张"
+                    elif mc and mc.get("reliable"):
+                        b_hint = f"按需核验：优先看上方合成图；遇往复重叠/多主体交错/遮挡时再用 `read_file` 审看连拍，共 {len(burst_sheets)} 张"
+                    else:
+                        b_hint = f"共 {len(burst_sheets)} 张，请用 `read_file` 连续审看动作过程"
+                    out.append(f"\n## 高密动作连拍拼图（Motion Burst Contact Sheet，{b_hint}）")
                     for b_idx, b_path in enumerate(burst_sheets, start=1):
                         out.append(f"- Motion Burst {b_idx}: `{b_path}`")
-                out.append(f"\n## 视觉放大镜高清帧（共 {len(z_frames)} 张，请用 `read_file` 查看）")
+                z_hint = (
+                    f"共 {len(z_frames)} 张，备选原图：上方合成图已清晰时可跳过，仅需看局部细节再 `read_file`"
+                    if has_reliable_synth
+                    else f"共 {len(z_frames)} 张，请用 `read_file` 查看"
+                )
+                out.append(f"\n## 视觉放大镜高清帧（{z_hint}）")
                 for zf in z_frames:
                     out.append(f"- **[`{zf['timestamp_label']}`]({zf['deep_link']})**: `{zf['path']}`")
             elif z_err:

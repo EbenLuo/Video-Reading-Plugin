@@ -267,7 +267,9 @@ def build_motion_composite(
     kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
     centroids: list[tuple[int, float, float]] = []
+    track_areas: list[float] = []
     fg_areas: list[float] = []
+    comp_counts: list[int] = []
     step_energy: list[float] = []
     union_fg = np.zeros((h, w), dtype=bool)
 
@@ -305,12 +307,17 @@ def build_motion_composite(
             area_px = int(stats[lid, cv2.CC_STAT_AREA])
             if area_px < 16:
                 continue
+            # Drop burned-in subtitle lines: wide, short components fully inside the bottom band
+            bx, by, bw_c, bh_c = [int(v) for v in stats[lid, :4]]
+            if by >= int(h * 0.76) and bw_c >= int(w * 0.15) and bh_c <= int(h * 0.14):
+                continue
             comp_bool = labels == lid
             motion_support = float(np.mean(adj_diff[comp_bool] >= thr_step))
             if motion_support >= 0.15 or (k in (0, m - 1) and motion_support >= 0.08):
                 fg_mask[comp_bool] = 255
                 ys, xs = np.where(comp_bool)
                 comp_candidates.append((area_px, lid, float(xs.mean()), float(ys.mean())))
+        comp_counts.append(len(comp_candidates))
 
         fg_bool = fg_mask > 0
         area_frac = float(np.mean(fg_bool))
@@ -328,11 +335,13 @@ def build_motion_composite(
             else:
                 best_comp = max(comp_candidates, key=lambda c: c[0])
             centroids.append((k, best_comp[2] / w, best_comp[3] / h))
+            track_areas.append(float(best_comp[0]))
 
         # Paint time-tinted translucent silhouette + crisp 1px contour outline
+        # (light tint keeps the subject's own colour readable; time is carried mainly by the contour colour)
         if fg_bool.any():
-            alpha = 0.42 + 0.44 * u
-            tinted = 0.58 * col[None, :] + 0.42 * cur_f[fg_bool]
+            alpha = 0.55 + 0.35 * u
+            tinted = 0.35 * col[None, :] + 0.65 * cur_f[fg_bool]
             canvas_f[fg_bool] = (1.0 - alpha) * canvas_f[fg_bool] + alpha * tinted
             contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             col_int = tuple(int(c) for c in col)
@@ -342,9 +351,60 @@ def build_motion_composite(
 
     canvas = np.clip(canvas_f, 0, 255).astype(np.uint8)
 
+    # Accumulative content (hand drawing / whiteboard / progressive build) -> drawing-order map instead of
+    # onion-skin: each newly added pixel is coloured by WHEN it first appeared and stayed.
+    diff_to_first = [
+        (np.max(np.abs(stack[k].astype(np.int16) - stack[0].astype(np.int16)), axis=2) > 30) & valid_roi
+        for k in range(m)
+    ]
+    area_k = [int(np.count_nonzero(dk)) for dk in diff_to_first]
+    union_cnt = max(1, int(np.count_nonzero(union_fg)))
+    persist_frac = float(np.count_nonzero(diff_to_first[-1] & union_fg)) / union_cnt
+    early_area = max(1, area_k[max(1, m // 3)])
+    monotone = sum(1 for a, b in zip(area_k[1:], area_k[2:]) if b >= a * 0.97) / max(1, m - 2)
+    is_drawing = (
+        persist_frac >= 0.5
+        and area_k[-1] >= 2.0 * early_area
+        and monotone >= 0.75
+        and area_k[-1] >= 0.002 * h * w
+        and area_k[-1] <= 0.10 * h * w
+    )
+    if is_drawing:
+        # Real ink is thin connected strokes: reject thick blobs (hands/arms) AND tiny disconnected text glyphs (typing)
+        ink_u8 = diff_to_first[-1].astype(np.uint8)
+        dist = cv2.distanceTransform(ink_u8, cv2.DIST_L2, 3)
+        thick = 2.0 * float(np.percentile(dist[ink_u8 > 0], 90)) if np.any(ink_u8) else 99.0
+        n_ink_lbl, _, ink_stats, _ = cv2.connectedComponentsWithStats(ink_u8, connectivity=8)
+        ink_areas = sorted((int(ink_stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_ink_lbl)), reverse=True)
+        top3_frac = sum(ink_areas[:3]) / max(1, area_k[-1])
+        if (
+            thick > max(10.0, 0.016 * w)
+            or not ink_areas
+            or ink_areas[0] < max(120, int(0.0005 * h * w))
+            or top3_frac < 0.25
+        ):
+            is_drawing = False
+    if is_drawing:
+        ink = diff_to_first[-1]
+        first_k = np.full((h, w), m - 1, dtype=np.int32)
+        seen = np.zeros((h, w), dtype=bool)
+        for k in range(1, m):
+            newly = diff_to_first[k] & ~seen
+            first_k[newly] = k
+            seen |= diff_to_first[k]
+        last_f = stack[-1].astype(np.float32)
+        last_gray = cv2.cvtColor(stack[-1], cv2.COLOR_RGB2GRAY).astype(np.float32)
+        canvas_f = 0.55 * last_f + 0.45 * (0.5 * last_gray[:, :, None] + 0.5 * 235.0)
+        lut = np.array([_temporal_color(k / max(1, m - 1)) for k in range(m)], dtype=np.float32)
+        ink_dil = cv2.dilate(ink.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 0
+        fk = cv2.dilate(np.where(ink, first_k, 0).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.int32)
+        canvas_f[ink_dil] = 0.15 * canvas_f[ink_dil] + 0.85 * lut[np.clip(fk[ink_dil], 0, m - 1)]
+        canvas = np.clip(canvas_f, 0, 255).astype(np.uint8)
+        centroids = []  # trajectory/S-E markers are meaningless for drawings
+
     # Sparse optical flow arrows when whole-scene / camera motion dominates or foreground mask is fragmented
     med_area = float(np.median(fg_areas)) if fg_areas else 0.0
-    use_flow_arrows = (med_area > 0.30) or (len(centroids) < 2)
+    use_flow_arrows = (not is_drawing) and ((med_area > 0.30) or (len(centroids) < 2))
     flow_dx_list: list[float] = []
     flow_dy_list: list[float] = []
     if use_flow_arrows:
@@ -372,6 +432,8 @@ def build_motion_composite(
 
     # Draw centroid trajectory polyline with spacing dots + Start/End markers (breaking on wild UI jumps)
     centroid_speeds: list[float] = []
+    jump_breaks = 0
+    coherent_track = False
     if len(centroids) >= 2:
         pts_px = [(k, int(round(cx * w)), int(round(cy * h)), cx, cy) for k, cx, cy in centroids]
         jump_breaks = 0
@@ -438,9 +500,52 @@ def build_motion_composite(
 
     direction = _direction_label_zh(net_dx, net_dy, straightness, path_len)
     coverage_pct = round(float(np.mean(union_fg)) * 100.0, 1)
+
+    # Reliability gate: the onion-skin + telemetry only make sense for a coherent moving subject over a
+    # mostly static scene. Camera moves, scene cuts, text editing and multi-region UI changes are flagged.
+    med_comps = float(np.median(comp_counts)) if comp_counts else 0.0
+    unreliable_reasons: list[str] = []
+    if med_area > 0.30 or coverage_pct > 40.0:
+        unreliable_reasons.append("全局/镜头运动或大面积画面变化")
+    if med_comps > 4.0:
+        unreliable_reasons.append("多区域碎片化变化（如文字编辑/多面板 UI）")
+    if len(centroids) < 3 or not coherent_track:
+        unreliable_reasons.append("未能稳定追踪单一运动主体")
+    else:
+        # Subject continuity: a genuinely moving object is present in most frames with a stable size and
+        # small per-step jumps. Pop-ins / fades / subtitle swaps produce unrelated blobs that the tracker
+        # would otherwise chain into a fake trajectory.
+        cont_ok = 0
+        n_pairs = 0
+        for i in range(1, len(centroids)):
+            k0, cx0, cy0 = centroids[i - 1]
+            k1, cx1, cy1 = centroids[i]
+            a0, a1 = max(1.0, track_areas[i - 1]), max(1.0, track_areas[i])
+            ratio = a1 / a0
+            d_px = math.hypot((cx1 - cx0) * w, (cy1 - cy0) * h)
+            lim = max(3.0 * math.sqrt(max(a0, a1)), 0.12 * w) * max(1, k1 - k0)
+            n_pairs += 1
+            if 0.4 <= ratio <= 2.5 and d_px <= lim and k1 - k0 <= 2:
+                cont_ok += 1
+        presence = len(centroids) / max(1, m)
+        continuity = cont_ok / max(1, n_pairs)
+        if presence < 0.6 or continuity < 0.7:
+            unreliable_reasons.append("变化更像元素出现/淡入/切换，而非单一物体连续移动")
+    reliable = not unreliable_reasons
+    if is_drawing:
+        unreliable_reasons = []
+        reliable = True
+        direction = "逐步绘制/累积出现"
+        pacing = "颜色=绘制先后"
+
     st_lbl = _fmt_subsec_ts(ts_list[0])
     et_lbl = _fmt_subsec_ts(ts_list[-1])
-    title = f"Motion Composite | {st_lbl} -> {et_lbl} ({m}f) | {direction} · {pacing}"
+    if is_drawing:
+        title = f"Drawing Order | {st_lbl} -> {et_lbl} ({m}f) | 笔画颜色=出现先后：蓝(先) → 红(后)"
+    elif reliable:
+        title = f"Motion Composite | {st_lbl} -> {et_lbl} ({m}f) | {direction} · {pacing}"
+    else:
+        title = f"Motion Composite | {st_lbl} -> {et_lbl} ({m}f) | 低可信：{unreliable_reasons[0]}，请以连拍为准"
     final_pil, header_h = _draw_header_with_gradient(canvas, title, st_lbl[:5], et_lbl[:5], show_gradient=True)
 
     fname = f"motion_{int(ts_list[0]):05d}s_{int(ts_list[-1]):05d}s_{m}f.jpg"
@@ -466,6 +571,10 @@ def build_motion_composite(
         "start_loc": start_loc,
         "end_loc": end_loc,
         "tracked_points": len(centroids),
+        "reliable": reliable,
+        "mode": "drawing_order" if is_drawing else "onion_skin",
+        "unreliable_reasons": unreliable_reasons,
+        "median_components": round(med_comps, 1),
     }
 
 
@@ -478,11 +587,15 @@ def _detect_scroll_viewport(grays: list[np.ndarray], from_badged: bool = False) 
     """Automatically isolates the scrolling viewport rectangle (excluding static chrome like sidebar/terminal)."""
     h, w = grays[0].shape
     acc = np.zeros((h, w), dtype=np.float32)
+    acc_max = np.zeros((h, w), dtype=np.float32)
     for k in range(len(grays) - 1):
-        acc += np.abs(grays[k + 1] - grays[k])
+        d = np.abs(grays[k + 1] - grays[k])
+        acc += d
+        np.maximum(acc_max, d, out=acc_max)
     acc /= max(1, len(grays) - 1)
     if from_badged:
         acc[: int(h * 0.12), : int(w * 0.30)] = 0.0
+        acc_max[: int(h * 0.12), : int(w * 0.30)] = 0.0
 
     nz = acc[acc > 1.5]
     if len(nz) < 100:
@@ -504,6 +617,38 @@ def _detect_scroll_viewport(grays: list[np.ndarray], from_badged: bool = False) 
     if best_box is None:
         return (0, 0, w, h)
     x0, y0, x1, y1 = best_box
+    # Extend horizontally to every column inside the viewport rows that changed at ANY step
+    # (short code lines leave the right side quiet on average, but long lines still sweep through it)
+    band = acc_max[y0:y1, :]
+    col_active = np.mean(band >= 12.0, axis=0) >= 0.02
+    cols = np.where(col_active)[0]
+    if len(cols) > 0:
+        # Grow contiguously from the core box, tolerating small text gaps (<= 24px)
+        gx0, gx1 = x0, x1
+        active_set = set(int(c) for c in cols)
+        gap = 0
+        c = x1
+        while c < w:
+            if c in active_set:
+                gx1 = c + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap > 24:
+                    break
+            c += 1
+        gap = 0
+        c = x0 - 1
+        while c >= 0:
+            if c in active_set:
+                gx0 = c
+                gap = 0
+            else:
+                gap += 1
+                if gap > 24:
+                    break
+            c -= 1
+        x0, x1 = gx0, gx1
     # Generous horizontal safety pad so outermost characters aren't clipped; keep vertical bounds tight
     pad_x = 10 if (x1 - x0 > 80) else 0
     pad_y = 2 if (y1 - y0 > 60) else 0
@@ -515,49 +660,80 @@ def _detect_scroll_viewport(grays: list[np.ndarray], from_badged: bool = False) 
     )
 
 
-def _estimate_vertical_shift(prev_g: np.ndarray, cur_g: np.ndarray) -> tuple[int, int, float, float]:
-    """Estimates vertical scroll shift (dy, dx, corr, gain) up to +-55% of viewport height using dual strips.
+def _overlap_ncc(prev_g: np.ndarray, cur_g: np.ndarray, dy: int) -> float:
+    """NCC of the overlapping region implied by vertical shift dy (dy<0: content moved up)."""
+    vh = prev_g.shape[0]
+    ov = vh - abs(dy)
+    if ov < max(12, int(vh * 0.18)):
+        return -1.0
+    if dy <= 0:
+        a = prev_g[abs(dy):, :]
+        b = cur_g[:ov, :]
+    else:
+        a = prev_g[:ov, :]
+        b = cur_g[dy:, :]
+    a = a - a.mean()
+    b = b - b.mean()
+    den = float(np.sqrt((a * a).sum() * (b * b).sum()))
+    if den < 1e-6:
+        return -1.0
+    return float((a * b).sum() / den)
 
-    Sign convention: dy < 0 means content moved UP on screen (user scrolled DOWN).
+
+def _estimate_vertical_shift(prev_g: np.ndarray, cur_g: np.ndarray) -> tuple[int, int, float, float]:
+    """Estimates vertical scroll shift (dy, dx, corr, gain) up to ~80% of viewport height.
+
+    Multiple template strips propose candidate shifts; each candidate is VALIDATED by the NCC of the
+    whole overlapping region (guards against false matches on repetitive code/text).
+    Returned `corr` is the validated overlap NCC. Sign: dy < 0 means content moved UP (scrolled DOWN).
     """
     vh, vw = prev_g.shape
     if vh < 40 or vw < 40:
         return 0, 0, 0.0, 0.0
 
     pad_x = max(2, min(10, vw // 20))
-    # Strip A (lower band of prev -> searched upward in cur): detects scrolling DOWN (dy <= 0)
-    a_y0, a_y1 = int(round(vh * 0.55)), int(round(vh * 0.90))
-    tpl_down = prev_g[a_y0:a_y1, pad_x : vw - pad_x]
-    best_dy, best_dx, best_corr, best_gain = 0, 0, -1.0, 0.0
+    zero_ncc = _overlap_ncc(prev_g, cur_g, 0)
+    candidates: dict[int, int] = {}
 
-    if tpl_down.shape[0] >= 12 and float(np.std(tpl_down)) >= 2.5:
-        search_down = cur_g[0:a_y1, :]
-        if search_down.shape[0] >= tpl_down.shape[0] and search_down.shape[1] >= tpl_down.shape[1]:
-            res = cv2.matchTemplate(search_down, tpl_down, cv2.TM_CCOEFF_NORMED)
-            _, mv, _, ml = cv2.minMaxLoc(res)
-            dy = int(ml[1] - a_y0)  # <= 0
-            dx = int(ml[0] - pad_x)
-            z_corr = float(res[a_y0, pad_x]) if (a_y0 < res.shape[0] and pad_x < res.shape[1]) else 0.0
-            gain = float(mv - z_corr)
-            if mv > best_corr:
-                best_dy, best_dx, best_corr, best_gain = dy, dx, float(mv), gain
+    def _propose(t_y0: int, t_y1: int, s_y0: int, s_y1: int, top_k: int = 3) -> None:
+        tpl = prev_g[t_y0:t_y1, pad_x : vw - pad_x]
+        if tpl.shape[0] < 10 or float(np.std(tpl)) < 2.5:
+            return
+        search = cur_g[s_y0:s_y1, :]
+        if search.shape[0] < tpl.shape[0] or search.shape[1] < tpl.shape[1]:
+            return
+        res = cv2.matchTemplate(search, tpl, cv2.TM_CCOEFF_NORMED)
+        col = res[:, :].max(axis=1)
+        order = np.argsort(-col)[: top_k * 4]
+        picked = 0
+        for r_idx in order:
+            dy = int(s_y0 + r_idx - t_y0)
+            if any(abs(dy - e) <= 2 for e in candidates):
+                continue
+            dx = int(np.argmax(res[r_idx]) - pad_x)
+            candidates[dy] = dx
+            picked += 1
+            if picked >= top_k:
+                break
 
-    # Strip B (upper band of prev -> searched downward in cur): detects scrolling UP (dy >= 0)
-    b_y0, b_y1 = int(round(vh * 0.10)), int(round(vh * 0.45))
-    tpl_up = prev_g[b_y0:b_y1, pad_x : vw - pad_x]
-    if tpl_up.shape[0] >= 12 and float(np.std(tpl_up)) >= 2.5:
-        search_up = cur_g[b_y0:vh, :]
-        if search_up.shape[0] >= tpl_up.shape[0] and search_up.shape[1] >= tpl_up.shape[1]:
-            res = cv2.matchTemplate(search_up, tpl_up, cv2.TM_CCOEFF_NORMED)
-            _, mv, _, ml = cv2.minMaxLoc(res)
-            dy = int(ml[1])  # >= 0 (relative to b_y0)
-            dx = int(ml[0] - pad_x)
-            z_corr = float(res[0, pad_x]) if pad_x < res.shape[1] else 0.0
-            gain = float(mv - z_corr)
-            if mv > best_corr + 1e-4:
-                best_dy, best_dx, best_corr, best_gain = dy, dx, float(mv), gain
+    # Strips: lower band (scroll down), upper band (scroll up), thin bottom/top bands for large shifts
+    _propose(int(vh * 0.55), int(vh * 0.90), 0, int(vh * 0.90))
+    _propose(int(vh * 0.10), int(vh * 0.45), int(vh * 0.10), vh)
+    _propose(int(vh * 0.78), int(vh * 0.97), 0, int(vh * 0.97))
+    _propose(int(vh * 0.03), int(vh * 0.22), int(vh * 0.03), vh)
 
-    return best_dy, best_dx, best_corr, best_gain
+    best_dy, best_dx, best_ncc, best_score = 0, 0, -1.0, -9.0
+    for dy, dx in candidates.items():
+        if abs(dy) < 2:
+            continue
+        ncc = _overlap_ncc(prev_g, cur_g, dy)
+        # Tiny preference for larger overlaps when NCCs tie (repetitive text)
+        score = ncc + 0.02 * (1.0 - abs(dy) / vh)
+        if score > best_score:
+            best_dy, best_dx, best_ncc, best_score = dy, dx, ncc, score
+    if best_ncc <= -1.0:
+        return 0, 0, 0.0, 0.0
+    return best_dy, best_dx, float(best_ncc), float(best_ncc - zero_ncc)
 
 
 def stitch_scroll_panorama(
@@ -597,15 +773,80 @@ def stitch_scroll_panorama(
     crops_rgb = [pair[1][vy0:vy1, vx0:vx1] for pair in seq]
     crops_g = [g[vy0:vy1, vx0:vx1] for g in grays]
 
-    # Measure pairwise vertical shifts
-    step_shifts: list[tuple[int, int, float]] = []  # (frame_idx, dy, corr)
-    for k in range(1, m):
-        dy, dx, corr, gain = _estimate_vertical_shift(crops_g[k - 1], crops_g[k])
-        if abs(dy) >= 4 and abs(dx) <= max(4, int(abs(dy) * 0.25)) and corr >= 0.68 and gain >= 0.08:
-            step_shifts.append((k, dy, corr))
+    def _measure(cg: list[np.ndarray]) -> list[tuple[int, int, float]]:
+        out_steps: list[tuple[int, int, float]] = []
+        for k in range(1, m):
+            dy, dx, corr, gain = _estimate_vertical_shift(cg[k - 1], cg[k])
+            if abs(dy) >= 4 and abs(dx) <= max(4, int(abs(dy) * 0.25)) and corr >= 0.80 and gain >= 0.20:
+                out_steps.append((k, dy, corr))
+        return out_steps
 
+    # Measure pairwise vertical shifts
+    step_shifts = _measure(crops_g)
     if len(step_shifts) < min_valid_steps:
         return None
+
+    # Trim fixed bands at the top/bottom of the viewport (status bars, burned-in subtitles, sticky headers):
+    # each top-half row looks inward (y + |dy|) and each bottom-half row looks inward (y - |dy|) so rows
+    # that genuinely scrolled out of frame never falsely vote "fixed" on large scroll steps.
+    fixed_votes = np.zeros(vh, dtype=np.float32)
+    valid_votes = np.zeros(vh, dtype=np.float32)
+    half_h = vh // 2
+    for k, dy, _ in step_shifts:
+        a, b = crops_g[k - 1], crops_g[k]
+        s = abs(dy)
+        err_static = np.abs(a - b).mean(axis=1)
+        err_shift = np.zeros(vh, dtype=np.float32)
+        has_shift = np.zeros(vh, dtype=bool)
+        top_lim = min(half_h, vh - s)
+        bot_start = max(half_h, s)
+        if dy < 0:
+            if top_lim > 0:
+                err_shift[:top_lim] = np.abs(b[:top_lim] - a[s : s + top_lim]).mean(axis=1)
+                has_shift[:top_lim] = True
+            if bot_start < vh:
+                err_shift[bot_start:] = np.abs(a[bot_start:] - b[bot_start - s : vh - s]).mean(axis=1)
+                has_shift[bot_start:] = True
+        else:
+            if top_lim > 0:
+                err_shift[:top_lim] = np.abs(a[:top_lim] - b[s : s + top_lim]).mean(axis=1)
+                has_shift[:top_lim] = True
+            if bot_start < vh:
+                err_shift[bot_start:] = np.abs(b[bot_start:] - a[bot_start - s : vh - s]).mean(axis=1)
+                has_shift[bot_start:] = True
+        # A row votes "fixed" when staying put explains it (much) better than scrolling inward
+        vote = has_shift & (err_static <= 12.0) & ((err_static + 2.0) < 0.6 * err_shift)
+        fixed_votes += vote.astype(np.float32)
+        valid_votes += has_shift.astype(np.float32)
+    fixed_row = (valid_votes >= 1.0) & (fixed_votes >= 0.6 * np.maximum(1.0, valid_votes))
+    top_cut = 0
+    while top_cut < int(vh * 0.4) and fixed_row[top_cut]:
+        top_cut += 1
+    bot_cut = 0
+    while bot_cut < int(vh * 0.4) and fixed_row[vh - 1 - bot_cut]:
+        bot_cut += 1
+    # Also cut an interior fixed band that touches the bottom edge region (subtitle above a status bar)
+    if bot_cut == 0 or bot_cut < int(vh * 0.4):
+        y = vh - 1 - bot_cut
+        lowest_scroll_row = y
+        tail_fixed = int(np.count_nonzero(fixed_row[int(vh * 0.6):]))
+        if tail_fixed >= int(vh * 0.4 * 0.25):
+            # find first row (from 60% height downward) after which >=70% of rows are fixed
+            for yy in range(int(vh * 0.6), vh):
+                if np.mean(fixed_row[yy:]) >= 0.7:
+                    lowest_scroll_row = yy
+                    break
+            bot_cut = max(bot_cut, vh - lowest_scroll_row)
+    if top_cut >= 6 or bot_cut >= 6:
+        ny0, ny1 = top_cut, vh - bot_cut
+        if ny1 - ny0 >= 60:
+            crops_rgb = [c[ny0:ny1] for c in crops_rgb]
+            crops_g = [c[ny0:ny1] for c in crops_g]
+            vy0, vy1 = vy0 + ny0, vy0 + ny1
+            vh = vy1 - vy0
+            step_shifts = _measure(crops_g)
+            if len(step_shifts) < min_valid_steps:
+                return None
 
     # Determine dominant vertical scroll direction
     down_px = sum(-dy for _, dy, _ in step_shifts if dy < 0)
