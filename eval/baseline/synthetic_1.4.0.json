@@ -1,0 +1,72 @@
+{
+  "version": "1.4.0",
+  "results": {
+    "C01_scene_cut_frame": true,
+    "C02_terminal_mid_output_frame": true,
+    "C03_terminal_complete_frame": true,
+    "C04_scroll_end_state_frame": true,
+    "C05_motion_frame": false,
+    "C06_change_region_exposed": false,
+    "C07_scroll_event": false,
+    "C08_motion_event": false,
+    "C09_revisit_no_duplicate_frame": false,
+    "C10_revisit_event": false,
+    "C11_audio_anchor_deictic": false,
+    "C12_audio_anchor_correction": false,
+    "C13_silent_operation_flagged": false,
+    "C14_long_video_transient_recall_ge_0_9": false
+  },
+  "details": {
+    "dynamic_elapsed_sec": 0.32,
+    "dynamic_keyframes": [
+      {
+        "t": 1.9,
+        "reason": "opening"
+      },
+      {
+        "t": 11.9,
+        "reason": "scene_change"
+      },
+      {
+        "t": 17.9,
+        "reason": "local_ui_change"
+      },
+      {
+        "t": 23.9,
+        "reason": "local_ui_change"
+      },
+      {
+        "t": 29.9,
+        "reason": "local_ui_change"
+      },
+      {
+        "t": 35.9,
+        "reason": "local_ui_change"
+      },
+      {
+        "t": 41.9,
+        "reason": "scene_change"
+      }
+    ],
+    "key_moment_recall": 0.8,
+    "duplicate_keyframe_pairs": [
+      [
+        1.9,
+        41.9
+      ]
+    ],
+    "audio_anchors": [],
+    "long_elapsed_sec": 0.48,
+    "long_transient_recall": 0.583,
+    "long_transient_caught_ids": [
+      3,
+      4,
+      6,
+      7,
+      8,
+      11,
+      12
+    ],
+    "long_keyframe_count": 15
+  }
+}
