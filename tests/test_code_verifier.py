@@ -50,15 +50,39 @@ print(f"Doc B = {doc_b}")
     assert r_bad["status"] == "MISMATCH", r_bad
     assert r_bad["comparison"]["match"] is False
 
+    # Contradictory text labels with identical numbers MUST NOT falsely pass numeric tolerance!
+    r_label_bad = verify_code_snippet("print('FAIL: 100')", language="python", expected_output="PASS: 100")
+    assert r_label_bad["status"] == "MISMATCH", f"Contradictory label falsely passed: {r_label_bad}"
+    r_swap = verify_code_snippet("print('Doc B = 0.0164')", language="python", expected_output="Doc A = 0.0164")
+    assert r_swap["status"] == "MISMATCH", f"Swapped label falsely passed: {r_swap}"
+
+    # Safe scientific library (`numpy`) still imports cleanly under CPython sys.addaudithook!
+    r_np = verify_code_snippet("import numpy as np\nprint(float(np.mean([1, 2, 3])))", language="python", expected_output="2.0")
+    assert r_np["status"] in ("PASS", "PASS_NUMERIC"), f"numpy blocked by audit hook: {r_np}"
+
 
 def test_repl_prompt_stripping_and_ocr_punctuation() -> None:
     """REPL prompts copied from terminal/Blender console must strip cleanly and auto-echo trailing expressions."""
     repl_code = """
 >>> nums = [1, 2, 3, 4]
+>>> nums[0]
+1
 >>> [x * x for x in nums]
+[1, 4, 9, 16]
 """
     r = verify_code_snippet(repl_code, language="python", expected_output="[1, 4, 9, 16]")
     assert r["status"] == "PASS" and r["repl_stripped"] is True, r
+
+    # Real Blender-like interleaved REPL output (e.g. `<bpy_struct...>`, `'Cube'`) must NOT cause SyntaxError!
+    interleaved_repl = """
+>>> x = 10
+>>> x
+<some_object at 0x00001234>
+>>> x + 5
+'old_output'
+"""
+    r_inter = verify_code_snippet(interleaved_repl, language="python", expected_output="15")
+    assert r_inter["status"] == "PASS" and r_inter["repl_stripped"] is True, r_inter
 
     # OCR full-width Chinese parenthesis/colon causes syntax error AND explicit OCR punctuation warning!
     garbled = "def foo（x）：\n    return x + 1\n"
@@ -137,6 +161,11 @@ def test_security_sandbox_blocks_adversarial_code_and_timeouts() -> None:
     attacks = [
         ("python", "import subprocess\nsubprocess.run(['echo', 'pwn'])"),
         ("python", "import os\nos.system('whoami')"),
+        ("python", "import os\nprint(os.listdir('.'))"),
+        ("python", "import os\ngetattr(os, 'sys' + 'tem')('whoami')"),
+        ("python", "from pathlib import Path\nprint(Path('C:/Windows/win.ini').read_text())"),
+        ("python", "import glob\nprint(glob.glob('*'))"),
+        ("python", "import codecs\ncodecs.open('C:/Windows/win.ini', 'r')"),
         ("python", "import urllib.request\nurllib.request.urlopen('https://example.com')"),
         ("python", "open('pwn.txt', 'w').write('bad')"),
         ("python", "().__class__.__base__.__subclasses__()"),
@@ -145,6 +174,9 @@ def test_security_sandbox_blocks_adversarial_code_and_timeouts() -> None:
     ]
     if shutil.which("node"):
         attacks.append(("javascript", "const fs = require('fs'); console.log(fs.readdirSync('.'));"))
+        attacks.append(("javascript", "const m = 'f' + 's'; console.log(require(m).readdirSync('.'));"))
+        attacks.append(("javascript", "import('fs').then(m => console.log(m));"))
+        attacks.append(("javascript", "console.log(globalThis.process.env);"))
         attacks.append(("javascript", "console.log(process.env.PATH);"))
 
     for lang, payload in attacks:

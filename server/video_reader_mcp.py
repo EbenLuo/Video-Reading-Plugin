@@ -479,6 +479,8 @@ def prepare_full_video(
             "storyboards": storyboards,
             "segments": segments,
         }
+        if existing_cached and existing_cached.get("verified_snippets"):
+            session["verified_snippets"] = existing_cached["verified_snippets"]
         session_file.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
 
     meta = session["metadata"]

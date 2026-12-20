@@ -69,6 +69,21 @@ _PY_BLOCKED_MODULES = frozenset(
         "codeop",
         "pdb",
         "bdb",
+        "pathlib",
+        "glob",
+        "tempfile",
+        "linecache",
+        "fileinput",
+        "codecs",
+        "zipfile",
+        "tarfile",
+        "gzip",
+        "bz2",
+        "lzma",
+        "gc",
+        "inspect",
+        "threading",
+        "concurrent",
     }
 )
 
@@ -103,7 +118,17 @@ _PY_BLOCKED_OS_ATTRS = frozenset(
         "fork",
         "startfile",
         "putenv",
+        "unsetenv",
         "environ",
+        "listdir",
+        "scandir",
+        "walk",
+        "getenv",
+        "getcwd",
+        "chdir",
+        "open",
+        "read",
+        "write",
     }
 )
 
@@ -114,12 +139,27 @@ _PY_BLOCKED_DUNDERS = frozenset(
 _PY_WRITE_MODES = ("w", "a", "x", "+")
 
 _JS_BLOCKED_PATTERNS = [
-    (re.compile(r"\brequire\s*\(\s*['\"](?:node:)?(?:fs|child_process|net|http|https|dgram|tls|dns|cluster|worker_threads|vm|os)['\"]\s*\)"), "blocked Node built-in module"),
+    (re.compile(r"\brequire\s*\("), "require() module loading is blocked in pure JS sandbox"),
+    (re.compile(r"\bimport\s*\("), "dynamic import() is blocked in pure JS sandbox"),
     (re.compile(r"\bimport\b[^;\n]*['\"](?:node:)?(?:fs|child_process|net|http|https|dgram|tls|dns|cluster|worker_threads|vm|os)['\"]"), "blocked ES import module"),
-    (re.compile(r"\bprocess\.(?:env|exit|kill|abort|chdir|binding|dlopen)\b"), "blocked process access"),
+    (re.compile(r"\b(?:globalThis\.|global\.)?process\b|\[['\"]process['\"]\]"), "blocked process access"),
     (re.compile(r"\bfetch\s*\("), "blocked network fetch()"),
     (re.compile(r"\bXMLHttpRequest\b|\bWebSocket\b"), "blocked network client"),
 ]
+
+_NODE_HAS_PERMISSION: bool | None = None
+
+
+def _node_supports_permission(node_bin: str) -> bool:
+    global _NODE_HAS_PERMISSION
+    if _NODE_HAS_PERMISSION is None:
+        try:
+            proc = subprocess.run([node_bin, "-v"], capture_output=True, text=True, timeout=5)
+            m = re.match(r"v(\d+)", (proc.stdout or "").strip())
+            _NODE_HAS_PERMISSION = bool(m and int(m.group(1)) >= 22)
+        except Exception:
+            _NODE_HAS_PERMISSION = False
+    return _NODE_HAS_PERMISSION
 
 _SQL_BLOCKED_PATTERNS = [
     (re.compile(r"\bATTACH\s+DATABASE\b", re.I), "ATTACH DATABASE is blocked in in-memory sandbox"),
@@ -155,23 +195,29 @@ def normalize_language(language: str) -> str:
 
 
 def _strip_repl_prompts(code: str) -> tuple[str, bool]:
-    """Strips leading Python REPL prompts (`>>> ` / `... `) copied from terminal/Blender console frames."""
+    """Strips leading Python REPL prompts (`>>> ` / `... `) and interleaved console output lines."""
     lines = (code or "").splitlines()
     if not any(ln.lstrip().startswith((">>> ", ">>>", "... ")) for ln in lines):
         return textwrap.dedent(code or "").strip("\n"), False
     cleaned: list[str] = []
+    seen_prompt = False
     for ln in lines:
         s = ln.lstrip()
         if s.startswith(">>> "):
+            seen_prompt = True
             cleaned.append(s[4:])
         elif s == ">>>":
-            continue
+            seen_prompt = True
         elif s.startswith("... "):
+            seen_prompt = True
             cleaned.append(s[4:])
         elif s == "...":
+            seen_prompt = True
             cleaned.append("")
-        else:
+        elif not seen_prompt:
+            # Keep normal code lines appearing before the first `>>>` prompt
             cleaned.append(ln)
+        # Non-prompt lines AFTER `>>>` are interleaved REPL output (e.g. `<bpy_struct...>`, `'Cube'`) -> drop cleanly
     return "\n".join(cleaned).strip("\n"), True
 
 
@@ -206,17 +252,13 @@ def _audit_python_ast(tree: ast.AST, *, allow_sys_modules: bool = False) -> list
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root in _PY_BLOCKED_MODULES:
+                if root in _PY_BLOCKED_MODULES or root == "os":
                     violations.append(f"禁止导入受限模块 `{alias.name}`")
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             root = mod.split(".")[0]
-            if root in _PY_BLOCKED_MODULES:
+            if root in _PY_BLOCKED_MODULES or root == "os":
                 violations.append(f"禁止从受限模块导入 `{mod}`")
-            if root == "os":
-                for alias in node.names:
-                    if alias.name in _PY_BLOCKED_OS_ATTRS or alias.name == "*":
-                        violations.append(f"禁止导入受限 os 成员 `os.{alias.name}`")
             if root == "sys" and not allow_sys_modules:
                 for alias in node.names:
                     if alias.name in ("modules", "exit", "settrace", "setprofile"):
@@ -230,10 +272,19 @@ def _audit_python_ast(tree: ast.AST, *, allow_sys_modules: bool = False) -> list
                 blocked_sys = ("exit", "settrace", "setprofile", "addaudithook") + (() if allow_sys_modules else ("modules",))
                 if node.attr in blocked_sys:
                     violations.append(f"禁止直接操作 `sys.{node.attr}`")
-            if node.attr in ("unlink", "rmdir", "write_text", "write_bytes", "mkdir") and not (
-                isinstance(node.value, ast.Name) and node.value.id in ("io", "buf", "buffer", "stream")
-            ):
-                violations.append(f"禁止文件系统写入/删除方法 `.{node.attr}()`")
+            if node.attr in (
+                "unlink",
+                "rmdir",
+                "write_text",
+                "write_bytes",
+                "read_text",
+                "read_bytes",
+                "iterdir",
+                "glob",
+                "rglob",
+                "mkdir",
+            ) and not (isinstance(node.value, ast.Name) and node.value.id in ("io", "buf", "buffer", "stream")):
+                violations.append(f"禁止文件系统访问/修改方法 `.{node.attr}()`")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 fname = node.func.id
@@ -380,10 +431,15 @@ def compare_output(actual_stdout: str, expected_output: str) -> dict[str, Any]:
     if norm_exp in norm_act:
         return {"checked": True, "match": True, "mode": "substring", "detail": "视频预期输出已在实际标准输出中完整出现。"}
 
-    # 2. Numeric rounding tolerance match (e.g. slide shows `0.0164`, Python prints `0.01639344262295082`)
+    # 2. Numeric rounding tolerance match (e.g. slide shows `0.0164`, Python prints `0.01639344262295082`),
+    #    guarded by non-numeric text-skeleton agreement so contradictory labels (`PASS: 100` vs `FAIL: 100`,
+    #    `Doc A = 0.0164` vs `Doc B = 0.0164`) NEVER falsely pass!
     exp_nums = _extract_numbers_with_decimals(norm_exp)
     act_nums = _extract_numbers_with_decimals(norm_act)
-    if exp_nums and len(exp_nums) == len(act_nums):
+    exp_words = re.findall(r"[a-z]+|[\u4e00-\u9fff]+", _NUMBER_RE.sub(" ", norm_exp).lower())
+    act_words = re.findall(r"[a-z]+|[\u4e00-\u9fff]+", _NUMBER_RE.sub(" ", norm_act).lower())
+    labels_compatible = (not exp_words) or (exp_words == act_words)
+    if exp_nums and len(exp_nums) == len(act_nums) and labels_compatible:
         all_close = True
         comparisons: list[str] = []
         for (ev, edec, eraw), (av, _adec, araw) in zip(exp_nums, act_nums):
@@ -509,26 +565,78 @@ def _run_python_sandbox(
             "elapsed_sec": 0.0,
         }
 
-    # Build isolated runner script that auto-echoes a final bare expression when stdout is empty (REPL behavior!)
+    # Build isolated runner script with CPython kernel-level `sys.addaudithook` defense-in-depth
+    # + auto-echo of trailing bare expressions (matching Python REPL / Jupyter / Blender console).
     runner_src = """
-import ast, io, sys, contextlib
+import ast, io, os, sys, contextlib
 
 mock_code = {mock_code!r}
 user_code = {user_code!r}
 
+allowed_roots = tuple(
+    os.path.normcase(os.path.abspath(p))
+    for p in set([sys.prefix, sys.base_prefix, sys.exec_prefix, *sys.path])
+    if p and os.path.isdir(p)
+)
+blocked_prefixes = (
+    "subprocess.", "os.system", "os.popen", "os.spawn", "os.exec",
+    "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.chmod",
+    "os.chown", "os.mkdir", "os.kill",
+    "shutil.", "socket.", "urllib.", "http.", "ftplib.", "smtplib.",
+    "ssl.", "winreg.", "webbrowser.",
+)
+
+def _in_allowed_roots(path_val):
+    try:
+        p_str = os.fsdecode(path_val)
+        ap = os.path.normcase(os.path.abspath(p_str))
+    except Exception:
+        return False
+    return any(ap == r or ap.startswith(r + os.sep) for r in allowed_roots)
+
+def _in_import_bootstrap():
+    f = sys._getframe(2)
+    while f is not None:
+        if "importlib" in (f.f_code.co_filename or ""):
+            return True
+        f = f.f_back
+    return False
+
+def _sandbox_audit(event, args):
+    if event.startswith(blocked_prefixes):
+        raise PermissionError(f"[SANDBOX_AUDIT_BLOCKED] {{event}}")
+    if event.startswith("ctypes.") and not _in_import_bootstrap():
+        raise PermissionError(f"[SANDBOX_AUDIT_BLOCKED] {{event}}")
+    if event in ("os.listdir", "os.scandir"):
+        target = args[0] if args else "."
+        if not (isinstance(target, (str, bytes)) and _in_allowed_roots(target)):
+            raise PermissionError(f"[SANDBOX_AUDIT_BLOCKED] {{event}} {{target}}")
+    if event == "open":
+        path_arg = args[0] if len(args) > 0 else None
+        mode_arg = str(args[1] if len(args) > 1 else "r")
+        if any(ch in mode_arg for ch in ("w", "a", "x", "+")):
+            raise PermissionError(f"[SANDBOX_AUDIT_BLOCKED] open write mode={{mode_arg}}")
+        if isinstance(path_arg, (str, bytes)) and not _in_allowed_roots(path_arg):
+            raise PermissionError(f"[SANDBOX_AUDIT_BLOCKED] open host path {{path_arg}}")
+
+mock_compiled = compile(mock_code, "<mock_setup>", "exec") if mock_code.strip() else None
+tree = ast.parse(user_code, filename="<video_code>")
+last_expr = None
+if tree.body and isinstance(tree.body[-1], ast.Expr):
+    last_expr = ast.Expression(tree.body.pop().value)
+body_compiled = compile(tree, "<video_code>", "exec") if tree.body else None
+expr_compiled = compile(last_expr, "<video_code>", "eval") if last_expr is not None else None
+
 ns = {{"__name__": "__main__"}}
 buf = io.StringIO()
+sys.addaudithook(_sandbox_audit)
 with contextlib.redirect_stdout(buf):
-    if mock_code.strip():
-        exec(compile(mock_code, "<mock_setup>", "exec"), ns)
-    tree = ast.parse(user_code, filename="<video_code>")
-    last_expr = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
-        last_expr = ast.Expression(tree.body.pop().value)
-    if tree.body:
-        exec(compile(tree, "<video_code>", "exec"), ns)
-    if last_expr is not None:
-        val = eval(compile(last_expr, "<video_code>", "eval"), ns)
+    if mock_compiled is not None:
+        exec(mock_compiled, ns)
+    if body_compiled is not None:
+        exec(body_compiled, ns)
+    if expr_compiled is not None:
+        val = eval(expr_compiled, ns)
         if val is not None:
             print(repr(val))
 sys.stdout.write(buf.getvalue())
@@ -565,6 +673,16 @@ sys.stdout.write(buf.getvalue())
     stderr = (proc.stderr or "")[:8000]
 
     if proc.returncode != 0:
+        if "[SANDBOX_AUDIT_BLOCKED]" in stderr:
+            return {
+                "status": "BLOCKED_UNSAFE",
+                "syntax_ok": True,
+                "stdout": stdout,
+                "stderr": stderr.strip(),
+                "ocr_warnings": ocr_warnings,
+                "missing_modules": [],
+                "elapsed_sec": elapsed,
+            }
         # Check if a dynamic ModuleNotFoundError occurred at runtime
         m_mod = re.search(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]", stderr)
         if m_mod:
@@ -720,9 +838,13 @@ def _run_js_sandbox(code: str, mock_setup: str, timeout_sec: float) -> dict[str,
     with tempfile.TemporaryDirectory() as tmp:
         js_file = Path(tmp) / "verify.js"
         js_file.write_text(combined, encoding="utf-8")
+        node_cmd = [node_bin, "--disallow-code-generation-from-strings"]
+        if _node_supports_permission(node_bin):
+            node_cmd.extend(["--permission", f"--allow-fs-read={js_file}"])
+        node_cmd.append(str(js_file))
         try:
             proc = subprocess.run(
-                [node_bin, "--disallow-code-generation-from-strings", str(js_file)],
+                node_cmd,
                 cwd=tmp,
                 env=_scrubbed_env(),
                 capture_output=True,
@@ -746,6 +868,16 @@ def _run_js_sandbox(code: str, mock_setup: str, timeout_sec: float) -> dict[str,
     stdout = (proc.stdout or "")[:16000].strip("\r\n")
     stderr = (proc.stderr or "")[:8000].strip()
     if proc.returncode != 0:
+        if "ERR_ACCESS_DENIED" in stderr:
+            return {
+                "status": "BLOCKED_UNSAFE",
+                "syntax_ok": True,
+                "stdout": stdout,
+                "stderr": stderr,
+                "ocr_warnings": ocr_warnings,
+                "missing_modules": [],
+                "elapsed_sec": elapsed,
+            }
         is_syntax = "SyntaxError" in stderr
         return {
             "status": "SYNTAX_ERROR" if is_syntax else "RUNTIME_ERROR",

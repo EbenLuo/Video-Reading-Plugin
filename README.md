@@ -91,10 +91,11 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 | :--- | :--- |
 | `search_videos` | 在 Bilibili、YouTube 或双平台同时搜索教程与公开课视频 |
 | `get_video_overview` | 查看视频详情、B站分P合集目录（`pages`）、章节时间轴与可用字幕轨 |
-| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动 Whisper 转写）+ 1fps 视觉事件流、意外度选帧、差异框 `3x3` 故事板与 `Attention Hints` |
-| `read_video_segment` | 按段落无损读取**音画交织稿**与视觉活跃度曲线，支持 `zoom_timestamps`（单点/亚秒连拍）、`zoom_region` 空间放大，以及 `zoom_mode` 自动合成**运动残影轨迹图**与**滚动全景长图** |
-| `search_in_video` | 在全片逐字稿中精确定位术语/原话出现的所有时间点与直达链接 |
-| `save_study_note` | 将复盘整合后的结构化学习笔记归档至 `Knowledge Vault`，并自动运行时间戳/结构确定性规范门禁 |
+| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动 Whisper 转写）+ 1fps 视觉事件流、屏幕世界模型（`S1..SK` 与洁净终态页集）、差异框 `3x3` 故事板与多样性配额 `Attention Hints` |
+| `read_video_segment` | 按段落无损读取**音画交织稿**与视觉活跃度曲线，支持 `zoom_timestamps`（单点/亚秒连拍）、`zoom_region` 无遮挡空间放大，以及 `zoom_mode` 自动合成**运动残影轨迹图**与**滚动全景长图** |
+| `search_in_video` | 跨模态视频内检索：同时搜索语音逐字稿与洁净终态画面离线 OCR 文字，并支持按 `event_type`（视觉事件/锚点）与 `state_id`（屏幕状态）精准定位 |
+| `verify_video_code` | 在受限本地沙箱（AST + 内核级权限钩子）中校验并运行从视频提取的 `python` / `sql` / `javascript` 代码，与画面输出做精确或数值容差对拍，诚实处理缺失外部 SDK（支持 `mock_setup` 离线草案） |
+| `save_study_note` | 将复盘整合后的结构化学习笔记归档至 `Knowledge Vault`，并自动运行时间戳/结构确定性规范门禁与代码验证提示 |
 | `query_study_vault` | 检索或读取历史视频学习笔记，支持中文 2-gram 模糊搜索与跨视频对比复盘 |
 
 ---
