@@ -27,6 +27,7 @@ from attention import (
     format_attention_hints_markdown,
     render_interleaved_segment,
 )
+from code_verifier import format_verification_markdown, verify_code_snippet
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama
 from ocr_index import build_clean_deck_ocr_index, query_screen_state, query_visual_events, search_ocr_index
@@ -895,6 +896,124 @@ def _parse_timestamp_spec(spec: str) -> list[float]:
 
 
 @mcp.tool()
+def verify_video_code(
+    code: str,
+    language: str = "python",
+    expected_output: str = "",
+    video_key: str = "",
+    timestamp: str = "",
+    mock_setup: str = "",
+    title: str = "",
+    timeout_sec: float = 8.0,
+    strip_repl_prompts: bool = True,
+) -> str:
+    """在受限本地沙箱中静态校验并执行从编程/算法/SQL 视频画面提取的代码，与视频屏幕输出进行精确或数值容差对拍，并持久化验证记录。
+
+    支持 `python`、`sql`（内置 SQLite 内存库）与 `javascript`（Node.js）。若代码依赖本机未安装的外部宿主 SDK（如 Blender `bpy`、Unreal、CUDA），
+    绝不伪装跑通，而是诚实返回 `UNAVAILABLE_RUNTIME`（仅完成 AST 静态校验）；传入 `mock_setup` 时将显式标注为 `PASS_MOCK_STUB`（离线桩验证草案）。
+
+    Args:
+        code: 从视频关键帧/OCR/逐字稿中提取的代码片段（Python 支持自动剥离 `>>> ` / `... ` 交互提示符并回显末行表达式）
+        language: 代码语言，支持 `"python"`（默认）、`"sql"`、`"javascript"`
+        expected_output: 可选，视频画面/终端/PPT 上展示的预期输出结果（支持精确匹配与四舍五入数值容差自动对拍）
+        video_key: 可选，关联已缓存视频的 `video_key`，用于自动生成时间戳深链、附带邻近画面 OCR 参考并持久化记录到 `session.json`
+        timestamp: 可选，该代码对应的视频时间点（如 `"03:07"` 或 `"382"`）
+        mock_setup: 可选，仅当需要离线桩/数值等价验证外部 SDK 代码时提供的前置桩代码（如注入模拟 `bpy` 对象或 SQL 建表数据），结果会显式标注为离线草案
+        title: 可选，代码片段标题（如 "RRF 文档 A vs B 分数计算" 或 "Blender 评估依赖图读取属性"）
+        timeout_sec: 安全执行超时秒数（1~15 秒，默认 8 秒）
+        strip_repl_prompts: 是否自动剥离 Python 交互控制台的 `>>> ` / `... ` 提示符（默认 True）
+    """
+    import hashlib
+
+    result = verify_code_snippet(
+        code,
+        language=language,
+        expected_output=expected_output,
+        mock_setup=mock_setup,
+        timeout_sec=timeout_sec,
+        strip_repl_prompts=strip_repl_prompts,
+    )
+
+    vk = (video_key or "").strip()
+    ts_label = ""
+    deep_link = ""
+    state_id = ""
+    kf_path = ""
+    nearby_ocr = ""
+    ts_sec: float | None = None
+
+    if (timestamp or "").strip():
+        try:
+            ts_sec = max(0.0, float(parse_timestamp_str(timestamp.strip())))
+            ts_label = format_timestamp(ts_sec)
+        except ValueError:
+            ts_sec = None
+
+    if vk:
+        session = _load_cached_session(vk)
+        if session:
+            t_info = session.get("target") or {}
+            if t_info.get("canonical_url"):
+                target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
+                if ts_sec is not None:
+                    deep_link = build_timestamp_url(target, ts_sec)
+
+            kfs: list[dict[str, Any]] = session.get("keyframes") or []
+            nearest_kf: dict[str, Any] | None = None
+            if kfs and ts_sec is not None:
+                nearest_kf = min(kfs, key=lambda k: abs(float(k.get("timestamp") or 0.0) - ts_sec))
+                if abs(float(nearest_kf.get("timestamp") or 0.0) - ts_sec) <= 30.0:
+                    state_id = str(nearest_kf.get("state_id") or "")
+                    kf_path = str(nearest_kf.get("path") or "")
+
+            ocr_items = (session.get("ocr_index") or {}).get("items") or []
+            if ocr_items and ts_sec is not None:
+                near_ocr = min(ocr_items, key=lambda it: abs(float(it.get("timestamp") or 0.0) - ts_sec))
+                if abs(float(near_ocr.get("timestamp") or 0.0) - ts_sec) <= 30.0:
+                    nearby_ocr = str(near_ocr.get("text") or "")
+
+            # Persist verification record in session.json["verified_snippets"] (deduped by hash + ts)
+            snip_id = hashlib.sha1(f"{result['language']}|{ts_label}|{code.strip()}|{mock_setup.strip()}".encode("utf-8")).hexdigest()[:10]
+            rec = {
+                "snippet_id": snip_id,
+                "title": (title or "").strip(),
+                "language": result["language"],
+                "timestamp": ts_sec,
+                "timestamp_label": ts_label,
+                "deep_link": deep_link,
+                "state_id": state_id,
+                "status": result["status"],
+                "used_mock_stub": result["used_mock_stub"],
+                "missing_modules": result["missing_modules"],
+                "expected_output": (expected_output or "")[:500],
+                "stdout": (result.get("stdout") or "")[:1000],
+                "comparison_mode": (result.get("comparison") or {}).get("mode", ""),
+                "elapsed_sec": result["elapsed_sec"],
+            }
+            existing_snips: list[dict[str, Any]] = list(session.get("verified_snippets") or [])
+            existing_snips = [s for s in existing_snips if s.get("snippet_id") != snip_id]
+            existing_snips.append(rec)
+            session["verified_snippets"] = existing_snips[-30:]
+            try:
+                (_session_dir(vk) / "session.json").write_text(
+                    json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                pass
+
+    return format_verification_markdown(
+        result,
+        title=title.strip(),
+        video_key=vk,
+        timestamp_label=ts_label,
+        deep_link=deep_link,
+        state_id=state_id,
+        keyframe_path=kf_path,
+        nearby_ocr_text=nearby_ocr,
+    )
+
+
+@mcp.tool()
 def save_study_note(
     title: str,
     video_url: str,
@@ -916,7 +1035,12 @@ def save_study_note(
     vault = KnowledgeVault(get_data_dir())
     tags = [t.strip() for t in topic_tags.split(",") if t.strip()]
     lint_warnings = lint_study_note(markdown_content)
-    lint_advisories = lint_study_note_advisories(markdown_content)
+    verified_count = 0
+    if (video_key or "").strip():
+        cached_s = _load_cached_session(video_key.strip())
+        if cached_s:
+            verified_count = len(cached_s.get("verified_snippets") or [])
+    lint_advisories = lint_study_note_advisories(markdown_content, verified_code_count=verified_count)
     record = vault.save_note(
         title=title,
         video_url=video_url,
@@ -935,6 +1059,8 @@ def save_study_note(
     ]
     if record.get("previous_revision_backup"):
         lines.append(f"- **历史版本备份**: `{record['previous_revision_backup']}`")
+    if verified_count > 0:
+        lines.append(f"- **已关联代码验证记录**: `{verified_count}` 条（来自 `verify_video_code` 沙箱实测）")
     if lint_warnings:
         lines.append(f"\n## ⚠️ 规范门禁警告（共 {len(lint_warnings)} 项，请按提示修订后重新保存）")
         for w in lint_warnings:

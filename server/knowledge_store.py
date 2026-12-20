@@ -62,8 +62,8 @@ def lint_study_note(markdown_content: str) -> list[str]:
     return warnings
 
 
-def lint_study_note_advisories(markdown_content: str) -> list[str]:
-    """Non-blocking v1.5 learning-depth advisories (e.g. Predict-Verify '意外与坑点' section)."""
+def lint_study_note_advisories(markdown_content: str, *, verified_code_count: int = 0) -> list[str]:
+    """Non-blocking v1.5+/v1.9 learning-depth advisories ('意外与坑点' + executable code verification)."""
     advisories: list[str] = []
     text = markdown_content or ""
     pe_hdr = re.search(r"^(#{2,4})[^\n]*(?:意外与坑点|Prediction Errors)[^\n]*\n", text, flags=re.M | re.I)
@@ -80,6 +80,16 @@ def lint_study_note_advisories(markdown_content: str) -> list[str]:
             advisories.append(f"「意外与坑点」当前仅 {len(items)} 条，建议至少沉淀 2 条高价值认知偏差或反例坑点。")
         if ts_count == 0:
             advisories.append("「意外与坑点」章节建议附上可点击原视频时间戳链接以便复盘核验。")
+
+    # v1.9 advisory: if note embeds runnable Python/SQL/JS code blocks without verification record/status
+    has_runnable_code = bool(re.search(r"```(?:python|py|sql|sqlite|javascript|js)\b", text, flags=re.I))
+    has_verif_mention = bool(
+        re.search(r"(?:verify_video_code|代码验证|沙箱验证|离线草案|PASS_MOCK_STUB|UNAVAILABLE_RUNTIME|PASS_NUMERIC)", text, flags=re.I)
+    )
+    if has_runnable_code and verified_code_count == 0 and not has_verif_mention:
+        advisories.append(
+            "笔记包含可执行代码块（Python/SQL/JS），建议用 `verify_video_code` 在本地沙箱校验语法与视频输出对拍（缺少外部 SDK 时诚实标注离线草案），避免抄录笔误。"
+        )
     return advisories
 
 

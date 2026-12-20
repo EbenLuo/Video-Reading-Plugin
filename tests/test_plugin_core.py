@@ -47,7 +47,7 @@ import video_reader_mcp
 def test_manifests() -> None:
     plugin_manifest = json.loads((ROOT_DIR / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_manifest["name"] == "video-reading-plugin"
-    assert plugin_manifest["version"] == "1.8.0"
+    assert plugin_manifest["version"] == "1.9.0"
     assert (ROOT_DIR / plugin_manifest["logo"]).exists()
 
     mcp_manifest = json.loads((ROOT_DIR / "mcp_config.json").read_text(encoding="utf-8"))
@@ -410,6 +410,7 @@ def test_mcp_stdio_handshake() -> None:
             "prepare_full_video",
             "read_video_segment",
             "search_in_video",
+            "verify_video_code",
             "save_study_note",
             "query_study_vault",
         }
