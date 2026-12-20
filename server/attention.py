@@ -33,6 +33,16 @@ def _overlapping_events(events: list[dict[str, Any]], start: float, end: float) 
     return hits
 
 
+def recommended_attention_budget(total_duration: float) -> int:
+    """Scales Attention Hints budget smoothly with video duration to prevent long-video late-half amnesia."""
+    dur = max(0.0, float(total_duration or 0.0))
+    if dur <= 1200.0:
+        return 8
+    if dur <= 2700.0:
+        return 12
+    return 16
+
+
 def build_attention_hints(
     audio_anchors: list[dict[str, Any]],
     visual_events: list[dict[str, Any]] | None = None,
@@ -303,7 +313,7 @@ def build_attention_hints(
             fam_counts[fam] = fam_counts.get(fam, 0) + 1
             break
 
-    hard_cap = {"uncovered_screen": 1}
+    hard_cap = {"uncovered_screen": 1 if limit <= 8 else max(2, limit // 4)}
     for cand in candidates:
         if len(kept) >= limit:
             break

@@ -334,70 +334,102 @@ def fetch_bilibili_api_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
         }
 
 
-def download_bilibili_public_stream(
+def resolve_bilibili_public_stream_urls(
     target: ResolvedVideoTarget,
-    media_cache_dir: Any,
     kind: str = "video",
     max_height: int = 720,
-) -> Any:
-    """Downloads Bilibili public DASH video or audio stream via standard playurl API (avoids yt-dlp 412)."""
-    from pathlib import Path
+    *,
+    timeout: float = 20.0,
+    min_height: int = 0,
+) -> tuple[list[str], dict[str, str], str]:
+    """Resolves Bilibili public DASH CDN URLs + headers via playurl API (without downloading the stream).
 
-    if target.platform != "bilibili" or not target.video_id.startswith("BV"):
-        return None
-    out_dir = Path(media_cache_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    Returns `(candidate_urls, cdn_headers, default_filename)`.
+    """
+    vid = (target.video_id or "").strip()
+    is_bv = vid.startswith("BV")
+    is_av = vid.lower().startswith("av") and vid[2:].isdigit()
+    if target.platform != "bilibili" or not (is_bv or is_av):
+        return [], {}, ""
     headers = {
         **DEFAULT_HEADERS,
         "Referer": "https://www.bilibili.com/",
     }
+    req_timeout = max(1.5, float(timeout))
     try:
-        with httpx.Client(headers=headers, follow_redirects=True, timeout=20.0) as client:
-            client.get("https://www.bilibili.com/")
-            v_resp = client.get(
-                "https://api.bilibili.com/x/web-interface/view",
-                params={"bvid": target.video_id},
-            ).json()
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=req_timeout) as client:
+            if req_timeout > 4.0:
+                try:
+                    client.get("https://www.bilibili.com/")
+                except Exception:
+                    pass  # Warmup cookie failure must not abort API lookup
+
+            view_params = {"bvid": vid} if is_bv else {"aid": vid[2:]}
+            v_http = client.get("https://api.bilibili.com/x/web-interface/view", params=view_params)
+            if v_http.status_code == 412 and req_timeout >= 8.0:
+                time.sleep(0.6)
+                v_http = client.get("https://api.bilibili.com/x/web-interface/view", params=view_params)
+            if v_http.status_code != 200:
+                return [], {}, ""
+            v_resp = v_http.json()
             if v_resp.get("code") != 0 or not v_resp.get("data"):
-                return None
+                return [], {}, ""
             vdata = v_resp["data"]
+            resolved_bvid = str(vdata.get("bvid") or (vid if is_bv else ""))
             pages = vdata.get("pages") or []
-            cid = vdata.get("cid")
-            for p in pages:
-                if int(p.get("page") or 1) == target.part:
-                    cid = p.get("cid")
-                    break
+            cid = None
+            if pages:
+                for p in pages:
+                    if int(p.get("page") or 1) == int(target.part or 1):
+                        cid = p.get("cid")
+                        break
+                if cid is None:
+                    if int(target.part or 1) == 1:
+                        cid = vdata.get("cid")
+                    else:
+                        logger.warning("Bilibili part P%s not found in %s (%d pages)", target.part, vid, len(pages))
+                        return [], {}, ""
+            else:
+                cid = vdata.get("cid")
             if not cid:
-                return None
+                return [], {}, ""
 
             qn = 80 if max_height >= 1080 else 64
-            p_resp = client.get(
-                "https://api.bilibili.com/x/player/playurl",
-                params={"bvid": target.video_id, "cid": cid, "qn": qn, "fnval": 16},
-            ).json()
+            play_params: dict[str, Any] = {"cid": cid, "qn": qn, "fnval": 16}
+            if resolved_bvid:
+                play_params["bvid"] = resolved_bvid
+            else:
+                play_params["avid"] = vid[2:]
+            p_http = client.get("https://api.bilibili.com/x/player/playurl", params=play_params)
+            if p_http.status_code != 200:
+                return [], {}, ""
+            p_resp = p_http.json()
             if p_resp.get("code") != 0:
-                return None
+                return [], {}, ""
             dash = (p_resp.get("data") or {}).get("dash") or {}
 
             candidate_urls: list[str] = []
             if kind == "audio":
                 audios = dash.get("audio") or []
                 if not audios:
-                    return None
+                    return [], {}, ""
                 audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
                 chosen = audios[0]
-                out_path = out_dir / "audio.m4s"
+                fname = "audio.m4s"
             else:
                 videos = dash.get("video") or []
                 if not videos:
-                    return None
+                    return [], {}, ""
                 # Prefer H.264/avc <= max_height for fastest PyAV/OpenCV seeking
                 fit = [v for v in videos if int(v.get("height") or 9999) <= max_height] or videos
                 avc_fit = [v for v in fit if "avc" in str(v.get("codecs") or "").lower()]
                 pool = avc_fit or fit
                 pool.sort(key=lambda v: (int(v.get("height") or 0), int(v.get("bandwidth") or 0)), reverse=True)
                 chosen = pool[0]
-                out_path = out_dir / f"video_{max_height}p.m4s"
+                actual_h = int(chosen.get("height") or 0)
+                if min_height > 0 and actual_h > 0 and actual_h < min_height:
+                    return [], {}, ""
+                fname = f"video_{actual_h or max_height}p.m4s"
 
             for key in ("baseUrl", "base_url"):
                 if chosen.get(key):
@@ -407,32 +439,52 @@ def download_bilibili_public_stream(
                     if bu and str(bu) not in candidate_urls:
                         candidate_urls.append(str(bu))
 
-            if not candidate_urls:
-                return None
-
-            # Use a fresh cookie-free CDN client with Range header (Bilibili CDN rejects cross-domain cookies)
             cdn_headers = {
                 "User-Agent": DEFAULT_HEADERS["User-Agent"],
                 "Referer": "https://www.bilibili.com/",
-                "Range": "bytes=0-",
             }
-            tmp_path = out_path.with_suffix(".part")
-            with httpx.Client(headers=cdn_headers, follow_redirects=True, timeout=httpx.Timeout(20.0, read=60.0)) as cdn:
-                for stream_url in candidate_urls:
-                    try:
-                        with cdn.stream("GET", stream_url) as r:
-                            if r.status_code not in (200, 206):
-                                continue
-                            with tmp_path.open("wb") as f:
-                                for chunk in r.iter_bytes(chunk_size=131072):
-                                    if chunk:
-                                        f.write(chunk)
-                        if tmp_path.exists() and tmp_path.stat().st_size > 0:
-                            tmp_path.replace(out_path)
-                            return out_path
-                    except Exception as cdn_exc:
-                        logger.debug("Bilibili CDN mirror skipped (%s): %s", stream_url[:48], cdn_exc)
-                        tmp_path.unlink(missing_ok=True)
+            return candidate_urls, cdn_headers, fname
+    except Exception as exc:
+        logger.warning("Bilibili direct public stream URL resolution (%s) failed: %s", kind, exc)
+    return [], {}, ""
+
+
+def download_bilibili_public_stream(
+    target: ResolvedVideoTarget,
+    media_cache_dir: Any,
+    kind: str = "video",
+    max_height: int = 720,
+) -> Any:
+    """Downloads Bilibili public DASH video or audio stream via standard playurl API (avoids yt-dlp 412)."""
+    from pathlib import Path
+
+    candidate_urls, base_cdn_headers, fname = resolve_bilibili_public_stream_urls(
+        target, kind=kind, max_height=max_height
+    )
+    if not candidate_urls or not fname:
+        return None
+    out_dir = Path(media_cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / fname
+    cdn_headers = {**base_cdn_headers, "Range": "bytes=0-"}
+    tmp_path = out_path.with_suffix(".part")
+    try:
+        with httpx.Client(headers=cdn_headers, follow_redirects=True, timeout=httpx.Timeout(20.0, read=60.0)) as cdn:
+            for stream_url in candidate_urls:
+                try:
+                    with cdn.stream("GET", stream_url) as r:
+                        if r.status_code not in (200, 206):
+                            continue
+                        with tmp_path.open("wb") as f:
+                            for chunk in r.iter_bytes(chunk_size=131072):
+                                if chunk:
+                                    f.write(chunk)
+                    if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                        tmp_path.replace(out_path)
+                        return out_path
+                except Exception as cdn_exc:
+                    logger.debug("Bilibili CDN mirror skipped (%s): %s", stream_url[:48], cdn_exc)
+                    tmp_path.unlink(missing_ok=True)
     except Exception as exc:
         logger.warning("Bilibili direct public stream (%s) fallback failed: %s", kind, exc)
     return None

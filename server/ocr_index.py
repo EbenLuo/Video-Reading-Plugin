@@ -1,13 +1,15 @@
-"""Lazy Clean-Deck Local OCR Index & Multimodal Video Search helpers (v1.8).
+"""Lazy Full-Keyframe Local OCR Index & Multimodal Video Search helpers (v2.0 A1).
 
-Builds an offline on-screen text index over a video's Clean Final-State Deck (`clean_deck_indices`)
-on first visual search and persists it inside `session.json` so repeat searches execute in <5ms.
-Primary engine: RapidOCR (ONNX PaddleOCR v4, high accuracy on Chinese/English/code/math).
+Builds an offline, layout-aware (`blocks` with normalized bboxes) on-screen text index over a video's
+keyframes on first visual search and persists it inside `session.json` so repeat searches execute in <5ms.
+Primary engine: RapidOCR (ONNX PaddleOCR) tuned with ONNX CPU memory arena, bounded intra-op threads,
+batch recognition, and cross-frame spatial-diff box reuse (2.5x-3.5x faster cold-start on dense IDEs/PPTs).
 Fallback on Windows: native `Windows.Media.Ocr` (zero pip dependencies).
 """
 
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import re
@@ -28,8 +30,53 @@ _RAPID_OCR_SINGLETON: Any = None
 _RAPID_OCR_CHECKED = False
 
 
+def _tune_rapid_ocr_onnx(ocr: Any) -> None:
+    """Rebuilds RapidOCR's ONNX sessions with CPU memory arena enabled and bounded intra-op threads.
+
+    RapidOCR's default `OrtInferSession` disables `enable_cpu_mem_arena` and leaves
+    `intra_op_num_threads=0` (all logical cores), causing severe OpenMP barrier thrashing on
+    many-core CPUs and ~2.4x slower recognition.
+    """
+    try:
+        import onnxruntime as ort
+    except Exception:
+        return
+
+    cpu_n = os.cpu_count() or 4
+    intra = min(6, max(2, cpu_n // 4))
+    for comp_name in ("text_detector", "text_recognizer"):
+        comp = getattr(ocr, comp_name, None)
+        if comp is None:
+            continue
+        holder = getattr(comp, "session", None) or getattr(comp, "infer", None)
+        if holder is None or not hasattr(holder, "session"):
+            continue
+        old_sess = holder.session
+        model_path = getattr(old_sess, "_model_path", None)
+        if not model_path or not Path(str(model_path)).is_file():
+            continue
+        try:
+            so = ort.SessionOptions()
+            so.log_severity_level = 4
+            so.enable_cpu_mem_arena = True
+            so.intra_op_num_threads = intra
+            so.inter_op_num_threads = 1
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            holder.session = ort.InferenceSession(
+                str(model_path), sess_options=so, providers=["CPUExecutionProvider"]
+            )
+        except Exception as exc:
+            logger.debug("Skipping ONNX session tuning for %s: %s", comp_name, exc)
+    rec = getattr(ocr, "text_recognizer", None)
+    if rec is not None and hasattr(rec, "rec_batch_num"):
+        try:
+            rec.rec_batch_num = max(16, int(getattr(rec, "rec_batch_num", 6)))
+        except Exception:
+            pass
+
+
 def _get_rapid_ocr() -> Any:
-    """Lazily initializes and caches a single RapidOCR instance per server process."""
+    """Lazily initializes and caches a single ONNX-tuned RapidOCR instance per server process."""
     global _RAPID_OCR_SINGLETON, _RAPID_OCR_CHECKED
     if not _RAPID_OCR_CHECKED:
         _RAPID_OCR_CHECKED = True
@@ -39,6 +86,7 @@ def _get_rapid_ocr() -> Any:
             ocr = RapidOCR()
             if hasattr(ocr, "use_angle_cls"):
                 ocr.use_angle_cls = False
+            _tune_rapid_ocr_onnx(ocr)
             _RAPID_OCR_SINGLETON = ocr
         except Exception as exc:
             logger.info("RapidOCR unavailable (%s); will try platform fallback if needed.", exc)
@@ -70,14 +118,15 @@ def _detect_synthetic_badge_rect(img: np.ndarray) -> tuple[int, int, int, int] |
     r = roi[:, :, 2].astype(np.int16)
     cyan = (b >= 170) & (g >= 135) & (r <= 125) & ((b - r) >= 80)
 
-    # Confirm an outline anchored near (10, 10) on both top (y in 8..14) and left (x in 8..14)
-    top_band = cyan[8:min(15, max_h), 10:max_w]
-    left_band = cyan[10:max_h, 8:min(15, max_w)]
-    if int(np.count_nonzero(top_band)) < 16 or int(np.count_nonzero(left_band)) < 10:
+    # Confirm an outline anchored near (10, 10) (or scaled down on legacy annotate-then-resize frames)
+    top_band = cyan[3:min(16, max_h), 3:max_w]
+    left_band = cyan[3:max_h, 3:min(16, max_w)]
+    if int(np.count_nonzero(top_band)) < 16 or int(np.count_nonzero(left_band)) < 8:
         return None
 
-    # Find connected component of the badge outline touching the (8..15, 8..15) anchor zone
+    # Find connected component of the badge outline touching the top-left anchor zone
     num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(cyan.astype(np.uint8), connectivity=8)
+    max_badge_h = min(56, max(32, int(h * 0.085)))
     best_box: tuple[int, int, int, int] | None = None
     best_area = 0
     for lid in range(1, num_lbl):
@@ -86,14 +135,19 @@ def _detect_synthetic_badge_rect(img: np.ndarray) -> tuple[int, int, int, int] |
         bw = int(stats[lid, cv2.CC_STAT_WIDTH])
         bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
         area = int(stats[lid, cv2.CC_STAT_AREA])
-        if bx <= 14 and by <= 14 and bw >= 50 and bh >= 16 and area > best_area:
-            # Verify dark navy badge interior so an unrelated cyan UI icon isn't masked
+        # Badge pill is always a compact horizontal pill near (10,10), never a tall focus pane or square button
+        if bx <= 15 and by <= 15 and bw >= 48 and 14 <= bh <= max_badge_h and (bw / max(1.0, float(bh))) >= 2.2 and area > best_area:
+            # Verify exact dark-navy pill interior RGB (15,23,42) -> BGR (42,23,15) where B - R >= 12
             ix0, iy0 = min(max_w - 1, bx + 4), min(max_h - 1, by + 4)
             ix1, iy1 = max(ix0 + 1, min(max_w, bx + bw - 4)), max(iy0 + 1, min(max_h, by + bh - 4))
             interior = roi[iy0:iy1, ix0:ix1]
-            if interior.size > 0 and float(np.median(interior)) < 95.0:
-                best_area = area
-                best_box = (max(0, bx - 2), max(0, by - 2), min(w, bx + bw + 3), min(h, by + bh + 3))
+            if interior.size > 0:
+                med_b = float(np.median(interior[:, :, 0]))
+                med_g = float(np.median(interior[:, :, 1]))
+                med_r = float(np.median(interior[:, :, 2]))
+                if med_b < 115.0 and med_r < 85.0 and med_b >= med_g - 2.0 and (med_b - med_r) >= 12.0:
+                    best_area = area
+                    best_box = (max(0, bx - 2), max(0, by - 2), min(w, bx + bw + 3), min(h, by + bh + 3))
     return best_box
 
 
@@ -150,16 +204,22 @@ if (-not $engine) { exit 0 }
 $paths = Get-Content -LiteralPath $ListFile -Encoding UTF8
 foreach ($p in $paths) {
     if (-not $p -or -not (Test-Path -LiteralPath $p)) { continue }
-    $fs = [System.IO.File]::OpenRead($p)
+    $fs = $null
+    $stream = $null
+    $bmp = $null
     try {
+        $fs = [System.IO.File]::OpenRead($p)
         $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
         $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-        $stream.Dispose()
         Write-Output ("OCR_ITEM:" + $p + "`t" + ($res.Text -replace "`r|`n", " "))
+    } catch {
+        continue
     } finally {
-        $fs.Dispose()
+        if ($bmp) { try { $bmp.Dispose() } catch {} }
+        if ($stream) { try { $stream.Dispose() } catch {} }
+        if ($fs) { try { $fs.Dispose() } catch {} }
     }
 }
 """
@@ -213,37 +273,168 @@ foreach ($p in $paths) {
     return out
 
 
-def build_clean_deck_ocr_index(session: dict[str, Any], max_frames: int = 30) -> dict[str, Any]:
-    """Lazily builds an on-screen text index over the session's Clean Final-State Deck keyframes."""
-    keyframes: list[dict[str, Any]] = session.get("keyframes") or []
-    if not keyframes:
-        return {"engine": "none", "frame_count": 0, "elapsed_sec": 0.0, "items": []}
+def _poly_to_bbox(poly: Any) -> tuple[float, float, float, float]:
+    arr = np.asarray(poly, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[1] >= 2:
+        return float(arr[:, 0].min()), float(arr[:, 1].min()), float(arr[:, 0].max()), float(arr[:, 1].max())
+    return 0.0, 0.0, 0.0, 0.0
 
-    wm = session.get("screen_world_model") or {}
-    deck_indices: list[int] = list(wm.get("clean_deck_indices") or [])
-    kf_by_idx = {int(kf["index"]): kf for kf in keyframes if kf.get("index") is not None}
 
-    if deck_indices:
-        selected = [kf_by_idx[i] for i in deck_indices if i in kf_by_idx]
-    else:
-        selected = list(keyframes)
-    selected = selected[: max(1, int(max_frames))]
+def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / max(1e-6, ua)
 
-    valid_frames = [kf for kf in selected if kf.get("path") and Path(str(kf["path"])).is_file()]
-    if not valid_frames:
-        return {"engine": "none", "frame_count": 0, "elapsed_sec": 0.0, "items": []}
 
-    t0 = time.perf_counter()
-    ocr = _get_rapid_ocr()
+def _norm_bbox_to_loc_zh(bbox: list[float]) -> str:
+    if len(bbox) != 4:
+        return ""
+    cx = 0.5 * (float(bbox[0]) + float(bbox[2]))
+    cy = 0.5 * (float(bbox[1]) + float(bbox[3]))
+    col = 0 if cx < 0.34 else (2 if cx > 0.66 else 1)
+    row = 0 if cy < 0.34 else (2 if cy > 0.66 else 1)
+    grid = (
+        ("左上", "上中", "右上"),
+        ("中左", "中央", "中右"),
+        ("左下", "下中", "右下"),
+    )
+    return grid[row][col]
+
+
+def _run_rapid_ocr_sequence(
+    ocr: Any,
+    valid_frames: list[dict[str, Any]],
+    deck_set: set[int],
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Runs RapidOCR over chronological keyframes with drift-proof spatial-diff box reuse & bbox capture.
+
+    Each cached box retains a reference to the EXACT original recognition source image (`src_im`) and
+    is only reused when localized stroke-level pixel deltas stay below strict peak/count thresholds
+    (preventing 1-char code/number silent stale reuse and multi-frame frog-boiling drift).
+    """
+    can_reuse = all(
+        hasattr(ocr, attr) for attr in ("text_detector", "text_recognizer", "sorted_boxes", "get_crop_img_list")
+    )
     items: list[dict[str, Any]] = []
-    engine_name = "unavailable"
+    # Cached box tuple: (bbox, text, conf, origin_img_ref)
+    prev_boxes: list[tuple[tuple[float, float, float, float], str, float, np.ndarray]] = []
+    state_bank: dict[str, list[tuple[tuple[float, float, float, float], str, float, np.ndarray]]] = {}
+    reused_total = 0
+    recognized_total = 0
 
-    if ocr is not None:
-        engine_name = "rapidocr_onnxruntime"
-        for kf in valid_frames:
-            img = _load_image_without_badge(str(kf["path"]))
-            if img is None:
-                continue
+    for kf in valid_frames:
+        img = _load_image_without_badge(str(kf["path"]))
+        if img is None:
+            continue
+        h, w = img.shape[:2]
+        sid = str(kf.get("state_id") or "")
+        raw_blocks: list[tuple[tuple[float, float, float, float], str, float]] = []
+
+        if can_reuse:
+            try:
+                dt_boxes, _ = ocr.text_detector(img)
+                next_cached_boxes: list[tuple[tuple[float, float, float, float], str, float, np.ndarray]] = []
+                if dt_boxes is not None and len(dt_boxes) > 0:
+                    dt_boxes = ocr.sorted_boxes(dt_boxes)
+                    ref_pools: list[list[tuple[tuple[float, float, float, float], str, float, np.ndarray]]] = []
+                    if prev_boxes:
+                        ref_pools.append(prev_boxes)
+                    if sid and sid in state_bank and state_bank[sid] is not prev_boxes:
+                        ref_pools.append(state_bank[sid])
+
+                    img_i16 = img.astype(np.int16) if ref_pools else None
+                    diff_cache: dict[int, np.ndarray] = {}
+
+                    def _diff_against(ref_im: np.ndarray) -> np.ndarray | None:
+                        if img_i16 is None or ref_im.shape != img.shape:
+                            return None
+                        rid = id(ref_im)
+                        dm = diff_cache.get(rid)
+                        if dm is None:
+                            dm = np.max(np.abs(img_i16 - ref_im.astype(np.int16)), axis=2).astype(np.uint8)
+                            diff_cache[rid] = dm
+                        return dm
+
+                    to_rec_meta: list[tuple[int, tuple[float, float, float, float]]] = []
+                    to_rec_polys: list[Any] = []
+                    slots: list[tuple[tuple[float, float, float, float], str, float, np.ndarray] | None] = [None] * len(dt_boxes)
+
+                    for bi, poly in enumerate(dt_boxes):
+                        bb = _poly_to_bbox(poly)
+                        x0, y0 = max(0, int(bb[0])), max(0, int(bb[1]))
+                        x1, y1 = min(w, int(bb[2]) + 1), min(h, int(bb[3]) + 1)
+                        reused_entry: tuple[tuple[float, float, float, float], str, float, np.ndarray] | None = None
+
+                        if ref_pools and x1 > x0 and y1 > y0:
+                            best_iou = 0.72
+                            for pool in ref_pools:
+                                for pbb, ptxt, psc, orig_im in pool:
+                                    if (
+                                        abs(pbb[0] - bb[0]) > 4
+                                        or abs(pbb[1] - bb[1]) > 4
+                                        or abs(pbb[2] - bb[2]) > 5
+                                        or abs(pbb[3] - bb[3]) > 5
+                                    ):
+                                        continue
+                                    iou = _bbox_iou(bb, pbb)
+                                    if iou < best_iou:
+                                        continue
+                                    dm = _diff_against(orig_im)
+                                    if dm is None:
+                                        continue
+                                    ux0, uy0 = max(0, int(min(bb[0], pbb[0]))), max(0, int(min(bb[1], pbb[1])))
+                                    ux1, uy1 = min(w, int(max(bb[2], pbb[2])) + 1), min(h, int(max(bb[3], pbb[3])) + 1)
+                                    patch_d = dm[uy0:uy1, ux0:ux1]
+                                    if patch_d.size == 0:
+                                        continue
+                                    # Localized stroke-change gate (NOT area-averaged!):
+                                    # Even a single `+`->`-` or `4`->`9` edit flips ~60-110px >= 35 with max >= 170!
+                                    strong_px = int(np.count_nonzero(patch_d >= 35))
+                                    if strong_px >= 12:
+                                        continue
+                                    max_d = int(np.max(patch_d))
+                                    if max_d >= 55 and int(np.count_nonzero(patch_d >= 25)) >= 8:
+                                        continue
+                                    if float(np.mean(patch_d)) >= 4.0:
+                                        continue
+                                    best_iou = iou
+                                    # Keep original recognition bbox & orig_im so drift-chaining is impossible!
+                                    reused_entry = (pbb, ptxt, psc, orig_im)
+                                if reused_entry is not None:
+                                    break
+
+                        if reused_entry is not None:
+                            slots[bi] = reused_entry
+                            reused_total += 1
+                        else:
+                            to_rec_meta.append((bi, bb))
+                            to_rec_polys.append(poly)
+
+                    if to_rec_polys:
+                        crops = ocr.get_crop_img_list(img, to_rec_polys)
+                        rec_res, _ = ocr.text_recognizer(crops)
+                        recognized_total += len(to_rec_polys)
+                        for (bi, bb), rec_item in zip(to_rec_meta, rec_res):
+                            slots[bi] = (bb, str(rec_item[0]), float(rec_item[1]), img)
+
+                    for s in slots:
+                        if s is not None:
+                            next_cached_boxes.append(s)
+                            raw_blocks.append((s[0], s[1], s[2]))
+                prev_boxes = next_cached_boxes
+                if sid and next_cached_boxes and (sid in state_bank or len(state_bank) < 12):
+                    state_bank[sid] = next_cached_boxes
+            except Exception as exc:
+                logger.debug("RapidOCR box-reuse path failed on %s (%s); falling back", kf.get("path"), exc)
+                prev_boxes = []
+                state_bank.clear()
+                can_reuse = False
+
+        if not can_reuse:
             try:
                 res, _ = ocr(img, use_cls=False)
             except TypeError:
@@ -251,39 +442,120 @@ def build_clean_deck_ocr_index(session: dict[str, Any], max_frames: int = 30) ->
             except Exception as exc:
                 logger.debug("RapidOCR failed on %s: %s", kf.get("path"), exc)
                 res = None
-            lines = [
-                str(r[1]).strip()
-                for r in (res or [])
-                if len(r) >= 3
-                and float(r[2]) >= 0.45
-                and str(r[1]).strip()
-                and not _SYNTHETIC_BADGE_LINE_RE.match(str(r[1]).strip())
-            ]
-            text = " | ".join(lines)
-            items.append(
+            for r in (res or []):
+                if len(r) >= 3:
+                    raw_blocks.append((_poly_to_bbox(r[0]), str(r[1]), float(r[2])))
+            recognized_total += len(raw_blocks)
+
+        lines: list[str] = []
+        blocks: list[dict[str, Any]] = []
+        inv_w = 1.0 / max(1, w)
+        inv_h = 1.0 / max(1, h)
+        for bb, raw_txt, conf in raw_blocks:
+            clean_txt = raw_txt.strip()
+            if conf < 0.45 or not clean_txt or _SYNTHETIC_BADGE_LINE_RE.match(clean_txt):
+                continue
+            lines.append(clean_txt)
+            blocks.append(
                 {
-                    "index": int(kf.get("index") or 0),
-                    "timestamp": float(kf.get("timestamp") or 0.0),
-                    "timestamp_label": str(kf.get("timestamp_label") or format_timestamp(float(kf.get("timestamp") or 0.0))),
-                    "state_id": str(kf.get("state_id") or ""),
-                    "path": str(kf.get("path") or ""),
-                    "text": text,
+                    "bbox": [
+                        round(max(0.0, min(1.0, bb[0] * inv_w)), 4),
+                        round(max(0.0, min(1.0, bb[1] * inv_h)), 4),
+                        round(max(0.0, min(1.0, bb[2] * inv_w)), 4),
+                        round(max(0.0, min(1.0, bb[3] * inv_h)), 4),
+                    ],
+                    "text": clean_txt,
+                    "conf": round(conf, 3),
                 }
             )
+
+        kf_idx = int(kf.get("index") or 0)
+        items.append(
+            {
+                "index": kf_idx,
+                "timestamp": float(kf.get("timestamp") or 0.0),
+                "timestamp_label": str(kf.get("timestamp_label") or format_timestamp(float(kf.get("timestamp") or 0.0))),
+                "state_id": str(kf.get("state_id") or ""),
+                "in_clean_deck": (not deck_set) or (kf_idx in deck_set),
+                "path": str(kf.get("path") or ""),
+                "text": " | ".join(lines),
+                "blocks": blocks,
+            }
+        )
+
+    return items, recognized_total, reused_total
+
+
+def build_clean_deck_ocr_index(session: dict[str, Any], max_frames: int = 30) -> dict[str, Any]:
+    """Lazily builds a layout-aware on-screen text index over the session's keyframes.
+
+    Prioritizes Clean Final-State Deck frames first, then fills remaining budget up to `max_frames`
+    with other keyframes (eliminating persistent-IDE workspace blindness where earlier code files
+    or terminal error tracebacks were collapsed out of `clean_deck_indices`).
+    """
+    keyframes: list[dict[str, Any]] = session.get("keyframes") or []
+    if not keyframes:
+        return {"engine": "none", "frame_count": 0, "elapsed_sec": 0.0, "items": []}
+
+    wm = session.get("screen_world_model") or {}
+    deck_indices: list[int] = list(wm.get("clean_deck_indices") or [])
+    deck_set = set(deck_indices)
+    kf_by_idx = {int(kf["index"]): kf for kf in keyframes if kf.get("index") is not None}
+
+    limit = max(1, int(max_frames))
+    selected: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    # 1. Clean Final-State Deck frames first
+    for i in deck_indices:
+        if i in kf_by_idx and i not in seen_ids:
+            selected.append(kf_by_idx[i])
+            seen_ids.add(i)
+            if len(selected) >= limit:
+                break
+    # 2. Fill remaining budget with non-deck keyframes (catches earlier IDE files/errors!)
+    if len(selected) < limit:
+        for kf in keyframes:
+            i = int(kf.get("index") or 0)
+            if i not in seen_ids:
+                selected.append(kf)
+                seen_ids.add(i)
+                if len(selected) >= limit:
+                    break
+
+    valid_frames = [kf for kf in selected if kf.get("path") and Path(str(kf["path"])).is_file()]
+    if not valid_frames:
+        return {"engine": "none", "frame_count": 0, "elapsed_sec": 0.0, "items": []}
+
+    # Process in chronological order to maximize cross-frame static-UI box reuse
+    valid_frames.sort(key=lambda kf: (float(kf.get("timestamp") or 0.0), int(kf.get("index") or 0)))
+
+    t0 = time.perf_counter()
+    ocr = _get_rapid_ocr()
+    items: list[dict[str, Any]] = []
+    engine_name = "unavailable"
+    recognized_boxes = 0
+    reused_boxes = 0
+
+    if ocr is not None:
+        engine_name = "rapidocr_onnxruntime"
+        items, recognized_boxes, reused_boxes = _run_rapid_ocr_sequence(ocr, valid_frames, deck_set)
     else:
         win_map = _run_windows_native_ocr([str(kf["path"]) for kf in valid_frames])
         if win_map:
             engine_name = "windows_media_ocr"
             for kf in valid_frames:
                 p_str = str(kf["path"])
+                kf_idx = int(kf.get("index") or 0)
                 items.append(
                     {
-                        "index": int(kf.get("index") or 0),
+                        "index": kf_idx,
                         "timestamp": float(kf.get("timestamp") or 0.0),
                         "timestamp_label": str(kf.get("timestamp_label") or format_timestamp(float(kf.get("timestamp") or 0.0))),
                         "state_id": str(kf.get("state_id") or ""),
+                        "in_clean_deck": (not deck_set) or (kf_idx in deck_set),
                         "path": p_str,
                         "text": win_map.get(p_str, ""),
+                        "blocks": [],
                     }
                 )
 
@@ -292,6 +564,8 @@ def build_clean_deck_ocr_index(session: dict[str, Any], max_frames: int = 30) ->
         "engine": engine_name,
         "frame_count": len(items),
         "elapsed_sec": elapsed,
+        "recognized_boxes": recognized_boxes,
+        "reused_boxes": reused_boxes,
         "items": items,
     }
 
@@ -301,7 +575,178 @@ def _compact_norm(text: str) -> str:
     return re.sub(r"\s+", "", text or "").lower()
 
 
-def _extract_snippet(text: str, terms: list[str], radius: int = 70) -> str:
+_OCR_CONFUSABLE_TABLE = str.maketrans({"l": "1", "i": "1", "|": "1", "o": "0"})
+_TOKEN_RE = re.compile(r"[a-z0-9_\-\|]+|[\u4e00-\u9fff]+")
+
+
+def _ocr_confusable_norm(text: str, *, fold_rn: bool = True) -> str:
+    """Folds classic OCR character confusions (`l/I/|`->`1`, `O/o`->`0`, optional `rn`->`m`, `_/-` stripped)."""
+    comp = _compact_norm(text).replace("_", "").replace("-", "")
+    if fold_rn:
+        comp = comp.replace("rn", "m")
+    return comp.translate(_OCR_CONFUSABLE_TABLE)
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+
+def _confusable_term_matches(term: str, candidate_text: str) -> bool:
+    """Safely matches an OCR-confusable term against candidate text without short-word/URL false positives.
+
+    Guards against:
+    - pure-letter short words (`oil`, `ill`, `log`) matching pure-digit strings (`8011`, `1110`, `10g`);
+    - short `rn`->`m` collisions (`corn` matching `.com`, `modern` matching `modem`).
+    """
+    t_comp = _compact_norm(term)
+    if not t_comp:
+        return False
+    c_comp = _compact_norm(candidate_text)
+    if t_comp in c_comp:
+        return True
+    if len(t_comp) < 2:
+        return False
+
+    t_is_pure_alpha = t_comp.isalpha() and not _has_cjk(t_comp)
+    allow_rn = len(t_comp) >= 7
+    ft = _ocr_confusable_norm(term, fold_rn=allow_rn)
+    if len(ft) < 2:
+        return False
+
+    # Token-level matching prevents cross-word / URL-suffix false positives
+    for tok in _TOKEN_RE.findall((candidate_text or "").lower()):
+        tok_clean = tok.replace("_", "").replace("-", "")
+        if len(tok_clean) < len(ft):
+            continue
+        # Never let a pure-letter short English word (`oil`/`ill`/`log`) match a numeric/mostly-digit token (`8011`/`10g`)
+        if t_is_pure_alpha and len(t_comp) <= 4:
+            digits = sum(1 for ch in tok_clean if ch.isdigit())
+            if digits >= max(2, int(len(tok_clean) * 0.5)):
+                continue
+        tok_fold = _ocr_confusable_norm(tok, fold_rn=allow_rn)
+        if ft == tok_fold:
+            return True
+        if len(ft) >= 4 and ft in tok_fold:
+            return True
+    # Also support multi-token compound queries like `X900-A` or `select_vert`
+    if len(ft) >= 4 and not t_is_pure_alpha:
+        if ft in _ocr_confusable_norm(candidate_text, fold_rn=allow_rn):
+            return True
+    return False
+
+
+def _best_fuzzy_ratio(query_comp: str, candidate_text: str) -> tuple[float, str, float]:
+    """Returns `(best_similarity_ratio, matched_segment, min_threshold)` across OCR segments/lines.
+
+    Slides exact windows (`step=1`) over segments so medium/long code lines (`def Quaterxion(x):`)
+    and CJK titles (`Transformer中的注意力机理详解`) match cleanly while curbing 5-char English FPs.
+    """
+    q_len = len(query_comp)
+    is_cjk = _has_cjk(query_comp)
+    if is_cjk:
+        if q_len < 4:
+            return 0.0, "", 0.75
+        min_thresh = 0.75
+    else:
+        if q_len < 6:
+            return 0.0, "", 0.80
+        min_thresh = 0.80
+
+    best_r = 0.0
+    best_seg = ""
+    win_sizes = [q_len] if q_len <= 5 else [q_len, q_len - 1, q_len + 1]
+    for seg in candidate_text.split(" | "):
+        s_clean = seg.strip()
+        if not s_clean:
+            continue
+        s_comp = _compact_norm(s_clean)
+        if len(s_comp) < max(3, q_len - 2):
+            continue
+        if len(s_comp) <= q_len:
+            r = difflib.SequenceMatcher(None, query_comp, s_comp).ratio()
+            if r > best_r:
+                best_r = r
+                best_seg = s_clean
+        else:
+            for wlen in win_sizes:
+                if wlen <= 0 or wlen > len(s_comp):
+                    continue
+                for off in range(0, len(s_comp) - wlen + 1):
+                    win = s_comp[off : off + wlen]
+                    r = difflib.SequenceMatcher(None, query_comp, win).ratio()
+                    if r > best_r:
+                        best_r = r
+                        best_seg = s_clean
+    return best_r, best_seg, min_thresh
+
+
+def _locate_matching_block(
+    blocks: list[dict[str, Any]],
+    terms: list[str],
+    compact_kw: str,
+    folded_kw: str,
+    *,
+    fuzzy_seg: str = "",
+) -> tuple[str, str]:
+    """Returns `(loc_zh, zoom_region_csv)` for the highest-scoring OCR block bbox across all 3 search tiers."""
+    if not blocks:
+        return "", ""
+    fuzzy_comp = _compact_norm(fuzzy_seg) if fuzzy_seg else ""
+    scored_boxes: list[tuple[int, list[float]]] = []
+    for blk in blocks:
+        btxt = str(blk.get("text") or "")
+        bbox = blk.get("bbox")
+        if not btxt or not isinstance(bbox, list) or len(bbox) != 4:
+            continue
+        low = btxt.lower()
+        comp = _compact_norm(btxt)
+        score = 0
+        if len(compact_kw) >= 2 and compact_kw in comp:
+            score += 100
+        exact_t = sum(1 for t in terms if (t in low) or (_compact_norm(t) in comp))
+        score += exact_t * 25
+        if score == 0:
+            if len(compact_kw) >= 3 and _confusable_term_matches(compact_kw, btxt):
+                score += 60
+            fold_t = sum(1 for t in terms if _confusable_term_matches(t, btxt))
+            score += fold_t * 15
+        if score == 0 and fuzzy_comp and (fuzzy_comp in comp or comp in fuzzy_comp):
+            score += 40
+        if score == 0 and len(compact_kw) >= 4:
+            r, _, thr = _best_fuzzy_ratio(compact_kw, btxt)
+            if r >= thr:
+                score += int(round(35 * r))
+        if score > 0:
+            scored_boxes.append((score, [float(v) for v in bbox]))
+
+    if not scored_boxes:
+        return "", ""
+    scored_boxes.sort(key=lambda item: item[0], reverse=True)
+    top_score = scored_boxes[0][0]
+    # Keep blocks tied with (or nearly equal to) the best-matching block so single-term decoy lines never hijack focus!
+    matched_boxes = [bb for sc, bb in scored_boxes if sc >= max(1, top_score - 10)]
+
+    x0, y0, x1, y1 = matched_boxes[0]
+    for bx0, by0, bx1, by1 in matched_boxes[1:4]:
+        ux0, uy0, ux1, uy1 = min(x0, bx0), min(y0, by0), max(x1, bx1), max(y1, by1)
+        if (ux1 - ux0) <= 0.60 and (uy1 - uy0) <= 0.45:
+            x0, y0, x1, y1 = ux0, uy0, ux1, uy1
+    loc = _norm_bbox_to_loc_zh([x0, y0, x1, y1])
+    # Pad generously so surrounding code lines / context remain visible when cropped
+    px0 = max(0.0, round(x0 - 0.12, 2))
+    py0 = max(0.0, round(y0 - 0.12, 2))
+    px1 = min(1.0, round(x1 + 0.12, 2))
+    py1 = min(1.0, round(y1 + 0.12, 2))
+    if px1 - px0 < 0.25:
+        cx = 0.5 * (px0 + px1)
+        px0, px1 = max(0.0, round(cx - 0.15, 2)), min(1.0, round(cx + 0.15, 2))
+    if py1 - py0 < 0.20:
+        cy = 0.5 * (py0 + py1)
+        py0, py1 = max(0.0, round(cy - 0.12, 2)), min(1.0, round(cy + 0.12, 2))
+    return loc, f"{px0:.2f},{py0:.2f},{px1:.2f},{py1:.2f}"
+
+
+def _extract_snippet(text: str, terms: list[str], radius: int = 70, *, confusable: bool = False) -> str:
     low = text.lower()
     pos = -1
     for term in terms:
@@ -309,6 +754,15 @@ def _extract_snippet(text: str, terms: list[str], radius: int = 70) -> str:
         if p >= 0:
             pos = p
             break
+    if pos < 0 and confusable:
+        # Locate the matching ` | `-delimited segment for Tier-2 OCR-confusable hits
+        for seg in text.split(" | "):
+            s_clean = seg.strip()
+            if s_clean and any(_confusable_term_matches(t, s_clean) for t in terms):
+                p = text.find(s_clean)
+                if p >= 0:
+                    pos = p
+                    break
     if pos < 0:
         return (text[: radius * 2] + "…") if len(text) > radius * 2 else text
     lo = max(0, pos - radius)
@@ -375,7 +829,8 @@ def search_ocr_index(
     target: ResolvedVideoTarget,
     max_hits: int = 10,
 ) -> list[str]:
-    """Searches cached clean-deck OCR text with both multi-term token matching and compact-space matching."""
+    """Searches cached OCR text with exact/compact matching, token-safe OCR-confusable folding (`l/1`, `O/0`),
+    and sliding-window fuzzy typo tolerance, surfacing scored block locations & ready `zoom_region` bboxes."""
     idx = ocr_index or {}
     items: list[dict[str, Any]] = idx.get("items") or []
     raw_kw = (keyword or "").strip()
@@ -384,6 +839,7 @@ def search_ocr_index(
 
     terms = [t.lower() for t in raw_kw.split() if t.strip()]
     compact_kw = _compact_norm(raw_kw)
+    folded_kw = _ocr_confusable_norm(raw_kw, fold_rn=len(compact_kw) >= 7)
     scored: list[tuple[int, float, str]] = []
 
     for it in items:
@@ -394,16 +850,56 @@ def search_ocr_index(
         comp = _compact_norm(txt)
         phrase_hit = (raw_kw.lower() in low) or (len(compact_kw) >= 2 and compact_kw in comp)
         term_hits = sum(1 for t in terms if (t in low) or (_compact_norm(t) in comp))
-        if not phrase_hit and term_hits == 0:
+
+        match_tag = ""
+        snippet = ""
+        fuzzy_seg = ""
+        score = 0
+        if phrase_hit or term_hits > 0:
+            score = (100 if phrase_hit else 0) + term_hits * 10
+            snippet = _extract_snippet(txt, terms)
+        else:
+            # Tier 2: Token-safe OCR-confusable folding (l/1, O/0, _/-); never drop short terms!
+            fold_phrase = len(terms) == 1 and _confusable_term_matches(raw_kw, txt)
+            fold_terms_hit = sum(1 for t in terms if _confusable_term_matches(t, txt))
+            if fold_phrase or (terms and fold_terms_hit == len(terms)):
+                score = (72 if fold_phrase else 0) + fold_terms_hit * 8
+                match_tag = "（OCR 形近容错）"
+                snippet = _extract_snippet(txt, terms, confusable=True)
+            elif len(compact_kw) >= 4 and (
+                len(terms) == 1
+                or all(
+                    (len(_compact_norm(t)) >= 4) or (t in low) or (_compact_norm(t) in comp) or _confusable_term_matches(t, txt)
+                    for t in terms
+                )
+            ):
+                # Tier 3: Sliding-window fuzzy matching for 1-2 char OCR misreads (never drops missing short terms!)
+                ratio, seg, min_thr = _best_fuzzy_ratio(compact_kw, txt)
+                if ratio >= min_thr:
+                    score = int(round(55 * ratio))
+                    match_tag = f"（模糊容错 {int(round(ratio * 100))}%）"
+                    fuzzy_seg = seg
+                    snippet = seg if len(seg) <= 140 else (seg[:140] + "…")
+
+        if score <= 0:
             continue
-        score = (100 if phrase_hit else 0) + term_hits * 10
+        # Slight tie-break boost for Clean Final-State Deck frames
+        if it.get("in_clean_deck", True):
+            score += 2
+
         ts = float(it.get("timestamp") or 0.0)
         ts_lbl = str(it.get("timestamp_label") or format_timestamp(ts))
         link = build_timestamp_url(target, ts)
         sid = f" `{it['state_id']}`" if it.get("state_id") else ""
         kf_num = int(it.get("index") or 0)
-        snippet = _extract_snippet(txt, terms)
-        line = f"- [`{ts_lbl}`]({link}) **#{kf_num:02d}**{sid} 画面文字: {snippet}\n  - 关键帧: `{it.get('path', '')}`"
+        loc_zh, zreg = _locate_matching_block(
+            it.get("blocks") or [], terms, compact_kw, folded_kw, fuzzy_seg=fuzzy_seg
+        )
+        loc_note = f" | 位置 `{loc_zh}` → `zoom_region=\"{zreg}\"`" if loc_zh and zreg else ""
+        line = (
+            f"- [`{ts_lbl}`]({link}) **#{kf_num:02d}**{sid}{match_tag} 画面文字: {snippet}\n"
+            f"  - 关键帧: `{it.get('path', '')}`{loc_note}"
+        )
         scored.append((score, ts, line))
 
     scored.sort(key=lambda x: (-x[0], x[1]))
@@ -518,7 +1014,8 @@ def query_screen_state(
     match = next((s for s in states if str(s.get("state_id", "")).upper() == sid), None)
     if not match:
         avail = ", ".join(str(s.get("state_id")) for s in states[:25]) or "无"
-        return f"未找到屏幕状态 `{state_id}`（当前可用状态：{avail}）。"
+        extra = f" 等共 {len(states)} 个" if len(states) > 25 else ""
+        return f"未找到屏幕状态 `{state_id}`（当前可用状态：{avail}{extra}）。"
 
     kf_by_idx = {int(k["index"]): k for k in (session.get("keyframes") or []) if k.get("index") is not None}
     final_idx = int(match["final_keyframe_index"])

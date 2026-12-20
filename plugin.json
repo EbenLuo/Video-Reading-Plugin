@@ -1,8 +1,8 @@
 {
   "name": "video-reading-plugin",
   "displayName": "Video Reading & Knowledge Synthesis",
-  "description": "独立检索并深度研读 YouTube 与 Bilibili 完整视频：支持搜索发现、多P与章节解析、全量字幕与离线语音转写、1fps 动态视觉时间线与事件分类、屏幕世界模型（状态聚类与 PPT/白板渐进终态去重）、意外度选帧与差异框故事板、多样性配额 Attention Hints 与关键帧空窗清晰画面检测、洁净终态页离线 OCR 跨模态视频内检索、编程/算法视频受限沙箱代码执行与视频输出对拍验证闭环、时间色带运动残影轨迹图与滚动全景拼接、音画交织稿与空间区域放大，以及跨视频知识复盘整合。",
-  "version": "1.9.0",
+  "description": "面向屏幕/技术教学视频的深度理解引擎（v2.0）：支持 YouTube/Bilibili 检索与多P解析、全量字幕与词级时间戳 Whisper 转写、自适应时长关键帧与分层时空索引、按需 PyAV HTTP-Range 1080p 定点抽帧与原生 MP4 短视频切片直通、全关键帧布局感知 RapidOCR（ONNX 提速+框复用+形近模糊容错）+ 本地多语种 SigLIP2 ONNX 视觉语义搜图、全分辨率 RGB/HSV 结构化区域代码/UI 文本 Diff 与光标点击定位、屏幕世界模型与受限代码沙箱验证闭环。",
+  "version": "2.0.1",
   "author": {
     "name": "EbenLuo",
     "url": "https://github.com/EbenLuo"
