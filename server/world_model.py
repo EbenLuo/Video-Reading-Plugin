@@ -57,22 +57,55 @@ def _is_additive_pair(
     ea_dil: np.ndarray,
     eb_dil: np.ndarray,
     active: np.ndarray,
+    *,
+    for_collapse: bool = False,
 ) -> tuple[bool, int]:
-    """Returns (is_additive_superset, added_edge_px) when B strictly adds content onto A's active canvas."""
+    """Returns (is_additive_superset, added_edge_px) when B strictly adds content onto A's active canvas.
+
+    Supports two physically distinct regimes:
+    1. General progressive build (with stricter retention & added/removed ratio when DELETING a keyframe via collapse,
+       so opening a new IDE/Blender panel that occludes part of an existing canvas never deletes the earlier frame).
+    2. Strictly lossless overlay on an already-dense canvas (e.g. adding the final bullet/label/formula onto a rich
+       diagram or dense blackboard where `added` is 4%-13% of total edges while >=97.5% of prior edges stay intact).
+    """
     cnt_a = int(np.count_nonzero(ea))
     cnt_b = int(np.count_nonzero(eb))
-    if cnt_a < 20 or cnt_b < int(cnt_a * 1.10):
+    if cnt_a < 20:
         return False, 0
     diff = np.abs(b_u8.astype(np.int16) - a_u8.astype(np.int16))
-    if float(np.mean(diff[active] <= 8)) < 0.50:
+    unchanged = float(np.mean(diff[active] <= 8))
+    if unchanged < 0.50:
         return False, 0
     retention = float(np.count_nonzero(ea & eb_dil)) / cnt_a
-    if retention < 0.88:
-        return False, 0
     added = int(np.count_nonzero(eb & (~ea_dil)))
     removed = int(np.count_nonzero(ea & (~eb_dil)))
-    ok = (added >= 30) and (added >= 0.14 * cnt_a) and (added >= 3.0 * max(1, removed))
-    return ok, added
+
+    # Regime 1: General additive progressive build
+    min_ret = 0.94 if for_collapse else 0.88
+    min_ratio = 5.0 if for_collapse else 3.0
+    if (
+        cnt_b >= int(cnt_a * 1.10)
+        and retention >= min_ret
+        and added >= 30
+        and added >= 0.14 * cnt_a
+        and added >= min_ratio * max(1, removed)
+    ):
+        return True, added
+
+    # Regime 2: Strictly lossless additive overlay on a dense canvas (snap-only: never delete an earlier
+    # contrasting keyframe in Step-2 collapse when a localized pane/terminal update adds 4%-13% edges).
+    if (
+        (not for_collapse)
+        and cnt_b >= int(cnt_a * 1.03)
+        and retention >= 0.975
+        and unchanged >= 0.80
+        and added >= 80
+        and added >= 0.04 * cnt_a
+        and added >= 12.0 * max(1, removed)
+    ):
+        return True, added
+
+    return False, 0
 
 
 def _find_monotonic_build_end(
@@ -214,9 +247,11 @@ def refine_progressive_keyframes(
                 ea = edges[ia]
                 cnt_a = int(np.count_nonzero(ea))
                 if cnt_a >= 20:
-                    mono_ok = all(float(np.count_nonzero(ea & edges_dil[j])) / cnt_a >= 0.88 for j in range(ia + 1, ib + 1))
+                    mono_ok = all(float(np.count_nonzero(ea & edges_dil[j])) / cnt_a >= 0.94 for j in range(ia + 1, ib + 1))
                     if mono_ok:
-                        ok, _ = _is_additive_pair(stack[ia], stack[ib], ea, edges[ib], edges_dil[ia], edges_dil[ib], active)
+                        ok, _ = _is_additive_pair(
+                            stack[ia], stack[ib], ea, edges[ib], edges_dil[ia], edges_dil[ib], active, for_collapse=True
+                        )
                         if ok:
                             prev_from = float(p.get("progressive_from", round(ta, 2)))
                             cur_from = refined[k + 1].get("progressive_from")
@@ -300,43 +335,62 @@ def refine_progressive_keyframes(
 
 
 def _same_screen_state(
-    a_u8: np.ndarray,
-    b_u8: np.ndarray,
-    ea: np.ndarray,
-    eb: np.ndarray,
-    ea_dil: np.ndarray,
-    eb_dil: np.ndarray,
+    ia: int,
+    ib: int,
+    stack: np.ndarray,
+    edges: np.ndarray,
+    edges_dil: np.ndarray,
     active: np.ndarray,
-    ha: int,
-    hb: int,
-    dt_sec: float = 999.0,
+    dhashes: list[int],
+    ts: list[float],
 ) -> bool:
-    """Active-canvas edge-aware screen state equivalence (separates distinct slides/drawings on shared
-    backgrounds while grouping exact revisits, persistent software workspaces, and nearby progressive builds).
+    """Active-canvas edge-aware screen state equivalence.
+
+    Separates distinct slides/drawings sharing the same background template (requiring high symmetric edge
+    similarity + low dHash distance for non-adjacent revisits, and strict path-monotonicity for nearby
+    progressive builds so distinct slides across a cut never chain-merge).
     """
     from visual_engine import dhash_distance
 
+    a_u8, b_u8 = stack[ia], stack[ib]
+    ea, eb = edges[ia], edges[ib]
+    ea_dil, eb_dil = edges_dil[ia], edges_dil[ib]
     diff = np.abs(a_u8.astype(np.float32) - b_u8.astype(np.float32))
     active_mad = float(diff[active].mean())
     active_unchanged = float(np.mean(diff[active] <= 8.0))
     cnt_a = int(np.count_nonzero(ea))
     cnt_b = int(np.count_nonzero(eb))
+    ha = dhashes[ia] if ia < len(dhashes) else 0
+    hb = dhashes[ib] if ib < len(dhashes) else 0
+    hdist = dhash_distance(ha, hb)
+    dt_sec = abs(float(ts[ib]) - float(ts[ia]))
+
     if min(cnt_a, cnt_b) >= 15:
         ov_ab = float(np.count_nonzero(ea & eb_dil)) / max(1, cnt_a)
         ov_ba = float(np.count_nonzero(eb & ea_dil)) / max(1, cnt_b)
         sym_sim = min(ov_ab, ov_ba)
-        # Allow one-way containment ONLY for nearby progressive builds (<=45s apart) so distinct later slides
-        # sharing a sparse cream/white template never merge just because one happens to be denser.
-        prog_sim = 0.80 if (dt_sec <= 45.0 and max(ov_ab, ov_ba) >= 0.88 and active_unchanged >= 0.55) else 0.0
-        edge_sim = max(sym_sim, prog_sim)
     else:
-        edge_sim = 1.0 if max(cnt_a, cnt_b) < 15 else 0.0
+        sym_sim = 1.0 if max(cnt_a, cnt_b) < 15 else 0.0
 
-    hdist = dhash_distance(ha, hb)
-    if (active_mad <= 7.5 or (hdist <= 4 and active_mad <= 10.5)) and edge_sim >= 0.72:
+    # 1. Exact revisit or persistent software workspace (must agree on both pixel/dHash layout and edges)
+    if (active_mad <= 7.5 or (hdist <= 5 and active_mad <= 10.5)) and sym_sim >= 0.78:
         return True
-    if active_unchanged >= 0.68 and active_mad <= 13.0 and edge_sim >= 0.72:
+    if active_unchanged >= 0.80 and active_mad <= 11.5 and hdist <= 10 and sym_sim >= 0.78:
         return True
+
+    # 2. Nearby path-monotonic progressive build on the SAME slide/canvas (never crosses a slide cut!)
+    if dt_sec <= 45.0 and active_unchanged >= 0.60 and active_mad <= 13.0:
+        lo, hi = (ia, ib) if ia <= ib else (ib, ia)
+        e_lo = edges[lo]
+        c_lo = int(np.count_nonzero(e_lo))
+        if c_lo >= 20:
+            mono = all(float(np.count_nonzero(e_lo & edges_dil[j])) / c_lo >= 0.90 for j in range(lo + 1, hi + 1))
+            if mono:
+                ok, _ = _is_additive_pair(
+                    stack[lo], stack[hi], e_lo, edges[hi], edges_dil[lo], edges_dil[hi], active, for_collapse=False
+                )
+                if ok or sym_sim >= 0.80:
+                    return True
     return False
 
 
@@ -391,24 +445,24 @@ def build_screen_world_model(
                     kf["progressive_from"] = pf
                     kf["progressive_from_label"] = format_timestamp(pf)
 
-    # 1. Cluster keyframes into persistent Screen States (S1..SK)
+    # 1. Cluster keyframes into persistent Screen States (S1..SK) with anti-chaining anchor guard
     raw_states: list[dict[str, Any]] = []
     kf_state_num: list[int] = []
     for pos, (kf, tidx) in enumerate(zip(keyframes, kf_tidx)):
         matched_st: dict[str, Any] | None = None
         for st in raw_states:
             rep = int(st["rep_tidx"])
-            ha = dhashes[rep] if rep < len(dhashes) else 0
-            hb = dhashes[tidx] if tidx < len(dhashes) else 0
-            dt_st = abs(float(ts[tidx]) - float(ts[rep]))
-            if _same_screen_state(
-                stack[rep], stack[tidx], edges[rep], edges[tidx], edges_dil[rep], edges_dil[tidx], active, ha, hb, dt_sec=dt_st
+            anc = int(st["anchor_tidx"])
+            if _same_screen_state(rep, tidx, stack, edges, edges_dil, active, dhashes, ts) and (
+                anc == rep or _same_screen_state(anc, tidx, stack, edges, edges_dil, active, dhashes, ts)
             ):
                 matched_st = st
                 break
         if matched_st is None:
             st_num = len(raw_states) + 1
-            raw_states.append({"num": st_num, "rep_tidx": tidx, "kf_positions": [pos], "tidxs": [tidx]})
+            raw_states.append(
+                {"num": st_num, "anchor_tidx": tidx, "rep_tidx": tidx, "kf_positions": [pos], "tidxs": [tidx]}
+            )
             kf_state_num.append(st_num)
         else:
             matched_st["kf_positions"].append(pos)
@@ -629,10 +683,10 @@ def format_world_model_markdown(
         kf_by_idx = {int(k["index"]): k for k in keyframes}
         deck_tags = [
             f"#{i:02d}[{kf_by_idx[i]['timestamp_label']}]"
-            for i in deck[:18]
+            for i in deck[:24]
             if i in kf_by_idx
         ]
-        if len(deck) > 18:
+        if len(deck) > 24:
             deck_tags.append(f"…共{len(deck)}张")
         lines.append(f"- **洁净终态页集（优先精读）**: " + ", ".join(deck_tags))
 

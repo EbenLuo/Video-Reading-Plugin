@@ -533,7 +533,15 @@ def prepare_full_video(
                 f"(`{seg['start_label']} - {seg['end_label']}` | [跳转原片]({seg['deep_link']}))"
             )
             for kf in seg.get("keyframes") or []:
-                out.append(f"  - 🖼️ 画面帧 `[{kf['timestamp_label']}]`: `{kf['path']}`")
+                tags: list[str] = []
+                if kf.get("state_id"):
+                    tags.append(str(kf["state_id"]))
+                if kf.get("progressive_from_label"):
+                    tags.append(f"渐进终态 {kf['progressive_from_label']}→{kf['timestamp_label']}")
+                elif kf.get("is_final_state"):
+                    tags.append("终态")
+                tag_str = f" ({' · '.join(tags)})" if tags else ""
+                out.append(f"  - 🖼️ 画面帧 `[{kf['timestamp_label']}]`{tag_str}: `{kf['path']}`")
             out.append(seg["transcript"] or "（本段无语音文稿，请结合上方关键帧画面阅读）")
     else:
         out.append(

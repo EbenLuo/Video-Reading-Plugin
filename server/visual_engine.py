@@ -171,24 +171,40 @@ def _sanitize_badge_ascii(text: str) -> str:
     return "".join(ch if ord(ch) < 128 else "?" for ch in out)
 
 
-def _annotate_frame_pil(rgb_array: np.ndarray, badge_text: str) -> Image.Image:
-    """Draws a crisp high-contrast timestamp badge in the top-left corner of an RGB frame."""
-    img = Image.fromarray(rgb_array)
-    draw = ImageDraw.Draw(img, "RGBA")
-    w, h = img.size
-    font_size = max(14, int(h * 0.035))
+def _annotate_frame_pil(rgb_array: np.ndarray, badge_text: str, *, pad_top: bool = False) -> Image.Image:
+    """Draws a crisp high-contrast timestamp badge on an RGB frame.
+
+    When `pad_top=True` (used for spatial crops), prepends a compact dark header bar ABOVE the frame so
+    zero pixels of a tightly cropped UI dialog, formula, or code block are ever occluded.
+    """
+    src_img = Image.fromarray(rgb_array)
+    w, h = src_img.size
+    font_size = max(13, min(20, int(h * 0.045))) if pad_top else max(14, int(h * 0.035))
     has_non_ascii = any(ord(ch) >= 128 for ch in badge_text)
     font, supports_cjk = _load_badge_font(font_size, has_non_ascii=has_non_ascii)
     render_text = badge_text if (not has_non_ascii or supports_cjk) else _sanitize_badge_ascii(badge_text)
 
-    bbox = draw.textbbox((0, 0), render_text, font=font)
+    probe = ImageDraw.Draw(src_img)
+    bbox = probe.textbbox((0, 0), render_text, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
+
+    if pad_top:
+        bar_h = max(24, th + 10)
+        canvas = Image.new("RGB", (w, h + bar_h), (15, 23, 42))
+        canvas.paste(src_img, (0, bar_h))
+        draw = ImageDraw.Draw(canvas)
+        draw.line([(0, bar_h - 1), (w, bar_h - 1)], fill=(56, 189, 248), width=1)
+        ty = max(2, (bar_h - th) // 2 - bbox[1])
+        draw.text((8, ty), render_text, fill=(248, 250, 252), font=font)
+        return canvas
+
+    draw = ImageDraw.Draw(src_img, "RGBA")
     pad_x, pad_y = 9, 5
     rect = (10, 10, 10 + tw + pad_x * 2, 10 + th + pad_y * 2)
     draw.rounded_rectangle(rect, radius=6, fill=(15, 23, 42, 215), outline=(56, 189, 248, 230), width=2)
     draw.text((10 + pad_x, 10 + pad_y - bbox[1]), render_text, fill=(248, 250, 252, 255), font=font)
-    return img
+    return src_img
 
 
 def _decode_frame_at_sec_opencv(cap: cv2.VideoCapture, sec: float) -> np.ndarray | None:
@@ -2001,7 +2017,7 @@ def extract_precision_frames(
                 crop_suffix = "_crop"
         region_tag = f" ({zoom_region.strip()})" if crop_suffix else ""
         badge = f"#{idx:02d} [{lbl}]{region_tag}" if len(decoded) >= 4 else f"ZOOM [{lbl}]{region_tag}"
-        pil_img = _annotate_frame_pil(work_rgb, badge)
+        pil_img = _annotate_frame_pil(work_rgb, badge, pad_top=bool(crop_suffix))
         fpath = inspect_dir / f"zoom_{int(ts):05d}s_{int((ts % 1) * 100):02d}{crop_suffix}.jpg"
         pil_img.save(fpath, format="JPEG", quality=92, optimize=True)
         rec: dict[str, Any] = {

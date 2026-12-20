@@ -21,7 +21,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR / "server"))
 
 from utils import resolve_video_target  # noqa: E402
-from visual_engine import extract_smart_keyframes, scan_visual_timeline  # noqa: E402
+from visual_engine import _annotate_frame_pil, extract_smart_keyframes, scan_visual_timeline  # noqa: E402
 from world_model import (  # noqa: E402
     build_screen_world_model,
     compute_active_canvas_mask,
@@ -290,6 +290,7 @@ def test_mcp_prepare_and_interleaved_world_model() -> None:
             )
             assert "屏幕世界模型（Screen States & Clean Final-State Deck）" in prep, prep[:800]
             assert "洁净终态页集" in prep
+            assert "渐进终态" in prep and "S1" in prep, prep
             saved = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
             assert saved["schema_version"] == "1.7"
             assert saved.get("screen_world_model", {}).get("states")
@@ -301,9 +302,148 @@ def test_mcp_prepare_and_interleaved_world_model() -> None:
             video_reader_mcp.DATA_DIR = orig_data_dir
 
 
+def test_dense_canvas_lossless_overlay_snaps_forward() -> None:
+    """Adding a final text/label block (~5%-10% edges, 0 removed) onto an already-dense diagram MUST snap forward."""
+    def _dense_diagram(with_final_label: bool) -> np.ndarray:
+        img = np.full((H, W, 3), 245, dtype=np.uint8)
+        # Dense anatomical-like grid of lines & shapes on the left/center
+        for r in range(6):
+            y = 35 + r * 48
+            cv2.rectangle(img, (24, y), (390, y + 32), (190, 210, 230), -1)
+            cv2.rectangle(img, (24, y), (390, y + 32), (45, 65, 95), 2)
+            cv2.putText(img, f"Anatomy Layer {r + 1}: Muscle & Tendon", (36, y + 23), FONT, 0.52, (25, 25, 35), 2)
+        if with_final_label:
+            # Final compact label box added on the right (~5%-9% of existing edge mass, 0 erased!)
+            cv2.rectangle(img, (420, 120), (618, 235), (255, 252, 230), -1)
+            cv2.rectangle(img, (420, 120), (618, 235), (20, 90, 140), 2)
+            cv2.putText(img, "KEY RULE 03", (436, 162), FONT, 0.65, (20, 50, 90), 2)
+            cv2.putText(img, "Missing -> 0", (436, 206), FONT, 0.62, (30, 30, 30), 2)
+        return img
+
+    with tempfile.TemporaryDirectory() as tmp:
+        vid = Path(tmp) / "dense_overlay.mp4"
+        _write_video(vid, lambda t: _dense_diagram(t >= 7.0), duration_sec=14.0, fps=4.0)
+        scan = scan_visual_timeline(vid, total_duration=14.0)
+        ts = scan["timeline"]["t"]
+        i_early = min(range(len(ts)), key=lambda i: abs(ts[i] - 3.0))
+        picks = [
+            {"timeline_index": i_early, "timestamp": ts[i_early], "reason": "coverage", "surprise": 0.7},
+            {"timeline_index": len(ts) - 1, "timestamp": ts[-1], "reason": "opening", "surprise": 0.2},
+        ]
+        # Remove the trailing dummy pick after checking snap by putting a distant second pick or testing single-span
+        # Better: make video 20s and put second pick at 18s after a cut at 15s
+        _write_video(
+            vid,
+            lambda t: _dark_code_slide() if t >= 15.0 else _dense_diagram(t >= 7.0),
+            duration_sec=20.0,
+            fps=4.0,
+        )
+        scan = scan_visual_timeline(vid, total_duration=20.0)
+        ts = scan["timeline"]["t"]
+        i_early = min(range(len(ts)), key=lambda i: abs(ts[i] - 3.0))
+        i_late = min(range(len(ts)), key=lambda i: abs(ts[i] - 18.0))
+        picks = [
+            {"timeline_index": i_early, "timestamp": ts[i_early], "reason": "coverage", "surprise": 0.7},
+            {"timeline_index": i_late, "timestamp": ts[i_late], "reason": "coverage", "surprise": 0.7},
+        ]
+        refined, ctx = refine_progressive_keyframes(picks, scan_result=scan)
+        assert ctx["snapped_count"] == 1, f"Expected dense lossless overlay snap, got ctx={ctx}, refined={refined}"
+        assert 7.0 <= refined[0]["timestamp"] <= 14.5, f"Snapped to wrong timestamp: {refined[0]}"
+
+
+def test_panel_occlusion_never_collapses_earlier_keyframe() -> None:
+    """Opening a new IDE/console panel that occludes ~10% of existing nodes must NOT collapse/delete the earlier frame."""
+    def _ide_frame(console_open: bool) -> np.ndarray:
+        img = np.full((H, W, 3), 42, dtype=np.uint8)
+        # Existing node graph across left, center, and right
+        for idx, x in enumerate((40, 210, 400)):
+            cv2.rectangle(img, (x, 55), (x + 150, 280), (70, 82, 96), -1)
+            cv2.rectangle(img, (x, 55), (x + 150, 280), (195, 205, 215), 2)
+            cv2.putText(img, f"NODE {idx + 1}", (x + 22, 110), FONT, 0.7, (240, 240, 240), 2)
+            cv2.putText(img, "Output", (x + 26, 210), FONT, 0.65, (210, 235, 190), 2)
+        if console_open:
+            # Right console panel opens ON TOP of NODE 3 (occluding NODE 3 while adding lots of console text!)
+            cv2.rectangle(img, (380, 35), (628, 335), (22, 26, 34), -1)
+            cv2.rectangle(img, (380, 35), (628, 335), (120, 180, 240), 2)
+            for ln in range(8):
+                cv2.putText(img, f">>> bpy.data.obj[{ln}]", (392, 70 + ln * 32), FONT, 0.5, (150, 225, 255), 1)
+        return img
+
+    with tempfile.TemporaryDirectory() as tmp:
+        vid = Path(tmp) / "ide_panel.mp4"
+        _write_video(vid, lambda t: _ide_frame(t >= 8.0), duration_sec=16.0, fps=4.0)
+        scan = scan_visual_timeline(vid, total_duration=16.0)
+        ts = scan["timeline"]["t"]
+        i1 = min(range(len(ts)), key=lambda i: abs(ts[i] - 4.0))
+        i2 = min(range(len(ts)), key=lambda i: abs(ts[i] - 12.0))
+        picks = [
+            {"timeline_index": i1, "timestamp": ts[i1], "reason": "coverage", "surprise": 0.8},
+            {"timeline_index": i2, "timestamp": ts[i2], "reason": "coverage", "surprise": 0.8},
+        ]
+        refined, ctx = refine_progressive_keyframes(picks, scan_result=scan)
+        assert ctx["collapsed_count"] == 0, f"Occluding console panel falsely collapsed unoccluded frame: {ctx}, {refined}"
+        assert any(t < 8.0 for t in [p["timestamp"] for p in refined]), f"Earlier unoccluded frame lost: {refined}"
+
+
+def test_distinct_same_template_slides_never_chain_merge() -> None:
+    """Distinct cream-template slides separated by hard cuts (even <=30s apart) must NEVER cluster into one state."""
+    def _template_slide(idx: int) -> np.ndarray:
+        img = np.full((H, W, 3), (235, 242, 246), dtype=np.uint8)
+        # Same shared top border & cream margins, completely different slide content inside
+        cv2.line(img, (32, 62), (608, 62), (60, 120, 160), 2)
+        if idx == 0:
+            cv2.putText(img, "Slide A: Query Split", (40, 46), FONT, 0.85, (25, 35, 50), 2)
+            cv2.rectangle(img, (60, 95), (580, 175), (255, 255, 255), -1)
+            cv2.rectangle(img, (60, 95), (580, 175), (50, 90, 130), 2)
+            cv2.putText(img, "WSL version too old", (90, 145), FONT, 0.85, (20, 20, 20), 2)
+        elif idx == 1:
+            cv2.putText(img, "Slide B: Doc A vs B", (40, 46), FONT, 0.85, (25, 35, 50), 2)
+            cv2.rectangle(img, (50, 95), (300, 280), (220, 235, 245), -1)
+            cv2.rectangle(img, (340, 95), (590, 280), (210, 245, 225), -1)
+            cv2.putText(img, "0.0164", (110, 200), FONT, 1.0, (160, 40, 40), 2)
+            cv2.putText(img, "0.0320", (400, 200), FONT, 1.0, (20, 120, 60), 2)
+        else:
+            cv2.putText(img, "Slide C: Tokenizer", (40, 46), FONT, 0.85, (25, 35, 50), 2)
+            cv2.rectangle(img, (60, 210), (580, 310), (35, 65, 85), -1)
+            cv2.putText(img, "X900-A  v2.3.1  Docker", (95, 270), FONT, 0.85, (245, 245, 245), 2)
+        return img
+
+    with tempfile.TemporaryDirectory() as tmp:
+        vid = Path(tmp) / "same_template.mp4"
+        _write_video(vid, lambda t: _template_slide(min(2, int(t // 8.0))), duration_sec=24.0, fps=4.0)
+        scan = scan_visual_timeline(vid, total_duration=24.0)
+        ts = scan["timeline"]["t"]
+        t_picks = [4.0, 12.0, 20.0]
+        picks = [
+            {"timeline_index": min(range(len(ts)), key=lambda i: abs(ts[i] - tp)), "timestamp": tp, "reason": "coverage", "surprise": 0.9}
+            for tp in t_picks
+        ]
+        refined, ctx = refine_progressive_keyframes(picks, scan_result=scan)
+        kfs = [{"index": i + 1, "timestamp": p["timestamp"], "timestamp_label": f"00:{int(p['timestamp']):02d}"} for i, p in enumerate(refined)]
+        wm = build_screen_world_model(scan, keyframes=kfs, picks=refined, world_ctx=ctx)
+        assert len(wm["states"]) == 3, f"Distinct cream-template slides wrongly merged: {wm['states']}"
+        assert len(wm["clean_deck_indices"]) == 3
+
+
+def test_cropped_zoom_header_never_occludes_pixels() -> None:
+    """Cropped zoom frames with pad_top=True must prepend a header bar ABOVE the crop with zero pixel occlusion."""
+    crop = np.full((120, 260, 3), (240, 248, 255), dtype=np.uint8)
+    # Put critical content right at row y=0..25 of the crop!
+    crop[0:20, 0:260] = (200, 30, 30)
+    out = _annotate_frame_pil(crop, "ZOOM [05:45] (0.5,0.45,0.75,0.78)", pad_top=True)
+    out_arr = np.asarray(out)
+    assert out_arr.shape[0] > crop.shape[0] and out_arr.shape[1] == crop.shape[1]
+    bar_h = out_arr.shape[0] - crop.shape[0]
+    assert np.array_equal(out_arr[bar_h:, :, :], crop), "Cropped content pixels were modified/occluded by badge!"
+
+
 if __name__ == "__main__":
     test_progressive_ppt_snaps_and_builds_world_model()
     test_soft_cut_and_correction_never_falsely_collapsed()
     test_active_canvas_separates_thin_line_boards_inside_static_ui()
     test_mcp_prepare_and_interleaved_world_model()
+    test_dense_canvas_lossless_overlay_snaps_forward()
+    test_panel_occlusion_never_collapses_earlier_keyframe()
+    test_distinct_same_template_slides_never_chain_merge()
+    test_cropped_zoom_header_never_occludes_pixels()
     print("ALL_V1_7_WORLD_MODEL_TESTS_PASSED")
