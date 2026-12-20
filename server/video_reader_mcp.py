@@ -46,6 +46,7 @@ from visual_engine import (
     extract_precision_frames,
     extract_visuals_for_video,
 )
+from visual_search import search_visual_semantic
 
 
 def _resolve_data_dir(cli_arg: str | None = None) -> Path:
@@ -797,18 +798,20 @@ def search_in_video(
     search_visuals: bool = True,
     event_type: str = "",
     state_id: str = "",
+    visual_query: str = "",
 ) -> str:
-    """在已预处理的完整视频中进行跨模态检索：同时搜索语音逐字稿、洁净终态画面文字（本地离线 OCR 懒索引）、动态视觉事件与屏幕状态。
+    """在已预处理的完整视频中进行跨模态检索：同时搜索语音逐字稿、全关键帧布局感知 OCR 画面文字、本地 SigLIP2 多语种视觉语义搜图（搜无文字图表/3D模型/红框/UI布局）、动态视觉事件与屏幕状态。
 
-    当 ASR 语音转写错听专有名词、代码标识符、报错信息、公式或医学/工程术语时，画面文字 OCR 可直接精准定位对应幻灯片/代码帧。
+    当 ASR 语音转写错听专有名词、代码标识符、报错信息、公式或医学/工程术语时，画面文字 OCR 可直接精准定位对应幻灯片/代码帧；当要寻找无文字图形、图表、3D 视图或界面状态时，使用 `visual_query` 直接做本地中英多语种语义搜图。
 
     Args:
         video_key: `prepare_full_video` 返回的视频缓存标识
-        keyword: 要检索的关键词（支持空格分隔多词匹配；当指定 `event_type` 或 `state_id` 时可留空）
+        keyword: 要检索的关键词（支持空格分隔多词匹配与 OCR 形近/模糊容错；当指定 `visual_query`、`event_type` 或 `state_id` 时可留空）
         max_hits: 最大返回命中处数（默认 20）
-        search_visuals: 是否同时检索洁净终态关键帧的画面文字（本地离线 OCR，首次自动建立并缓存至 session.json，默认 True）
+        search_visuals: 是否同时检索关键帧画面文字与视觉语义（首次自动建立并缓存本地索引，默认 True）
         event_type: 可选，按事件类型直接筛查全片视觉事件/锚点（如 "silent_active", "correction", "scroll", "revisit", "uncovered_screen", "continuous_motion", "deictic", "all"）
         state_id: 可选，直接查询屏幕世界模型中某个持久状态的完整时段、关键帧与画面文字（如 "S1", "S5"）
+        visual_query: 可选，本地 SigLIP2 视觉概念语义检索词（中英文皆可，如 "棋盘格 UV 贴图"、"红色报错弹窗"、"3D wireframe cube"、"architecture flowchart"）
     """
     vk = video_key.strip()
     session = _load_cached_session(vk)
@@ -818,21 +821,32 @@ def search_in_video(
     t_info = session["target"]
     target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
     limit = max(1, int(max_hits))
+    visual_dir = _session_dir(vk) / "visuals"
 
     # 1. Direct Screen State lookup (`state_id="S5"`)
     if (state_id or "").strip():
         return query_screen_state(session, target, state_id=state_id)
 
     # 2. Direct Visual Event / Audio Anchor filter (`event_type="correction"` / `"uncovered_screen"` / `"silent_active"` ...)
-    if (event_type or "").strip() and not (keyword or "").strip():
+    if (event_type or "").strip() and not (keyword or "").strip() and not (visual_query or "").strip():
         ev_hits = query_visual_events(session, target, event_type=event_type, max_hits=limit)
         if not ev_hits:
             return f"在 `{vk}` 中未找到类型为 `{event_type}` 的视觉事件或语音锚点。"
         return f"# 视频事件检索：`{event_type}`（命中 {len(ev_hits)} 处）\n\n" + "\n".join(ev_hits)
 
+    # 3. Direct Visual Semantic Search (`visual_query="棋盘格贴图"` / `"3D wireframe"`)
+    vq = (visual_query or "").strip()
+    if vq and not (keyword or "").strip():
+        sem_hits, sem_note, _ = search_visual_semantic(
+            session, visual_dir, vq, target, top_k=min(limit, 8), allow_download=True
+        )
+        if not sem_hits:
+            return f"在 `{vk}` 视觉语义检索 `{vq}` 未命中可用结果。{sem_note}"
+        return f"# 视频视觉语义检索 `{vq}`（命中 {len(sem_hits)} 帧）{sem_note}\n\n" + "\n".join(sem_hits)
+
     terms = [t.lower() for t in (keyword or "").strip().split() if t.strip()]
-    if not terms:
-        return "请输入有效的搜索关键词 `keyword`，或指定 `event_type` / `state_id`。"
+    if not terms and not vq:
+        return "请输入有效的搜索关键词 `keyword`、视觉概念 `visual_query`，或指定 `event_type` / `state_id`。"
 
     sections: list[str] = []
 
@@ -854,7 +868,7 @@ def search_in_video(
     if text_hits:
         sections.append(f"## 逐字稿命中（{len(text_hits)} 处）\n" + "\n".join(text_hits))
 
-    # Layer B: Lazy Clean-Deck On-Screen OCR search (recovers garbled ASR terms/code/formulas!)
+    # Layer B: Lazy Full-Keyframe Layout OCR search (recovers garbled ASR terms/code/formulas!)
     ocr_note = ""
     ocr_hits: list[str] = []
     if search_visuals and (session.get("keyframes") or []):
@@ -879,7 +893,23 @@ def search_in_video(
         if ocr_hits:
             sections.append(f"## 画面文字命中（全关键帧 OCR，{len(ocr_hits)} 处）{ocr_note}\n" + "\n".join(ocr_hits))
 
-    # Layer C: Optional combined event filter when both keyword and event_type are supplied
+    # Layer C: Local SigLIP 2 Visual Semantic Search (explicit `visual_query` OR automatic offline fallback when text+OCR missed!)
+    sem_hits: list[str] = []
+    sem_q = vq or (keyword.strip() if (search_visuals and not text_hits and not ocr_hits and (session.get("keyframes") or [])) else "")
+    if sem_q and (session.get("keyframes") or []):
+        sem_hits, sem_note, _ = search_visual_semantic(
+            session,
+            visual_dir,
+            sem_q,
+            target,
+            top_k=min(limit, 6),
+            allow_download=bool(vq),  # automatic fallback stays strictly offline/cached so zero surprise download!
+        )
+        if sem_hits:
+            hdr_lbl = "视觉语义命中（SigLIP2）" if vq else "视觉语义兜底命中（SigLIP2，逐字稿与 OCR 未命中时自动语义搜图）"
+            sections.append(f"## {hdr_lbl}（{len(sem_hits)} 帧）{sem_note}\n" + "\n".join(sem_hits))
+
+    # Layer D: Optional combined event filter when both keyword and event_type are supplied
     if (event_type or "").strip():
         ev_hits = query_visual_events(session, target, event_type=event_type, max_hits=min(limit, 12))
         if ev_hits:
@@ -887,10 +917,11 @@ def search_in_video(
 
     if not sections:
         extra_tip = f" {ocr_note}" if ocr_note else ""
-        return f"在 `{vk}` 全片逐字稿与画面 OCR 中均未找到包含 `{keyword}` 的内容。{extra_tip}"
+        return f"在 `{vk}` 全片逐字稿、画面 OCR 与本地视觉语义中均未找到包含 `{keyword}` 的内容。{extra_tip}"
 
-    total_found = len(text_hits) + len(ocr_hits)
-    return f"# 视频内跨模态检索 `{keyword}`（共命中 {total_found} 处，优先多词全匹配）\n\n" + "\n\n".join(sections)
+    total_found = len(text_hits) + len(ocr_hits) + len(sem_hits)
+    query_label = f"{keyword} / 视觉:{vq}" if (keyword.strip() and vq) else (keyword.strip() or vq)
+    return f"# 视频内跨模态检索 `{query_label}`（共命中 {total_found} 处，优先多词全匹配）\n\n" + "\n\n".join(sections)
 
 
 def _parse_timestamp_spec(spec: str) -> list[float]:
