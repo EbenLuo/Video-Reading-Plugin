@@ -1597,7 +1597,7 @@ def extract_smart_keyframes(
     """Scans the full video stream at 1fps, classifies dynamic events, picks surprise-ranked keyframes + deltas,
     applies path-monotonic progressive final-state deduplication, and builds the persistent Screen World Model.
     """
-    from world_model import build_screen_world_model, refine_progressive_keyframes
+    from world_model import build_screen_world_model, detect_uncovered_screens, refine_progressive_keyframes
 
     if total_duration <= 0:
         cap = cv2.VideoCapture(str(video_path))
@@ -1675,6 +1675,13 @@ def extract_smart_keyframes(
         if world_ctx is None:
             _, world_ctx = refine_progressive_keyframes([], scan_result=scan)
         screen_world_model = build_screen_world_model(scan, keyframes=kfs, picks=picks, world_ctx=world_ctx)
+        if use_events and picks and world_ctx is not None:
+            uncovered = detect_uncovered_screens(scan, picks=picks, world_ctx=world_ctx, max_spots=4)
+            if uncovered:
+                visual_events = sorted(
+                    list(visual_events) + uncovered,
+                    key=lambda ev: (float(ev.get("start", ev.get("t", 0.0))), str(ev.get("type", ""))),
+                )
 
     out["visual_timeline"] = scan["timeline"]
     out["visual_events"] = visual_events

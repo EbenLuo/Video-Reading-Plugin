@@ -292,7 +292,7 @@ def test_mcp_prepare_and_interleaved_world_model() -> None:
             assert "洁净终态页集" in prep
             assert "渐进终态" in prep and "S1" in prep, prep
             saved = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
-            assert saved["schema_version"] == "1.7"
+            assert saved["schema_version"] == "1.8"
             assert saved.get("screen_world_model", {}).get("states")
 
             seg_out = video_reader_mcp.read_video_segment(vkey, start_segment=1, layout="interleaved")

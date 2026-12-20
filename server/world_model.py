@@ -691,3 +691,131 @@ def format_world_model_markdown(
         lines.append(f"- **洁净终态页集（优先精读）**: " + ", ".join(deck_tags))
 
     return "\n".join(lines)
+
+
+def detect_uncovered_screens(
+    scan_result: dict[str, Any],
+    picks: list[dict[str, Any]],
+    world_ctx: dict[str, Any],
+    max_spots: int = 4,
+) -> list[dict[str, Any]]:
+    """Finds crisp, settled screens NOT covered by any selected keyframe (e.g. 1.5-5s transient slides or UI popups).
+
+    Strictly rejects intro/outro frames and progressive half-built intermediates by verifying each candidate
+    lies outside `[progressive_from, final_ts]` and carries >=55 brand-new edges absent from BOTH adjacent
+    bracketing keyframes (`kf_prev` and `kf_next`).
+    """
+    from visual_engine import _tile_max_mad_batch, dhash_distance
+
+    tl = scan_result.get("timeline") or {}
+    mem = scan_result.get("_internal") or {}
+    ts: list[float] = tl.get("t") or []
+    dhashes: list[int] = mem.get("dhashes") or []
+    stack: np.ndarray = world_ctx["stack"]
+    edges: np.ndarray = world_ctx["edges"]
+    edges_dil: np.ndarray = world_ctx["edges_dil"]
+    n = len(ts)
+    if n < 8 or stack.shape[0] != n or not picks:
+        return []
+
+    t_arr = np.asarray(ts, dtype=np.float32)
+    dur = float(ts[-1])
+    g = np.asarray(tl["g"], dtype=np.float32)
+    m8 = np.asarray(tl["m8"], dtype=np.float32)
+    bright = np.asarray(tl["brightness"], dtype=np.float32)
+
+    settled = (g < 4.0) & (m8 < 9.0) & (bright >= 14.0) & (t_arr >= 4.0) & (t_arr <= max(4.0, dur - 2.0))
+
+    min_dist = np.full(n, 255.0, dtype=np.float32)
+    min_hdist = np.full(n, 64, dtype=np.int32)
+    dt_near = np.full(n, 9999.0, dtype=np.float32)
+    prog_blocked = np.zeros(n, dtype=bool)
+    kf_idxs = sorted({int(p["timeline_index"]) for p in picks if 0 <= int(p["timeline_index"]) < n})
+
+    for p in picks:
+        ki = int(p["timeline_index"])
+        if 0 <= ki < n:
+            min_dist = np.minimum(min_dist, _tile_max_mad_batch(stack[ki], stack))
+            if dhashes:
+                h0 = dhashes[ki]
+                min_hdist = np.minimum(
+                    min_hdist, np.fromiter((dhash_distance(h0, h) for h in dhashes), dtype=np.int32, count=n)
+                )
+            dt_near = np.minimum(dt_near, np.abs(t_arr - t_arr[ki]))
+            pf = p.get("progressive_from")
+            if pf is not None:
+                prog_blocked |= (t_arr >= float(pf) - 2.0) & (t_arr <= float(p["timestamp"]) + 1.0)
+
+    cand_mask = (
+        settled
+        & (~prog_blocked)
+        & (min_dist >= 24.0)
+        & (dt_near >= 7.0)
+        & ~((min_hdist <= 3) & (min_dist < 30.0))
+    )
+    if not cand_mask.any():
+        return []
+
+    idxs = np.where(cand_mask)[0]
+    spans: list[list[int]] = []
+    cur = [int(idxs[0])]
+    for idx_val in idxs[1:]:
+        idx_int = int(idx_val)
+        if ts[idx_int] - ts[cur[-1]] <= 2.5:
+            cur.append(idx_int)
+        else:
+            spans.append(cur)
+            cur = [idx_int]
+    spans.append(cur)
+
+    spots: list[dict[str, Any]] = []
+    for sp in spans:
+        peak_nov = float(max(min_dist[i] for i in sp))
+        best_i = max(sp, key=lambda i: (min_dist[i] >= peak_nov * 0.85, i))
+        ei = edges[best_i]
+        cnt_i = int(np.count_nonzero(ei))
+        if cnt_i < 35:
+            continue
+        prev_kfs = [ki for ki in kf_idxs if ki < best_i]
+        next_kfs = [ki for ki in kf_idxs if ki > best_i]
+        bracket = ([prev_kfs[-1]] if prev_kfs else []) + ([next_kfs[0]] if next_kfs else [])
+        # Reject additive subsets of an adjacent keyframe (half-built progressive intermediates)
+        if any(float(np.count_nonzero(ei & edges_dil[bk])) / cnt_i >= 0.92 for bk in bracket):
+            continue
+        new_vs_bracket = min(int(np.count_nonzero(ei & (~edges_dil[bk]))) for bk in bracket) if bracket else cnt_i
+        if new_vs_bracket < 55:
+            continue
+        st_t, en_t = float(ts[sp[0]]), float(ts[sp[-1]])
+        spots.append(
+            {
+                "type": "uncovered_screen",
+                "t": round(float(ts[best_i]), 2),
+                "start": round(st_t, 2),
+                "end": round(en_t, 2),
+                "duration": round(max(1.0, en_t - st_t + 1.0), 1),
+                "novelty": round(float(min_dist[best_i]), 1),
+                "new_edges": new_vs_bracket,
+                "dt_nearest_kf": round(float(dt_near[best_i]), 1),
+                "loc": "全屏",
+                "confidence": round(min(0.95, 0.75 + min(0.20, (float(min_dist[best_i]) - 22.0) / 90.0)), 3),
+            }
+        )
+
+    spots.sort(key=lambda s: (-(s["novelty"] * min(2.0, s["new_edges"] / 150.0)), -s["dt_nearest_kf"]))
+    kept: list[dict[str, Any]] = []
+    kept_idxs: list[int] = []
+    for sp in spots:
+        si = int(np.argmin(np.abs(t_arr - sp["t"])))
+        if any(abs(sp["t"] - prev["t"]) < 15.0 for prev in kept):
+            continue
+        if kept_idxs:
+            d_prev = min(float(_tile_max_mad_batch(stack[si], stack[ki : ki + 1])[0]) for ki in kept_idxs)
+            if d_prev < 18.0:
+                continue
+        kept.append(sp)
+        kept_idxs.append(si)
+        if len(kept) >= max(1, int(max_spots)):
+            break
+
+    kept.sort(key=lambda s: s["t"])
+    return kept

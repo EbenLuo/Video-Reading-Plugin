@@ -29,6 +29,7 @@ from attention import (
 )
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama
+from ocr_index import build_clean_deck_ocr_index, query_screen_state, query_visual_events, search_ocr_index
 from world_model import format_world_model_markdown
 from providers import fetch_video_metadata, search_bilibili, search_youtube
 from transcript_engine import build_video_segments, detect_audio_anchors, extract_full_transcript
@@ -314,10 +315,10 @@ def prepare_full_video(
     existing_cached = _load_cached_session(target.video_key) if session_file.exists() else None
     session: dict[str, Any] | None = None
     if not force_refresh and existing_cached and existing_cached.get("segments"):
-        has_v17_visuals = (not include_visuals) or (
-            bool(existing_cached.get("storyboards")) and existing_cached.get("schema_version") == "1.7"
+        has_v18_visuals = (not include_visuals) or (
+            bool(existing_cached.get("storyboards")) and existing_cached.get("schema_version") == "1.8"
         )
-        if has_v17_visuals:
+        if has_v18_visuals:
             session = existing_cached
             if "audio_anchors" not in session or "attention_hints" not in session:
                 dur_cached = float((session.get("metadata") or {}).get("duration_sec") or 0)
@@ -450,7 +451,7 @@ def prepare_full_video(
         # Remove internal raw subtitle URLs before persisting
         clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
         session = {
-            "schema_version": "1.7",
+            "schema_version": "1.8",
             "video_key": target.video_key,
             "target": {
                 "platform": target.platform,
@@ -756,27 +757,52 @@ def read_video_segment(
 @mcp.tool()
 def search_in_video(
     video_key: str,
-    keyword: str,
+    keyword: str = "",
     max_hits: int = 20,
+    search_visuals: bool = True,
+    event_type: str = "",
+    state_id: str = "",
 ) -> str:
-    """在已预处理的完整视频逐字稿中检索特定概念、术语或原话出现的所有精确时间点与上下文。
+    """在已预处理的完整视频中进行跨模态检索：同时搜索语音逐字稿、洁净终态画面文字（本地离线 OCR 懒索引）、动态视觉事件与屏幕状态。
+
+    当 ASR 语音转写错听专有名词、代码标识符、报错信息、公式或医学/工程术语时，画面文字 OCR 可直接精准定位对应幻灯片/代码帧。
 
     Args:
         video_key: `prepare_full_video` 返回的视频缓存标识
-        keyword: 要检索的关键词（支持空格分隔多词匹配）
+        keyword: 要检索的关键词（支持空格分隔多词匹配；当指定 `event_type` 或 `state_id` 时可留空）
         max_hits: 最大返回命中处数（默认 20）
+        search_visuals: 是否同时检索洁净终态关键帧的画面文字（本地离线 OCR，首次自动建立并缓存至 session.json，默认 True）
+        event_type: 可选，按事件类型直接筛查全片视觉事件/锚点（如 "silent_active", "correction", "scroll", "revisit", "uncovered_screen", "continuous_motion", "deictic", "all"）
+        state_id: 可选，直接查询屏幕世界模型中某个持久状态的完整时段、关键帧与画面文字（如 "S1", "S5"）
     """
-    session = _load_cached_session(video_key.strip())
+    vk = video_key.strip()
+    session = _load_cached_session(vk)
     if not session:
         return f"未找到 `{video_key}` 的缓存，请先调用 `prepare_full_video`。"
 
-    cues: list[dict[str, Any]] = session.get("cues") or []
     t_info = session["target"]
     target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
-    terms = [t.lower() for t in keyword.strip().split() if t.strip()]
-    if not terms:
-        return "请输入有效的搜索关键词。"
+    limit = max(1, int(max_hits))
 
+    # 1. Direct Screen State lookup (`state_id="S5"`)
+    if (state_id or "").strip():
+        return query_screen_state(session, target, state_id=state_id)
+
+    # 2. Direct Visual Event / Audio Anchor filter (`event_type="correction"` / `"uncovered_screen"` / `"silent_active"` ...)
+    if (event_type or "").strip() and not (keyword or "").strip():
+        ev_hits = query_visual_events(session, target, event_type=event_type, max_hits=limit)
+        if not ev_hits:
+            return f"在 `{vk}` 中未找到类型为 `{event_type}` 的视觉事件或语音锚点。"
+        return f"# 视频事件检索：`{event_type}`（命中 {len(ev_hits)} 处）\n\n" + "\n".join(ev_hits)
+
+    terms = [t.lower() for t in (keyword or "").strip().split() if t.strip()]
+    if not terms:
+        return "请输入有效的搜索关键词 `keyword`，或指定 `event_type` / `state_id`。"
+
+    sections: list[str] = []
+
+    # Layer A: Transcript cues search
+    cues: list[dict[str, Any]] = session.get("cues") or []
     scored_hits: list[tuple[int, str]] = []
     for i, cue in enumerate(cues):
         txt_low = cue["text"].lower()
@@ -788,14 +814,43 @@ def search_in_video(
             link = build_timestamp_url(target, cue["start"])
             context = " / ".join(x for x in (prev_txt, f"**{cue['text']}**", next_txt) if x)
             scored_hits.append((matched_count, f"- [`{ts_lbl}`]({link}) {context}"))
-
-    if not scored_hits:
-        return f"在 `{video_key}` 全片逐字稿中未找到包含 `{keyword}` 的片段。"
-
-    # Rank multi-term full matches (AND) ahead of partial matches (OR)
     scored_hits.sort(key=lambda x: x[0], reverse=True)
-    hits = [line for _, line in scored_hits[: max(1, int(max_hits))]]
-    return f"# 视频内检索 `{keyword}`（命中 {len(hits)} 处，优先展示多词全匹配）\n\n" + "\n".join(hits)
+    text_hits = [line for _, line in scored_hits[:limit]]
+    if text_hits:
+        sections.append(f"## 逐字稿命中（{len(text_hits)} 处）\n" + "\n".join(text_hits))
+
+    # Layer B: Lazy Clean-Deck On-Screen OCR search (recovers garbled ASR terms/code/formulas!)
+    ocr_note = ""
+    ocr_hits: list[str] = []
+    if search_visuals and (session.get("keyframes") or []):
+        ocr_idx = session.get("ocr_index")
+        if not ocr_idx or not (ocr_idx.get("items") or []):
+            ocr_idx = build_clean_deck_ocr_index(session, max_frames=30)
+            if ocr_idx.get("items"):
+                session["ocr_index"] = ocr_idx
+                try:
+                    (_session_dir(vk) / "session.json").write_text(
+                        json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                except OSError:
+                    pass
+                ocr_note = f"（已为 {ocr_idx['frame_count']} 张洁净终态帧建立离线 OCR 索引，耗时 {ocr_idx['elapsed_sec']}s，引擎 `{ocr_idx['engine']}`，后续检索毫秒级复用）"
+        ocr_hits = search_ocr_index(ocr_idx, keyword=keyword, target=target, max_hits=min(limit, 10))
+        if ocr_hits:
+            sections.append(f"## 画面文字命中（OCR 洁净终态页，{len(ocr_hits)} 处）{ocr_note}\n" + "\n".join(ocr_hits))
+
+    # Layer C: Optional combined event filter when both keyword and event_type are supplied
+    if (event_type or "").strip():
+        ev_hits = query_visual_events(session, target, event_type=event_type, max_hits=min(limit, 12))
+        if ev_hits:
+            sections.append(f"## 关联视觉事件 `{event_type}`（{len(ev_hits)} 处）\n" + "\n".join(ev_hits))
+
+    if not sections:
+        extra_tip = f" {ocr_note}" if ocr_note else ""
+        return f"在 `{vk}` 全片逐字稿与画面 OCR 中均未找到包含 `{keyword}` 的内容。{extra_tip}"
+
+    total_found = len(text_hits) + len(ocr_hits)
+    return f"# 视频内跨模态检索 `{keyword}`（共命中 {total_found} 处，优先多词全匹配）\n\n" + "\n\n".join(sections)
 
 
 def _parse_timestamp_spec(spec: str) -> list[float]:

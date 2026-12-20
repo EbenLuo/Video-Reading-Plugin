@@ -66,15 +66,45 @@ def build_attention_hints(
         loc = ev.get("loc") or ""
         loc_note = f"（{loc}）" if loc else ""
 
-        if etype == "silent_active":
+        if etype == "uncovered_screen":
+            nov = float(ev.get("novelty", 25.0))
+            new_e = int(ev.get("new_edges", 0))
+            if nov < 40.0 or new_e < 200:
+                continue
+            t_best = float(ev.get("t", et))
+            if span <= 1.5:
+                z, z_st, z_en = _fmt_sec(t_best), t_best, t_best
+            elif span <= 5.0:
+                z = f"{_fmt_sec(st)}, {_fmt_sec(t_best)}" if _fmt_sec(st) != _fmt_sec(t_best) else _fmt_sec(t_best)
+                z_st, z_en = st, t_best
+            else:
+                z_st, z_en = st, min(dur, st + min(span, 8.0))
+                z = f"{_fmt_sec(z_st)}-{_fmt_sec(z_en)}@2"
+            candidates.append(
+                {
+                    "start": round(st, 2),
+                    "end": round(max(et, t_best), 2),
+                    "z_st": round(z_st, 2),
+                    "z_en": round(z_en, 2),
+                    "score": round(min(0.90, 0.78 + min(0.12, (nov - 40.0) / 150.0)), 3),
+                    "kind": "uncovered_screen",
+                    "family": "uncovered_screen",
+                    "why": f"关键帧空窗内的独立清晰画面（停留约 {max(1.0, span):.0f}s，差异度 {nov:.0f}），可能为闪现页/弹窗/板书",
+                    "zoom": z,
+                }
+            )
+        elif etype == "silent_active":
             step = 0.5 if span <= 12.0 else (1.0 if span <= 30.0 else 2.0)
             z_end = min(dur, st + min(span, step * 16.0))
             candidates.append(
                 {
                     "start": round(st, 2),
                     "end": round(et, 2),
+                    "z_st": round(st, 2),
+                    "z_en": round(z_end, 2),
                     "score": round(min(1.0, 0.85 + min(0.15, span / 60.0)), 3),
                     "kind": "silent_active",
+                    "family": "silent_active",
                     "why": f"无讲解连续操作 {span:.0f}s{loc_note}，画面持续变化但无语音解说",
                     "zoom": f"{_fmt_sec(st)}-{_fmt_sec(z_end)}@{step:g}",
                 }
@@ -86,8 +116,11 @@ def build_attention_hints(
                 {
                     "start": round(st, 2),
                     "end": round(et, 2),
+                    "z_st": round(st, 2),
+                    "z_en": round(z_end, 2),
                     "score": round(min(0.95, 0.72 + min(0.18, span / 30.0)), 3),
                     "kind": "continuous_motion",
+                    "family": "continuous_motion",
                     "why": f"连续动态演示 {span:.1f}s{loc_note}，建议连拍审看动作过程",
                     "zoom": f"{_fmt_sec(st)}-{_fmt_sec(z_end)}@{step:g}",
                 }
@@ -103,8 +136,11 @@ def build_attention_hints(
                 {
                     "start": round(st, 2),
                     "end": round(et, 2),
-                    "score": round(min(0.9, 0.68 + min(0.15, span / 40.0)), 3),
+                    "z_st": round(z_st, 2),
+                    "z_en": round(z_end, 2),
+                    "score": round(min(0.90, 0.74 + min(0.16, span / 35.0)), 3),
                     "kind": "scroll",
+                    "family": "scroll",
                     "why": f"{direction}滚动浏览 {span:.0f}s{loc_note}，可用 `zoom_mode=\"panorama\"` 拼成完整长图",
                     "zoom": f"{_fmt_sec(z_st)}-{_fmt_sec(z_end)}@{step:g}",
                 }
@@ -129,14 +165,18 @@ def build_attention_hints(
                 rev = nearby_revisit[0]
                 rev_ref = rev.get("revisit_of_index")
                 ref_note = f"并回到 #{rev_ref:02d} 画面" if rev_ref else "并回退至先前画面"
+                z_en = max(after_t, float(rev.get("t", after_t)))
                 candidates.append(
                     {
                         "start": round(before_t, 2),
-                        "end": round(max(after_t, float(rev.get("t", after_t))), 2),
+                        "end": round(z_en, 2),
+                        "z_st": round(before_t, 2),
+                        "z_en": round(z_en, 2),
                         "score": 0.94,
                         "kind": "counterexample_undo",
+                        "family": "correction",
                         "why": f"自我纠正「{matched}」（{snippet}）{ref_note} → 疑似反例/撤销区间",
-                        "zoom": f"{_fmt_sec(before_t)}, {_fmt_sec(max(after_t, float(rev.get('t', after_t))))}",
+                        "zoom": f"{_fmt_sec(before_t)}, {_fmt_sec(z_en)}",
                     }
                 )
             else:
@@ -145,8 +185,11 @@ def build_attention_hints(
                     {
                         "start": round(before_t, 2),
                         "end": round(after_t, 2),
-                        "score": round(0.76 + uncovered_bonus, 3),
+                        "z_st": round(before_t, 2),
+                        "z_en": round(after_t, 2),
+                        "score": round(0.78 + uncovered_bonus, 3),
                         "kind": "correction",
+                        "family": "correction",
                         "why": f"纠正/反例提示「{matched}」（{snippet}）→ 建议核对前后正反例画面",
                         "zoom": f"{_fmt_sec(before_t)}, {_fmt_sec(after_t)}",
                     }
@@ -166,8 +209,11 @@ def build_attention_hints(
                     {
                         "start": round(t, 2),
                         "end": round(target_t, 2),
-                        "score": round(0.80 if not has_kf else 0.66, 3),
+                        "z_st": round(t, 2),
+                        "z_en": round(target_t, 2),
+                        "score": round(0.80 if not has_kf else 0.68, 3),
                         "kind": "deictic_static",
+                        "family": "deictic",
                         "why": f"指示词「{matched}」（{snippet}），附近画面无突变 → 讲者指向已有画面细节",
                         "zoom": _fmt_sec(target_t),
                     }
@@ -177,8 +223,11 @@ def build_attention_hints(
                     {
                         "start": round(t, 2),
                         "end": round(target_t, 2),
-                        "score": 0.74,
+                        "z_st": round(t, 2),
+                        "z_en": round(target_t, 2),
+                        "score": 0.76,
                         "kind": "deictic_blindspot",
+                        "family": "deictic",
                         "why": f"指示词「{matched}」（{snippet}），当前关键帧未覆盖该时刻",
                         "zoom": _fmt_sec(target_t),
                     }
@@ -191,8 +240,11 @@ def build_attention_hints(
                     {
                         "start": round(t, 2),
                         "end": round(target_t, 2),
+                        "z_st": round(t, 2),
+                        "z_en": round(target_t, 2),
                         "score": 0.62,
                         "kind": "emphasis_blindspot",
+                        "family": "emphasis",
                         "why": f"强调提示「{matched}」（{snippet}），附近无关键帧",
                         "zoom": _fmt_sec(target_t),
                     }
@@ -205,35 +257,68 @@ def build_attention_hints(
             span = et - st
             if span >= 5.0 and not _has_keyframe_near(kfs, st, et, pad=0.0):
                 mid = _clamp((st + et) / 2.0, 0.0, dur)
+                z_en = min(dur, st + min(span, 12.0)) if span >= 6.0 else mid
+                z_st = st if span >= 6.0 else mid
                 candidates.append(
                     {
                         "start": round(st, 2),
                         "end": round(et, 2),
+                        "z_st": round(z_st, 2),
+                        "z_en": round(z_en, 2),
                         "score": round(min(0.82, 0.65 + min(0.17, span / 40.0)), 3),
                         "kind": "silent_blindspot",
+                        "family": "silent_active",
                         "why": f"无语音停顿 {span:.0f}s 且无关键帧覆盖，可能包含无解说实操",
-                        "zoom": f"{_fmt_sec(st)}-{_fmt_sec(min(dur, st + min(span, 12.0)))}@2" if span >= 6.0 else _fmt_sec(mid),
+                        "zoom": f"{_fmt_sec(st)}-{_fmt_sec(z_en)}@2" if span >= 6.0 else _fmt_sec(mid),
                     }
                 )
 
-    # Temporal NMS: keep highest-scoring non-overlapping hints (at least 6s separation between centers)
+    # Zoom-window Temporal NMS + two-pass family diversity selection:
+    # - Uses each hint's ACTUAL zoom range [z_st, z_en] for conflict detection so a 90s continuous_motion
+    #   whose zoom only covers its first 9s NEVER silences corrections/deictics/blindspots later in that span.
+    # - Pass 1 guarantees top-1 from each available high-signal family (correction, silent_active, scroll,
+    #   uncovered_screen, deictic, continuous_motion) so no single category can monopolize all Top-K slots.
+    # - Pass 2 fills remaining slots by score (hard-capping uncovered_screen at 1 in Top-K).
     candidates.sort(key=lambda c: (-c["score"], c["start"]))
+    limit = max(1, int(max_hints))
     kept: list[dict[str, Any]] = []
-    for cand in candidates:
-        c_mid = 0.5 * (cand["start"] + cand["end"])
-        too_close = False
+    fam_counts: dict[str, int] = {}
+
+    def _conflicts(cand: dict[str, Any]) -> bool:
+        c_mid = 0.5 * (cand["z_st"] + cand["z_en"])
         for prev in kept:
-            p_mid = 0.5 * (prev["start"] + prev["end"])
-            if abs(c_mid - p_mid) < 6.0 or (cand["start"] <= prev["end"] and cand["end"] >= prev["start"]):
-                too_close = True
-                break
-        if not too_close:
+            p_mid = 0.5 * (prev["z_st"] + prev["z_en"])
+            if abs(c_mid - p_mid) < 6.0 or (cand["z_st"] <= prev["z_en"] and cand["z_en"] >= prev["z_st"]):
+                return True
+        return False
+
+    priority_families = ("correction", "silent_active", "scroll", "uncovered_screen", "deictic", "continuous_motion")
+    for fam in priority_families:
+        if len(kept) >= limit:
+            break
+        for cand in candidates:
+            if cand["family"] != fam or _conflicts(cand):
+                continue
             kept.append(cand)
-        if len(kept) >= max(1, int(max_hints)):
+            fam_counts[fam] = fam_counts.get(fam, 0) + 1
             break
 
-    # Present in chronological order after top-K selection (or score order — design doc says score order)
-    return kept
+    hard_cap = {"uncovered_screen": 1}
+    for cand in candidates:
+        if len(kept) >= limit:
+            break
+        if cand in kept or _conflicts(cand):
+            continue
+        fam = cand["family"]
+        if fam in hard_cap and fam_counts.get(fam, 0) >= hard_cap[fam]:
+            continue
+        kept.append(cand)
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
+
+    return [
+        {k: v for k, v in c.items() if k not in ("family", "z_st", "z_en")}
+        for c in sorted(kept, key=lambda x: (-x["score"], x["start"]))
+    ]
 
 
 def format_attention_hints_markdown(hints: list[dict[str, Any]]) -> str:
@@ -293,6 +378,7 @@ def build_activity_sparkline(
 
 _EVENT_PRIORITY = {
     "silent_active": 6,
+    "uncovered_screen": 5,
     "revisit": 5,
     "scroll": 4,
     "continuous_motion": 4,
@@ -344,6 +430,11 @@ def _format_event_line(ev: dict[str, Any], correction_times: list[float]) -> str
         return f'{ts_part} 〔视觉〕连续动作{loc_tag} · {span:.0f}s → 建议连拍 "{_fmt_sec(st)}-{_fmt_sec(z_et)}@{step:g}"'
     if etype == "local_change":
         return f"{ts_part} 〔视觉〕局部变化{loc_tag} · {span:.0f}s"
+    if etype == "uncovered_screen":
+        t_best = float(ev.get("t", et))
+        z = _fmt_sec(t_best) if span <= 1.5 else f"{st_lbl}, {_fmt_sec(t_best)}"
+        nov = ev.get("novelty", 0)
+        return f'{ts_part} 〔视觉〕⚠️ 关键帧空窗清晰画面（差异度 {nov}）→ 建议 zoom "{z}"'
     if etype == "silent_active":
         step = 0.5 if span <= 12.0 else 1.0
         z_et = st + min(span, step * 14.0)

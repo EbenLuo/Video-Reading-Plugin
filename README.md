@@ -21,10 +21,11 @@
    - **Tier 4**: **离线 `faster-whisper` 自适应语音转写自动兜底（`whisper_model="auto"`）** —— 英文视频自动选用 `base.en`、10 分钟内中文视频选用 `small`、长视频选用 `base` 并结合强化简体中文提示词，即使无外挂字幕也能在本地完成全片高精度词级时间戳转写。
    - 按章节/时间窗口切分为无损段落（`1..N`），确保数小时公开课也能 **100% 完整精读**。
 
-3. **v1.7 动态视觉、屏幕世界模型与时空合成引擎（变化感知 + 主动审看 + 状态聚类终态去重 + 运动/滚动一图合成）**
+3. **v1.8 动态视觉、屏幕世界模型、跨模态视频检索与时空合成引擎**
    - **单遍顺序 1fps 全片扫描 + 硬字幕自动降权**：顺序单遍解码全片构建 `visual_timeline`（≤90 分钟视频默认 1fps），自动识别底部高频闪烁的硬字幕带并降权，防止硬字幕烧掉关键帧预算。
    - **屏幕世界模型与 PPT/白板渐进终态去重（Screen World Model）**：通过动态画布掩膜（自动剥离 IDE/Blender/Krita 等软件的静态边框与工具栏）与路径单调性增量判定，将同一页分步弹出的 PPT / 逐步绘制的白板自动推进并折叠为**切页前完整定稿帧**，把省出的帧预算回填给未覆盖的新内容；同时将全片聚类为持久屏幕状态（`S1..SK`），输出**状态目录、状态切换脉络与洁净终态页集（Clean Final-State Deck）**，并在音画交织稿中为每帧标注所属状态与 `渐进终态` 时间跨度。
-   - **动态视觉事件分类与音频锚点融合**：自动识别全屏切换（`scene_cut`）、回到旧画面（`revisit`）、垂直滚动（`scroll`）、连续动作（`continuous_motion`）、局部变化（`local_change`）与无讲解连续操作（`silent_active`），并与逐字稿中的指示词（`deictic`）、自我纠正/反例（`correction`）、强调词（`emphasis`）融合，生成按意外度排序的 **Attention Hints（建议重点审看清单）**，直接附带可执行的 `zoom_timestamps` 参数。
+   - **动态视觉事件分类、空窗盲区雷达与多样性配额 Attention Hints**：自动识别全屏切换（`scene_cut`）、回到旧画面（`revisit`）、垂直滚动（`scroll`）、连续动作（`continuous_motion`）、局部变化（`local_change`）、无讲解连续操作（`silent_active`）以及关键帧空窗内的未覆盖清晰画面（`uncovered_screen`，精准捕获 1.5–5s 闪现页/弹窗/板书并剔除渐进半成品），并与逐字稿中的指示词（`deictic`）、自我纠正/反例（`correction`）、强调词（`emphasis`）融合；按实际 `zoom` 窗口去重并实施高信号类别保底配额，杜绝 `continuous_motion` 霸榜，输出附带可执行 `zoom_timestamps` 的 **Attention Hints（建议重点审看清单）**。
+   - **跨模态视频内检索（逐字稿 + 洁净终态离线 OCR + 视觉事件/屏幕状态直查）**：`search_in_video` 升级为跨模态检索——除搜索语音逐字稿外，首次视觉检索时自动对「洁净终态页集」懒建立离线本地 OCR 索引（优先 `RapidOCR` ONNX，Windows 兜底原生 `Windows.Media.Ocr`）并持久化缓存至 `session.json`（后续毫秒级命中），彻底解决 ASR 听错专有名词、报错码、代码标识符、公式或医学/工程术语导致的检索盲区；同时支持 `event_type`（直查全片 `correction` / `silent_active` / `scroll` / `uncovered_screen` 等事件）与 `state_id`（直查 `S#` 持久状态详情）。
    - **意外度贪心选帧、回访去重与差异框故事板**：以全局视觉新颖度 + 局部平台覆盖度 + 稳定态偏好 + 时间均匀分散取代等距丢弃；自动过滤回到旧画面的近重复帧；每张关键帧同时保存干净原图与 **2px 琥珀色无遮挡差异框版本（`_delta.jpg`）** 并用于 `3x3` 故事板，扫一眼即知“相对上一帧改了哪里”；仍完整保留 Bilibili 公开 DASH 流与 YouTube Storyboard 雪碧图回退。
    - **运动残影轨迹图（Motion Composite / Drawing Order）与滚动全景拼接（Scroll Panorama）**：`read_video_segment` 新增 `zoom_mode="auto" | "motion" | "panorama" | "frames"`：
      - 对 `>= 3` 帧单一主体连续动作，自动合成 **蓝（起点）→ 青 → 黄 → 红（终点）时间色带洋葱皮残影图** + 质心轨迹点距与结构化方向/节奏/平直度遥测；对累积细线绘制（板书/白板/手绘）自动切换为 **Drawing Order 绘制顺序图**；内置**可信度门禁（Reliability Gate）**，遇到全局镜头推拉、碎片化多面板 UI 或文字编辑时在 `auto` 模式下自动省略误导性残影并引导直接看 `Motion Burst` 连拍；

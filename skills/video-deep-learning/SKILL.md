@@ -89,7 +89,7 @@ description: >-
 
 1. 完成复盘后，调用 `save_study_note(title=..., video_url=..., markdown_content=..., topic_tags=..., summary=..., video_key=...)` 将结构化笔记存入本地知识库，并检查其自动运行的 **规范门禁（Linter）** 结果：
    - 确认所有 `[MM:SS](...t=SEC)` 秒数严格一致、包含 Mermaid 架构图、含 **3~5 道带「参考要点」与回看时间戳的费曼自测题**、含「实践行动项（Action Items）」；若触发任何门禁警告，必须修订后重新保存至零警告，并向用户提供本地文件链接。
-2. 告知用户随时可以针对视频任意细节继续追问（可用 `search_in_video` 秒级定位原话，或用 `read_video_segment(..., zoom_timestamps="MM:SS")` 回看任意秒数高清画面）。
+2. 告知用户随时可以针对视频任意细节继续追问（可用跨模态 `search_in_video` 同时检索逐字稿与洁净终态画面 OCR 文字、或按 `event_type`/`state_id` 定向定位视觉事件与屏幕状态，再用 `read_video_segment(..., zoom_timestamps="MM:SS")` 回看任意秒数高清画面）。
 
 ---
 
