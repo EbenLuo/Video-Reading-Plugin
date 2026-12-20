@@ -1,0 +1,137 @@
+{
+  "video_id": "davis_reel_06_street_crowd",
+  "review_status": "human-verified",
+  "visual_queries": [
+    {
+      "id": "davis_reel_06_street_crowd_VQ01",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "bus",
+      "query": "red double-decker bus driving down a street",
+      "gold_windows": [
+        [
+          0.0,
+          3.333
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ02",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "crossing",
+      "query": "行人在城市十字路口斑马线上过马路",
+      "gold_windows": [
+        [
+          3.333,
+          5.5
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ03",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "india",
+      "query": "crowded colorful street traffic in India",
+      "gold_windows": [
+        [
+          5.5,
+          8.875
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ04",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "schoolgirls",
+      "query": "穿着校服的女孩们一起走过街头",
+      "gold_windows": [
+        [
+          8.875,
+          12.208
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ05",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "walking",
+      "query": "people walking down a tree-lined sidewalk",
+      "gold_windows": [
+        [
+          12.208,
+          15.208
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ06",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "hike",
+      "query": "背着背包的徒步者走在山间小道上",
+      "gold_windows": [
+        [
+          15.208,
+          18.542
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ07",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "color-run",
+      "query": "runners covered in bright colored powder",
+      "gold_windows": [
+        [
+          18.542,
+          22.042
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ08",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "soapbox",
+      "query": "驾驶自制无动力肥皂盒赛车冲下斜坡",
+      "gold_windows": [
+        [
+          22.042,
+          26.167
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ09",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "kid-football",
+      "query": "young child kicking a soccer ball on grass",
+      "gold_windows": [
+        [
+          26.167,
+          29.0
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_06_street_crowd_VQ10",
+      "video_id": "davis_reel_06_street_crowd",
+      "seq": "lady-running",
+      "query": "一名女性在户外道路上慢跑",
+      "gold_windows": [
+        [
+          29.0,
+          31.708
+        ]
+      ],
+      "review_status": "human-verified"
+    }
+  ],
+  "blind_questions": []
+}

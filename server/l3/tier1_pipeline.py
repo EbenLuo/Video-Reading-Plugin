@@ -1,0 +1,181 @@
+"""Tier-1 Whole-Video L3 Indexing Orchestrator (P1-Lite + P3 SigLIP2 NaFlex + P4 CED-Mini).
+
+Enforces strict serial GPU execution via ModelHost and saves:
+- `l3_tier1.json`   (schema_version="2.0-l3", camera shots, merged audio events, novelty peaks, telemetry)
+- `l3_semantic.npz` (SigLIP 2 Base-NaFlex float16 embeddings + logit_scale/bias + shot_ids)
+- `l3_audio.npz`    (RMS dB + spectral flux z-score envelopes)
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .audio_events import AudioAnalysisResult, analyze_audio_events
+from .camera_motion import CameraMotionReport, analyze_camera_motion
+from .config import apply_l3_cache_env
+from .media_io import decode_audio_to_16k_mono, decode_video_rgb_pts
+from .model_host import ModelHost, get_model_host
+from .semantic_index import (
+    DEFAULT_SIGLIP2_MODEL_ID,
+    SigLIP2SemanticIndex,
+    build_siglip2_index,
+)
+
+
+def _assign_shot_ids(timestamps: list[float], cam: CameraMotionReport) -> list[int]:
+    if not cam.shots:
+        return [0] * len(timestamps)
+    out: list[int] = []
+    for t in timestamps:
+        sid = cam.shots[-1].shot_id
+        for sh in cam.shots:
+            if sh.start_sec - 1e-3 <= t <= sh.end_sec + 1e-3:
+                sid = sh.shot_id
+                break
+        out.append(sid)
+    return out
+
+
+def run_tier1_index(
+    video_path: str | Path,
+    out_dir: str | Path,
+    *,
+    audio_path: str | Path | None = None,
+    speech_cues: list[dict[str, Any]] | None = None,
+    camera_fps: float = 2.0,
+    semantic_fps: float = 1.0,
+    max_num_patches: int = 256,
+    siglip_batch_size: int = 16,
+    siglip_model_id: str = DEFAULT_SIGLIP2_MODEL_ID,
+    run_siglip: bool = True,
+    run_audio: bool = True,
+    host: ModelHost | None = None,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+) -> dict[str, Any]:
+    """Runs the complete Tier-1 L3 indexing pipeline on a local video/audio pair."""
+    apply_l3_cache_env()
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    mh = host or get_model_host()
+    t_total = time.perf_counter()
+
+    # Stage 1: Single RGB decode @ camera_fps (512px wide) -> P1-Lite Camera Motion & Shot Cuts
+    t0 = time.perf_counter()
+    frames_cam, ts_cam, vmeta = decode_video_rgb_pts(
+        video_path,
+        target_fps=camera_fps,
+        max_width=512,
+        dim_align=2,
+        start_sec=start_sec,
+        end_sec=end_sec,
+    )
+    t_decode = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    cam_report = analyze_camera_motion(frames_cam, ts_cam, work_width=512)
+    t_cam = time.perf_counter() - t0
+
+    # Stage 2: P4 Audio Events (CPU ONNX CED-Mini + Layer-2 transients/prosody, 0 VRAM)
+    audio_res: AudioAnalysisResult | None = None
+    audio_npz_path: Path | None = None
+    t_audio = 0.0
+    if run_audio:
+        t0 = time.perf_counter()
+        a_src = audio_path if (audio_path is not None and Path(audio_path).exists()) else video_path
+        wav, _ = decode_audio_to_16k_mono(a_src, start_sec=start_sec, end_sec=end_sec)
+        if len(wav) > 0:
+            audio_res = analyze_audio_events(wav, speech_cues=speech_cues, run_neural_tagger=True)
+            audio_npz_path = audio_res.save_npz(out_p / "l3_audio.npz")
+        t_audio = time.perf_counter() - t0
+
+    # Stage 3: P3 Visual Semantic Index (SigLIP 2 Base-NaFlex BF16 via ModelHost)
+    sem_idx: SigLIP2SemanticIndex | None = None
+    sem_npz_path: Path | None = None
+    sem_telemetry: dict[str, Any] = {}
+    novelty_peaks: list[dict[str, Any]] = []
+    if run_siglip and frames_cam:
+        # Subsample frames_cam to ~semantic_fps + always include first frame of every shot!
+        min_dt = (1.0 / float(semantic_fps)) if semantic_fps > 0 else 0.0
+        shot_starts = {sh.start_idx for sh in cam_report.shots}
+        sel_idx: list[int] = []
+        last_t = -1e9
+        for i, t in enumerate(ts_cam):
+            if (i in shot_starts) or (t - last_t >= min_dt - 1e-3):
+                sel_idx.append(i)
+                last_t = t
+        sem_frames = [frames_cam[i] for i in sel_idx]
+        sem_ts = [ts_cam[i] for i in sel_idx]
+        sem_shots = _assign_shot_ids(sem_ts, cam_report)
+
+        sem_idx, sem_telemetry = build_siglip2_index(
+            sem_frames,
+            sem_ts,
+            shot_ids=sem_shots,
+            model_id=siglip_model_id,
+            max_num_patches=max_num_patches,
+            batch_size=siglip_batch_size,
+            host=mh,
+            unload_after=True,
+        )
+        sem_npz_path = sem_idx.save_npz(out_p / "l3_semantic.npz")
+
+        nz = sem_idx.novelty["novelty_z"]
+        for idx in np.argsort(-nz)[:25]:
+            zi = float(nz[int(idx)])
+            if zi >= 1.5:
+                novelty_peaks.append(
+                    {
+                        "t": round(float(sem_idx.timestamps[int(idx)]), 3),
+                        "novelty_z": round(zi, 3),
+                        "shot_id": int(sem_idx.shot_ids[int(idx)]),
+                    }
+                )
+        novelty_peaks.sort(key=lambda x: x["t"])
+
+    total_elapsed = time.perf_counter() - t_total
+    nvml_peak_mb = max(
+        [
+            float(sem_telemetry.get("nvml_proc_peak_mb") or 0.0),
+            float(sem_telemetry.get("nvml_device_delta_mb") or 0.0),
+            float(sem_telemetry.get("torch_peak_reserved_mb") or 0.0),
+        ],
+        default=0.0,
+    )
+    nvml_device_peak_mb = float(sem_telemetry.get("nvml_device_peak_mb") or 0.0)
+
+    manifest: dict[str, Any] = {
+        "schema_version": "2.0-l3",
+        "video_path": str(Path(video_path).resolve()),
+        "audio_path": str(Path(audio_path).resolve()) if audio_path else None,
+        "video_meta": vmeta,
+        "camera_motion": cam_report.to_dict(),
+        "audio_summary": audio_res.to_summary_dict() if audio_res else {"event_count": 0, "note": "no_audio"},
+        "semantic_summary": {
+            "model_id": siglip_model_id,
+            "max_num_patches": max_num_patches,
+            "indexed_frames": len(sem_idx.timestamps) if sem_idx else 0,
+            "logit_scale": round(sem_idx.logit_scale, 4) if sem_idx else None,
+            "logit_bias": round(sem_idx.logit_bias, 4) if sem_idx else None,
+            "novelty_peaks": novelty_peaks,
+            "npz_path": str(sem_npz_path.resolve()) if sem_npz_path else None,
+        },
+        "audio_npz_path": str(audio_npz_path.resolve()) if audio_npz_path else None,
+        "telemetry": {
+            "total_elapsed_sec": round(total_elapsed, 3),
+            "decode_sec": round(t_decode, 3),
+            "camera_motion_sec": round(t_cam, 3),
+            "audio_events_sec": round(t_audio, 3),
+            "siglip2_stage": sem_telemetry,
+            "effective_vram_peak_mb": round(nvml_peak_mb, 1),
+            "nvml_device_peak_mb": round(nvml_device_peak_mb, 1),
+        },
+    }
+    json_path = out_p / "l3_tier1.json"
+    json_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest

@@ -1,0 +1,66 @@
+[
+  {
+    "video_id": "davis_reel_01_sports",
+    "domain": "high_speed_human",
+    "license": "CC-BY-4.0 (DAVIS 2017)",
+    "source_url": "https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip",
+    "local_relpath": "real_dynamic_15/davis_reel_01_sports.mp4",
+    "duration_sec": 30.458
+  },
+  {
+    "video_id": "davis_reel_02_vehicles",
+    "domain": "camera_motion",
+    "license": "CC-BY-4.0 (DAVIS 2017)",
+    "source_url": "https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip",
+    "local_relpath": "real_dynamic_15/davis_reel_02_vehicles.mp4",
+    "duration_sec": 23.958
+  },
+  {
+    "video_id": "davis_reel_03_animals",
+    "domain": "camera_motion",
+    "license": "CC-BY-4.0 (DAVIS 2017)",
+    "source_url": "https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip",
+    "local_relpath": "real_dynamic_15/davis_reel_03_animals.mp4",
+    "duration_sec": 33.5
+  },
+  {
+    "video_id": "davis_reel_04_interaction",
+    "domain": "hand_object_physics",
+    "license": "CC-BY-4.0 (DAVIS 2017)",
+    "source_url": "https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip",
+    "local_relpath": "real_dynamic_15/davis_reel_04_interaction.mp4",
+    "duration_sec": 26.125
+  },
+  {
+    "video_id": "davis_reel_05_dance_stunts",
+    "domain": "high_speed_human",
+    "license": "CC-BY-4.0 (DAVIS 2017)",
+    "source_url": "https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip",
+    "local_relpath": "real_dynamic_15/davis_reel_05_dance_stunts.mp4",
+    "duration_sec": 26.958
+  },
+  {
+    "video_id": "davis_reel_06_street_crowd",
+    "domain": "hand_object_physics",
+    "license": "CC-BY-4.0 (DAVIS 2017)",
+    "source_url": "https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip",
+    "local_relpath": "real_dynamic_15/davis_reel_06_street_crowd.mp4",
+    "duration_sec": 31.708
+  },
+  {
+    "video_id": "tears_of_steel_720p",
+    "domain": "camera_motion",
+    "license": "CC-BY-3.0 (Blender Foundation)",
+    "source_url": "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov",
+    "local_relpath": "tears_of_steel_720p.mov",
+    "duration_sec": 734.0
+  },
+  {
+    "video_id": "sintel_trailer_720p",
+    "domain": "3d_orbit_animation",
+    "license": "CC-BY-3.0 (Blender Foundation)",
+    "source_url": "https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4",
+    "local_relpath": "sintel_trailer_720p.mp4",
+    "duration_sec": 52.2
+  }
+]

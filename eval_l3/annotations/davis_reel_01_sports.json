@@ -1,0 +1,137 @@
+{
+  "video_id": "davis_reel_01_sports",
+  "review_status": "human-verified",
+  "visual_queries": [
+    {
+      "id": "davis_reel_01_sports_VQ01",
+      "video_id": "davis_reel_01_sports",
+      "seq": "breakdance",
+      "query": "breakdancer spinning on the ground surrounded by a crowd",
+      "gold_windows": [
+        [
+          0.0,
+          3.5
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ02",
+      "video_id": "davis_reel_01_sports",
+      "seq": "bmx-trees",
+      "query": "在树林小路上骑小轮车越野的人",
+      "gold_windows": [
+        [
+          3.5,
+          6.833
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ03",
+      "video_id": "davis_reel_01_sports",
+      "seq": "parkour",
+      "query": "person doing parkour jumping over concrete walls",
+      "gold_windows": [
+        [
+          6.833,
+          11.0
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ04",
+      "video_id": "davis_reel_01_sports",
+      "seq": "judo",
+      "query": "两名柔道运动员在垫子上摔跤对抗",
+      "gold_windows": [
+        [
+          11.0,
+          12.417
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ05",
+      "video_id": "davis_reel_01_sports",
+      "seq": "tennis",
+      "query": "tennis player swinging a racket on the court",
+      "gold_windows": [
+        [
+          12.417,
+          15.333
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ06",
+      "video_id": "davis_reel_01_sports",
+      "seq": "hockey",
+      "query": "冰球运动员在冰场上滑行击球",
+      "gold_windows": [
+        [
+          15.333,
+          18.458
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ07",
+      "video_id": "davis_reel_01_sports",
+      "seq": "skate-park",
+      "query": "skateboarder riding ramps in a skate park",
+      "gold_windows": [
+        [
+          18.458,
+          21.792
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ08",
+      "video_id": "davis_reel_01_sports",
+      "seq": "snowboard",
+      "query": "单板滑雪者沿着雪坡下滑",
+      "gold_windows": [
+        [
+          21.792,
+          24.542
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ09",
+      "video_id": "davis_reel_01_sports",
+      "seq": "surf",
+      "query": "surfer riding an ocean wave",
+      "gold_windows": [
+        [
+          24.542,
+          26.833
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_01_sports_VQ10",
+      "video_id": "davis_reel_01_sports",
+      "seq": "boxing-fisheye",
+      "query": "鱼眼镜头下两名拳击手在拳击台对打",
+      "gold_windows": [
+        [
+          26.833,
+          30.458
+        ]
+      ],
+      "review_status": "human-verified"
+    }
+  ],
+  "blind_questions": []
+}

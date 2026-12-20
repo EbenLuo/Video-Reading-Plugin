@@ -156,7 +156,7 @@ def parse_subtitle_file(path: Path) -> list[dict[str, Any]]:
                 ]
                 return deduplicate_and_compact_cues(cues)
 
-            # YouTube json3 format: {"events": [{"tStartMs": 120, "dDurationMs": 2000, "segs": [{"utf8": "..."}]}]}
+            # YouTube json3 format: {"events": [{"tStartMs": 120, "dDurationMs": 2000, "segs": [{"utf8": "...", "tOffsetMs": 0}]}]}
             if isinstance(obj.get("events"), list):
                 cues = []
                 for ev in obj["events"]:
@@ -168,7 +168,21 @@ def parse_subtitle_file(path: Path) -> list[dict[str, Any]]:
                         continue
                     st = float(ev.get("tStartMs") or 0) / 1000.0
                     dur = float(ev.get("dDurationMs") or 2000) / 1000.0
-                    cues.append({"start": st, "end": st + dur, "text": txt})
+                    ev_words: list[list[Any]] = []
+                    for s_idx, seg in enumerate(segs):
+                        w_txt = str(seg.get("utf8") or "").replace("\n", " ").strip()
+                        if not w_txt:
+                            continue
+                        w_st = st + float(seg.get("tOffsetMs") or 0.0) / 1000.0
+                        if s_idx + 1 < len(segs) and segs[s_idx + 1].get("tOffsetMs") is not None:
+                            w_et = st + float(segs[s_idx + 1]["tOffsetMs"]) / 1000.0
+                        else:
+                            w_et = st + dur
+                        ev_words.append([round(w_st, 2), round(max(w_st, w_et), 2), w_txt])
+                    item: dict[str, Any] = {"start": st, "end": st + dur, "text": txt}
+                    if len(ev_words) >= 2:
+                        item["words"] = ev_words
+                    cues.append(item)
                 return deduplicate_and_compact_cues(cues)
         except Exception as exc:
             logger.debug("JSON subtitle parse fallback on %s: %s", path.name, exc)
@@ -559,6 +573,51 @@ def choose_adaptive_whisper_model(
     return "base"
 
 
+def ensure_audio_file(
+    target: ResolvedVideoTarget,
+    media_cache_dir: Path,
+    *,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> Path | None:
+    """Ensures a lightweight audio track (`audio.*`) is cached locally for ASR and L3 Pillar 4 audio events."""
+    media_cache_dir.mkdir(parents=True, exist_ok=True)
+    existing_audio = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part") and p.stat().st_size > 0]
+    if existing_audio:
+        return existing_audio[0]
+
+    base_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "format": "bestaudio[abr<=96]/bestaudio/worst",
+        "noplaylist": True,
+        "outtmpl": str(media_cache_dir / "audio.%(ext)s"),
+        "logger": StderrYtdlpLogger(),
+    }
+    opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([target.canonical_url])
+    except Exception as exc:
+        if cookies_from_browser:
+            try:
+                with yt_dlp.YoutubeDL(base_opts) as ydl:
+                    ydl.download([target.canonical_url])
+            except Exception:
+                pass
+        elif target.platform != "bilibili":
+            raise exc
+    downloaded = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part") and p.stat().st_size > 0]
+    if not downloaded and target.platform == "bilibili":
+        from providers import download_bilibili_public_stream
+
+        bili_audio = download_bilibili_public_stream(target, media_cache_dir=media_cache_dir, kind="audio")
+        if bili_audio is not None:
+            downloaded = [bili_audio]
+    return downloaded[0] if downloaded else None
+
+
 def _transcribe_with_local_whisper(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -568,6 +627,7 @@ def _transcribe_with_local_whisper(
     context_hint: str = "",
     cookies_from_browser: str = "",
     cookie_file: str = "",
+    predecoded_audio: Any = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
     """Tier 4: Downloads lightweight audio and transcribes full speech offline via faster-whisper."""
     try:
@@ -576,54 +636,31 @@ def _transcribe_with_local_whisper(
         logger.warning("faster-whisper is not installed; skipping offline ASR fallback.")
         return [], "", ""
 
-    media_cache_dir.mkdir(parents=True, exist_ok=True)
-    existing_audio = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part")]
-    audio_path: Path | None = existing_audio[0] if existing_audio else None
-
-    if audio_path is None or audio_path.stat().st_size == 0:
-        base_opts: dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "noprogress": True,
-            "format": "bestaudio[abr<=96]/bestaudio/worst",
-            "noplaylist": True,
-            "outtmpl": str(media_cache_dir / "audio.%(ext)s"),
-            "logger": StderrYtdlpLogger(),
-        }
-        opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([target.canonical_url])
-        except Exception as exc:
-            if cookies_from_browser:
-                try:
-                    with yt_dlp.YoutubeDL(base_opts) as ydl:
-                        ydl.download([target.canonical_url])
-                except Exception:
-                    pass
-            elif target.platform != "bilibili":
-                raise exc
-        downloaded = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part")]
-        if not downloaded and target.platform == "bilibili":
-            from providers import download_bilibili_public_stream
-
-            bili_audio = download_bilibili_public_stream(target, media_cache_dir=media_cache_dir, kind="audio")
-            if bili_audio is not None:
-                downloaded = [bili_audio]
-        if not downloaded:
+    audio_path: Path | None = None
+    if predecoded_audio is None:
+        audio_path = ensure_audio_file(
+            target,
+            media_cache_dir,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
+        if audio_path is None:
             return [], "", ""
-        audio_path = downloaded[0]
 
     selected_model = choose_adaptive_whisper_model(
         whisper_model, preferred_langs=preferred_langs, duration_sec=duration_sec, title=context_hint
     )
-    logger.info("Running offline faster-whisper (%s) on %s ...", selected_model, audio_path.name)
+    logger.info("Running offline faster-whisper (%s) on %s ...", selected_model, audio_path.name if audio_path else "predecoded_16k")
     audio_input: Any
-    try:
-        audio_input = _decode_audio_to_16k_mono(audio_path)
-    except Exception as dec_exc:
-        logger.warning("Custom PyAV decode fallback to file path (%s)", dec_exc)
-        audio_input = str(audio_path)
+    if predecoded_audio is not None:
+        audio_input = predecoded_audio
+    else:
+        assert audio_path is not None
+        try:
+            audio_input = _decode_audio_to_16k_mono(audio_path)
+        except Exception as dec_exc:
+            logger.warning("Custom PyAV decode fallback to file path (%s)", dec_exc)
+            audio_input = str(audio_path)
 
     import os
 

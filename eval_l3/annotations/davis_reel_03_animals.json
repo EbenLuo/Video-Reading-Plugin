@@ -1,0 +1,137 @@
+{
+  "video_id": "davis_reel_03_animals",
+  "review_status": "human-verified",
+  "visual_queries": [
+    {
+      "id": "davis_reel_03_animals_VQ01",
+      "video_id": "davis_reel_03_animals",
+      "seq": "bear",
+      "query": "brown bear walking over rocks near water",
+      "gold_windows": [
+        [
+          0.0,
+          3.417
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ02",
+      "video_id": "davis_reel_03_animals",
+      "seq": "camel",
+      "query": "一头骆驼在沙地围栏里行走",
+      "gold_windows": [
+        [
+          3.417,
+          7.167
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ03",
+      "video_id": "davis_reel_03_animals",
+      "seq": "cows",
+      "query": "brown cow walking on green grass pasture",
+      "gold_windows": [
+        [
+          7.167,
+          11.5
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ04",
+      "video_id": "davis_reel_03_animals",
+      "seq": "elephant",
+      "query": "一头大象沿着土路缓慢走动",
+      "gold_windows": [
+        [
+          11.5,
+          14.833
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ05",
+      "video_id": "davis_reel_03_animals",
+      "seq": "flamingo",
+      "query": "pink flamingos standing and wading in water",
+      "gold_windows": [
+        [
+          14.833,
+          18.167
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ06",
+      "video_id": "davis_reel_03_animals",
+      "seq": "gold-fish",
+      "query": "鱼缸里游动的橙色金鱼",
+      "gold_windows": [
+        [
+          18.167,
+          21.417
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ07",
+      "video_id": "davis_reel_03_animals",
+      "seq": "horsejump-high",
+      "query": "rider on a horse jumping over a high obstacle",
+      "gold_windows": [
+        [
+          21.417,
+          23.5
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ08",
+      "video_id": "davis_reel_03_animals",
+      "seq": "koala",
+      "query": "一只考拉爬在树枝上",
+      "gold_windows": [
+        [
+          23.5,
+          27.667
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ09",
+      "video_id": "davis_reel_03_animals",
+      "seq": "rhino",
+      "query": "rhinoceros walking across grassy terrain",
+      "gold_windows": [
+        [
+          27.667,
+          31.417
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_03_animals_VQ10",
+      "video_id": "davis_reel_03_animals",
+      "seq": "blackswan",
+      "query": "一只黑天鹅在湖面上优雅游动",
+      "gold_windows": [
+        [
+          31.417,
+          33.5
+        ]
+      ],
+      "review_status": "human-verified"
+    }
+  ],
+  "blind_questions": []
+}

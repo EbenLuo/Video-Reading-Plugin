@@ -318,6 +318,57 @@ def _extract_snippet(text: str, terms: list[str], radius: int = 70) -> str:
     return f"{prefix}{text[lo:hi].strip()}{suffix}"
 
 
+def search_ocr_records(
+    ocr_index: dict[str, Any] | None,
+    keyword: str,
+    max_hits: int = 10,
+    window_pad_sec: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Structured OCR search returning scored time-window records for L3 multi-modal RRF fusion."""
+    idx = ocr_index or {}
+    items: list[dict[str, Any]] = idx.get("items") or []
+    raw_kw = (keyword or "").strip()
+    if not items or not raw_kw:
+        return []
+
+    terms = [t.lower() for t in raw_kw.split() if t.strip()]
+    compact_kw = _compact_norm(raw_kw)
+    scored: list[tuple[int, float, dict[str, Any]]] = []
+
+    for it in items:
+        txt = str(it.get("text") or "").strip()
+        if not txt:
+            continue
+        low = txt.lower()
+        comp = _compact_norm(txt)
+        phrase_hit = (raw_kw.lower() in low) or (len(compact_kw) >= 2 and compact_kw in comp)
+        term_hits = sum(1 for t in terms if (t in low) or (_compact_norm(t) in comp))
+        if not phrase_hit and term_hits == 0:
+            continue
+        score = (100 if phrase_hit else 0) + term_hits * 10
+        ts = float(it.get("timestamp") or 0.0)
+        snippet = _extract_snippet(txt, terms)
+        rec = {
+            "start_sec": max(0.0, ts - window_pad_sec),
+            "end_sec": ts + window_pad_sec,
+            "anchor_t": ts,
+            "score": float(score),
+            "calibrated_conf": min(1.0, score / 120.0),
+            "state_id": str(it.get("state_id") or ""),
+            "index": int(it.get("index") or 0),
+            "path": str(it.get("path") or ""),
+            "evidence": f"OCR #{int(it.get('index') or 0):02d}: {snippet}",
+        }
+        scored.append((score, ts, rec))
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    out: list[dict[str, Any]] = []
+    for rank, (_, _, rec) in enumerate(scored[: max(1, int(max_hits))], start=1):
+        rec["rank"] = rank
+        out.append(rec)
+    return out
+
+
 def search_ocr_index(
     ocr_index: dict[str, Any] | None,
     keyword: str,

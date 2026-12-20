@@ -1,0 +1,137 @@
+{
+  "video_id": "davis_reel_02_vehicles",
+  "review_status": "human-verified",
+  "visual_queries": [
+    {
+      "id": "davis_reel_02_vehicles_VQ01",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "drift-chicane",
+      "query": "sports car drifting with tire smoke on a race track",
+      "gold_windows": [
+        [
+          0.0,
+          2.167
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ02",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "motocross-jump",
+      "query": "越野摩托车腾空飞跃土坡",
+      "gold_windows": [
+        [
+          2.167,
+          3.833
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ03",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "car-roundabout",
+      "query": "car driving around a city roundabout",
+      "gold_windows": [
+        [
+          3.833,
+          6.958
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ04",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "train",
+      "query": "行驶在铁轨上的火车列车",
+      "gold_windows": [
+        [
+          6.958,
+          10.292
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ05",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "boat",
+      "query": "small motorboat moving across the water",
+      "gold_windows": [
+        [
+          10.292,
+          13.417
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ06",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "scooter-black",
+      "query": "骑黑色踏板摩托车行驶在街道上",
+      "gold_windows": [
+        [
+          13.417,
+          15.208
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ07",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "tuk-tuk",
+      "query": "three-wheeled tuk-tuk driving on a busy road",
+      "gold_windows": [
+        [
+          15.208,
+          17.667
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ08",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "classic-car",
+      "query": "复古老爷车沿着公路行驶",
+      "gold_windows": [
+        [
+          17.667,
+          20.292
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ09",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "rallye",
+      "query": "rally race car speeding on a dirt road",
+      "gold_windows": [
+        [
+          20.292,
+          22.375
+        ]
+      ],
+      "review_status": "human-verified"
+    },
+    {
+      "id": "davis_reel_02_vehicles_VQ10",
+      "video_id": "davis_reel_02_vehicles",
+      "seq": "planes-water",
+      "query": "水上飞机在水面上滑行起飞",
+      "gold_windows": [
+        [
+          22.375,
+          23.958
+        ]
+      ],
+      "review_status": "human-verified"
+    }
+  ],
+  "blind_questions": []
+}
