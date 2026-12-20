@@ -218,19 +218,30 @@ def _decode_frames_at_timestamps(video_path: Path, timestamps: list[float]) -> l
             vstream.thread_type = "AUTO"
             time_base = float(vstream.time_base) if vstream.time_base else (1.0 / 1000.0)
 
+            frame_iter = None
+            last_frame = None
+            last_sec = -1.0
             for target_sec in sorted_ts:
-                pts_target = int(target_sec / time_base)
-                container.seek(pts_target, stream=vstream, any_frame=False, backward=True)
-                best_arr: np.ndarray | None = None
-                actual_sec = target_sec
-                for frame in container.decode(vstream):
-                    f_sec = float(frame.pts * time_base) if frame.pts is not None else target_sec
-                    best_arr = frame.to_ndarray(format="rgb24")
-                    actual_sec = f_sec
-                    if f_sec >= target_sec - 0.02:
-                        break
-                if best_arr is not None:
-                    decoded.append((round(actual_sec, 2), best_arr))
+                # Avoid redundant backward seeks & GOP re-decoding when consecutive burst targets are close ahead
+                if frame_iter is None or target_sec < last_sec - 0.02 or (target_sec - last_sec) > 4.0:
+                    pts_target = int(target_sec / time_base)
+                    container.seek(pts_target, stream=vstream, any_frame=False, backward=True)
+                    frame_iter = container.decode(vstream)
+                    last_frame = None
+                    last_sec = -1.0
+                best_frame = last_frame
+                actual_sec = last_sec if last_frame is not None else target_sec
+                if best_frame is None or actual_sec < target_sec - 0.02:
+                    for frame in frame_iter:
+                        f_sec = float(frame.pts * time_base) if frame.pts is not None else target_sec
+                        best_frame = frame
+                        actual_sec = f_sec
+                        last_frame = frame
+                        last_sec = f_sec
+                        if f_sec >= target_sec - 0.02:
+                            break
+                if best_frame is not None:
+                    decoded.append((round(actual_sec, 2), best_frame.to_ndarray(format="rgb24")))
         if decoded:
             return decoded
     except Exception as exc:

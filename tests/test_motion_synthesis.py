@@ -371,6 +371,69 @@ def test_attention_hints_scroll_sampling_and_micro_filter() -> None:
     assert 'zoom_mode="panorama"' in md, md
 
 
+def test_sparse_timelapse_and_fade_in_rejected() -> None:
+    """Sparse time-lapse bursts (>1.25s step or >15s span) and fade-in card transitions must be rejected."""
+    # 1. Sparse @4s over 32s -> rejected immediately with zero disk output when save_unreliable=False
+    sparse_frames = []
+    for i in range(9):
+        canvas = np.full((H, W, 3), 245, dtype=np.uint8)
+        cv2.circle(canvas, (80 + i * 55, 180), 18, (40, 80, 210), -1)
+        sparse_frames.append((round(i * 4.0, 2), canvas))
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        res = build_motion_composite(sparse_frames, tmp_p, save_unreliable=False)
+        assert res is not None and res["reliable"] is False
+        assert any("稀疏" in r for r in res["unreliable_reasons"]), res["unreliable_reasons"]
+        assert res["path"] == "" and list(tmp_p.glob("*.jpg")) == []
+
+    # 2. Card fade-in on frames 0..2 while a slider thumb moves rightward -> rejected (no bogus reversal!)
+    bg_cream = np.full((H, W, 3), (242, 238, 228), dtype=np.uint8)
+    fade_frames = []
+    for i in range(13):
+        card = bg_cream.copy()
+        cv2.rectangle(card, (100, 80), (540, 280), (255, 255, 255), -1)
+        cv2.rectangle(card, (100, 80), (540, 280), (200, 195, 185), 2)
+        cv2.putText(card, "LOW SENSITIVITY PARAM", (130, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (40, 45, 55), 2)
+        cv2.line(card, (140, 195), (500, 195), (210, 210, 210), 6)
+        sx = int(round(320 + 130 * (i / 12.0)))
+        cv2.line(card, (140, 195), (sx, 195), (30, 140, 120), 6)
+        cv2.circle(card, (sx, 195), 11, (30, 140, 120), -1)
+        alpha = min(1.0, (i + 0.5) / 3.0)  # frames 0..2 fade in smoothly
+        blended = np.clip(alpha * card.astype(np.float32) + (1.0 - alpha) * bg_cream.astype(np.float32), 0, 255).astype(np.uint8)
+        fade_frames.append((round(i * 0.25, 2), blended))
+    with tempfile.TemporaryDirectory() as tmp:
+        res_fade = build_motion_composite(fade_frames, Path(tmp), save_unreliable=False)
+        assert res_fade is not None and res_fade["reliable"] is False, f"Fade-in slider should be rejected: {res_fade}"
+        assert any("淡入" in r for r in res_fade["unreliable_reasons"]), res_fade["unreliable_reasons"]
+
+
+def test_highres_proxy_preserves_fullres_output() -> None:
+    """1280x720 clean motion and scrolling must pass the <=480px proxy pre-screen and render at full 1280px."""
+    w_hd, h_hd = 1280, 720
+    hd_motion = []
+    for i in range(11):
+        canvas = np.full((h_hd, w_hd, 3), 245, dtype=np.uint8)
+        cv2.circle(canvas, (180 + i * 90, 360), 34, (40, 70, 200), -1)
+        hd_motion.append((round(i * 0.25, 2), canvas))
+    with tempfile.TemporaryDirectory() as tmp:
+        res = build_motion_composite(hd_motion, Path(tmp), save_unreliable=False)
+        assert res is not None and res["reliable"] is True, res
+        assert res["dominant_direction"] == "向右", res
+        with Image.open(res["path"]) as im:
+            assert im.width == 1280, f"Expected full 1280px output after proxy pass, got {im.width}"
+
+    hd_scroll = [
+        (round(float(i), 2), cv2.resize(_rgb(_ide_frame(scroll_px=60.0 * i, typed_chars=TOTAL_TERMINAL_CHARS)), (w_hd, h_hd), interpolation=cv2.INTER_CUBIC))
+        for i in range(8)
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        pano = stitch_scroll_panorama(hd_scroll, Path(tmp))
+        assert pano is not None, "Expected 1280x720 scroll to pass proxy pre-screen and stitch cleanly"
+        assert pano["viewport_w"] > 650, f"Expected full-res viewport after proxy pass, got {pano}"
+        assert abs(pano["total_scroll_px"] - 840) <= 28, f"Expected ~840px HD scroll, got {pano['total_scroll_px']}"
+        assert pano["mean_corr"] >= 0.90, pano
+
+
 def test_mcp_read_video_segment_zoom_modes() -> None:
     """End-to-end test of read_video_segment(zoom_mode='auto'|'motion'|'panorama'|'frames') on synthetic video."""
     orig_data_dir = video_reader_mcp.DATA_DIR
@@ -464,5 +527,7 @@ if __name__ == "__main__":
     test_multi_subject_crossing_no_identity_swap()
     test_subtitle_popup_rejected_and_no_unreliable_disk_leak()
     test_attention_hints_scroll_sampling_and_micro_filter()
+    test_sparse_timelapse_and_fade_in_rejected()
+    test_highres_proxy_preserves_fullres_output()
     test_mcp_read_video_segment_zoom_modes()
     print("ALL_V1_6_MOTION_SYNTHESIS_TESTS_PASSED")

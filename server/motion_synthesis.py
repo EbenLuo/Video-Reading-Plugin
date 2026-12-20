@@ -525,31 +525,110 @@ def _draw_track_overlay(
         cv2.putText(canvas, f"T{ti}", (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (254, 240, 138), 1, cv2.LINE_AA)
 
 
+def _peek_timestamps_and_width(
+    frames: list[dict[str, Any]] | list[tuple[float, np.ndarray]],
+) -> tuple[list[float], int]:
+    """Quickly extracts sorted timestamps and first-frame width without decoding/resizing all frames."""
+    ts: list[float] = []
+    w0 = 0
+    for item in frames:
+        if isinstance(item, dict):
+            ts.append(float(item.get("timestamp", 0.0)))
+            if w0 == 0:
+                if item.get("rgb") is not None:
+                    w0 = int(np.asarray(item["rgb"]).shape[1])
+                elif item.get("path"):
+                    with Image.open(item["path"]) as im:
+                        w0 = int(im.size[0])
+        else:
+            ts.append(float(item[0]))
+            if w0 == 0:
+                w0 = int(np.asarray(item[1]).shape[1])
+    ts.sort()
+    return ts, w0
+
+
 def build_motion_composite(
     frames: list[dict[str, Any]] | list[tuple[float, np.ndarray]],
     out_dir: Path,
     max_width: int = 1280,
     save_unreliable: bool = True,
+    _gate_only: bool = False,
 ) -> dict[str, Any] | None:
     """Synthesizes a color-coded onion-skin motion composite + trajectory + telemetry from >= 3 burst frames.
 
     Color encodes time: Blue (Start) -> Cyan -> Amber -> Red (End).
     """
+    if len(frames) < 3:
+        return None
+
+    ts_peek, src_w = _peek_timestamps_and_width(frames)
+    dts_peek = [ts_peek[i + 1] - ts_peek[i] for i in range(len(ts_peek) - 1)]
+    med_dt = float(np.median(dts_peek)) if dts_peek else 0.0
+    span_dur = max(0.0, ts_peek[-1] - ts_peek[0])
+    sparse_sampling = (med_dt > 1.25) or (span_dur > 15.0)
+
+    # Fast short-circuit in auto mode for sparse time-lapse queries (e.g. @2 / @4 over 20-30s)
+    if sparse_sampling and not save_unreliable:
+        return {
+            "path": "",
+            "header_h": 0,
+            "start": round(ts_peek[0], 2),
+            "end": round(ts_peek[-1], 2),
+            "duration_sec": round(span_dur, 2),
+            "frame_count": len(ts_peek),
+            "motion_coverage_pct": 0.0,
+            "dominant_direction": "未知",
+            "pacing": "未知",
+            "net_dx": 0.0,
+            "net_dy": 0.0,
+            "path_length": 0.0,
+            "straightness": 1.0,
+            "start_pos": [0.5, 0.5],
+            "end_pos": [0.5, 0.5],
+            "start_loc": "全屏",
+            "end_loc": "全屏",
+            "tracked_points": 0,
+            "reversals": 0,
+            "subject_count": 0,
+            "subjects": [],
+            "reliable": False,
+            "mode": "onion_skin",
+            "unreliable_reasons": [f"时间采样过稀疏（帧间隔 {med_dt:.1f}s / 跨度 {span_dur:.1f}s），不适合连续残影合成"],
+            "median_components": 0.0,
+        }
+
+    # Fast <=480px proxy pre-screen in auto mode: rejects unreliable 720p/1080p bursts in ~25ms instead of ~3.5s
+    if not save_unreliable and not _gate_only and max_width > 640 and src_w > 640:
+        proxy_res = build_motion_composite(
+            frames,
+            out_dir=out_dir,
+            max_width=480,
+            save_unreliable=False,
+            _gate_only=True,
+        )
+        if proxy_res is not None and not proxy_res.get("reliable"):
+            return proxy_res
+
     seq, from_badged = _load_rgb_sequence(frames, max_width=max_width)
     m = len(seq)
     if m < 3:
         return None
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not _gate_only:
+        out_dir.mkdir(parents=True, exist_ok=True)
     ts_list = [pair[0] for pair in seq]
     stack = np.stack([pair[1] for pair in seq], axis=0)  # (M, H, W, 3) uint8
     h, w = stack.shape[1], stack.shape[2]
+    min_comp_area = max(6, int(round(16 * (w / 640.0) ** 2))) if w < 640 else 16
 
     # Clean static background via temporal median (slightly muted so temporal overlays pop)
     bg_f = np.median(stack, axis=0).astype(np.float32)
-    bg_gray = cv2.cvtColor(bg_f.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
-    bg_muted = 0.85 * bg_f + 0.15 * bg_gray[:, :, None]
-    canvas_f = bg_muted.copy()
+    canvas_f: np.ndarray | None = None
+    if not _gate_only:
+        bg_gray = cv2.cvtColor(bg_f.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        bg_muted = 0.85 * bg_f + 0.15 * bg_gray[:, :, None]
+        canvas_f = bg_muted.copy()
 
     # Optional badge mask if loaded from pre-annotated JPEGs
     valid_roi = np.ones((h, w), dtype=bool)
@@ -569,6 +648,7 @@ def build_motion_composite(
     fg_areas: list[float] = []
     comp_counts: list[int] = []
     step_energy: list[float] = []
+    frame_stds: list[float] = []
     union_fg = np.zeros((h, w), dtype=bool)
     start_fg_mask: np.ndarray | None = None
     start_contours: list[np.ndarray] = []
@@ -578,6 +658,7 @@ def build_motion_composite(
         u = k / max(1, m - 1)
         col = np.array(_temporal_color(u), dtype=np.float32)
         cur_f = stack[k].astype(np.float32)
+        frame_stds.append(float(np.std(cv2.cvtColor(stack[k], cv2.COLOR_RGB2GRAY))))
 
         diff_bg = np.max(np.abs(cur_f - bg_f), axis=2)
         if k == 0:
@@ -606,7 +687,7 @@ def build_motion_composite(
         comp_candidates: list[tuple[int, float, float, np.ndarray]] = []
         for lid in range(1, num_lbl):
             area_px = int(stats[lid, cv2.CC_STAT_AREA])
-            if area_px < 16:
+            if area_px < min_comp_area:
                 continue
             # Drop burned-in subtitle lines: wide, short components fully inside the bottom band
             bx, by, bw_c, bh_c = [int(v) for v in stats[lid, :4]]
@@ -629,7 +710,7 @@ def build_motion_composite(
 
         # Paint time-tinted translucent silhouette + crisp 1px contour outline
         # (light tint keeps subject color readable; capped alpha <= 0.72 keeps early frames visible under returns)
-        if fg_bool.any():
+        if canvas_f is not None and fg_bool.any():
             alpha = 0.50 + 0.22 * u
             tinted = 0.35 * col[None, :] + 0.65 * cur_f[fg_bool]
             canvas_f[fg_bool] = (1.0 - alpha) * canvas_f[fg_bool] + alpha * tinted
@@ -645,10 +726,10 @@ def build_motion_composite(
             cv2.drawContours(canvas_u8_tmp, contours, -1, col_int, thickness=max(1, w // 640), lineType=cv2.LINE_AA)
             canvas_f = canvas_u8_tmp.astype(np.float32)
 
-    canvas = np.clip(canvas_f, 0, 255).astype(np.uint8)
+    canvas = np.clip(canvas_f, 0, 255).astype(np.uint8) if canvas_f is not None else np.zeros((1, 1, 3), dtype=np.uint8)
     # If later frames painted back over the starting silhouette (out-and-back / loop), re-stroke the
     # starting blue contour on top so the initial pose remains clearly visible.
-    if start_overlapped and start_contours:
+    if not _gate_only and start_overlapped and start_contours:
         cv2.drawContours(canvas, start_contours, -1, _temporal_color(0.0), thickness=max(1, w // 540), lineType=cv2.LINE_AA)
 
     valid_tracks, fallback_track = _build_subject_tracks(frame_comps, w=w, h=h, m=m)
@@ -690,33 +771,35 @@ def build_motion_composite(
             or grow_steps < max(3, (m - 1) // 2)
             or thick > max(10.0, 0.016 * w)
             or not ink_areas
-            or ink_areas[0] < max(120, int(0.0005 * h * w))
+            or ink_areas[0] < max(60 if w < 640 else 120, int(0.0005 * h * w))
             or top3_frac < 0.25
         ):
             is_drawing = False
     if is_drawing:
-        ink = diff_to_first[-1]
-        first_k = np.full((h, w), m - 1, dtype=np.int32)
-        seen = np.zeros((h, w), dtype=bool)
-        for k in range(1, m):
-            newly = diff_to_first[k] & ~seen
-            first_k[newly] = k
-            seen |= diff_to_first[k]
-        last_f = stack[-1].astype(np.float32)
-        last_gray = cv2.cvtColor(stack[-1], cv2.COLOR_RGB2GRAY).astype(np.float32)
-        canvas_f = 0.55 * last_f + 0.45 * (0.5 * last_gray[:, :, None] + 0.5 * 235.0)
-        lut = np.array([_temporal_color(k / max(1, m - 1)) for k in range(m)], dtype=np.float32)
-        ink_dil = cv2.dilate(ink.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 0
-        fk = cv2.dilate(np.where(ink, first_k, 0).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.int32)
-        canvas_f[ink_dil] = 0.15 * canvas_f[ink_dil] + 0.85 * lut[np.clip(fk[ink_dil], 0, m - 1)]
-        canvas = np.clip(canvas_f, 0, 255).astype(np.uint8)
+        if not _gate_only:
+            ink = diff_to_first[-1]
+            first_k = np.full((h, w), m - 1, dtype=np.int32)
+            seen = np.zeros((h, w), dtype=bool)
+            for k in range(1, m):
+                newly = diff_to_first[k] & ~seen
+                first_k[newly] = k
+                seen |= diff_to_first[k]
+            last_f = stack[-1].astype(np.float32)
+            last_gray = cv2.cvtColor(stack[-1], cv2.COLOR_RGB2GRAY).astype(np.float32)
+            canvas_f = 0.55 * last_f + 0.45 * (0.5 * last_gray[:, :, None] + 0.5 * 235.0)
+            lut = np.array([_temporal_color(k / max(1, m - 1)) for k in range(m)], dtype=np.float32)
+            ink_dil = cv2.dilate(ink.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 0
+            fk = cv2.dilate(np.where(ink, first_k, 0).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.int32)
+            canvas_f[ink_dil] = 0.15 * canvas_f[ink_dil] + 0.85 * lut[np.clip(fk[ink_dil], 0, m - 1)]
+            canvas = np.clip(canvas_f, 0, 255).astype(np.uint8)
         centroids = []  # trajectory/S-E markers are meaningless for drawings
         valid_tracks = []
         primary_track = None
 
     # Sparse optical flow arrows when whole-scene / camera motion dominates or foreground mask is fragmented
+    # (skip completely when save_unreliable=False / _gate_only since these cases are guaranteed reliable=False)
     med_area = float(np.median(fg_areas)) if fg_areas else 0.0
-    use_flow_arrows = (not is_drawing) and ((med_area > 0.30) or (len(centroids) < 2))
+    use_flow_arrows = save_unreliable and (not _gate_only) and (not is_drawing) and ((med_area > 0.30) or (len(centroids) < 2))
     flow_dx_list: list[float] = []
     flow_dy_list: list[float] = []
     if use_flow_arrows:
@@ -757,17 +840,18 @@ def build_motion_composite(
             primary_reversals = t_revs
         s_tag = f"S{idx_t}" if multi_subject else "S"
         e_tag = f"E{idx_t}" if multi_subject else "E"
-        _draw_track_overlay(
-            canvas,
-            t_pts,
-            t_revs,
-            m=m,
-            w=w,
-            h=h,
-            start_tag=s_tag,
-            end_tag=e_tag,
-            draw_turn_tags=not multi_subject,
-        )
+        if not _gate_only:
+            _draw_track_overlay(
+                canvas,
+                t_pts,
+                t_revs,
+                m=m,
+                w=w,
+                h=h,
+                start_tag=s_tag,
+                end_tag=e_tag,
+                draw_turn_tags=not multi_subject,
+            )
         if len(t_pts) >= 2:
             tdx = t_pts[-1][1] - t_pts[0][1]
             tdy = t_pts[-1][2] - t_pts[0][2]
@@ -818,9 +902,18 @@ def build_motion_composite(
     coverage_pct = round(float(np.mean(union_fg)) * 100.0, 1)
 
     # Reliability gate: the onion-skin + telemetry only make sense for coherent moving subject(s) over a
-    # mostly static scene. Camera moves, scene cuts, text editing and multi-region UI changes are flagged.
+    # mostly static scene. Sparse sampling, fade-in/out transitions, camera moves, scene cuts, text editing
+    # and multi-region UI changes are flagged.
     med_comps = float(np.median(comp_counts)) if comp_counts else 0.0
+    mid_std = float(np.median(frame_stds)) if frame_stds else 0.0
+    boundary_fade = (mid_std >= 8.0 and (frame_stds[0] < 0.65 * mid_std or frame_stds[-1] < 0.65 * mid_std)) or (
+        (not is_drawing) and max(fg_areas[0], fg_areas[-1]) >= max(0.10, 5.0 * max(med_area, 0.005))
+    )
     unreliable_reasons: list[str] = []
+    if sparse_sampling:
+        unreliable_reasons.append(f"时间采样过稀疏（帧间隔 {med_dt:.1f}s / 跨度 {span_dur:.1f}s），不适合连续残影合成")
+    if boundary_fade:
+        unreliable_reasons.append("首尾存在淡入/淡出或画面过渡")
     if med_area > 0.30 or coverage_pct > 40.0:
         unreliable_reasons.append("全局/镜头运动或大面积画面变化")
     if med_comps > 4.0:
@@ -830,7 +923,7 @@ def build_motion_composite(
     elif not valid_tracks:
         unreliable_reasons.append("变化更像元素出现/淡入/切换，而非单一物体连续移动")
     reliable = not unreliable_reasons
-    if is_drawing:
+    if is_drawing and not sparse_sampling:
         unreliable_reasons = []
         reliable = True
         direction = "逐步绘制/累积出现"
@@ -838,7 +931,7 @@ def build_motion_composite(
 
     header_h = 0
     saved_path = ""
-    if reliable or save_unreliable:
+    if (not _gate_only) and (reliable or save_unreliable):
         st_lbl = _fmt_subsec_ts(ts_list[0])
         et_lbl = _fmt_subsec_ts(ts_list[-1])
         if is_drawing:
@@ -1055,6 +1148,36 @@ def stitch_scroll_panorama(
     measures exact per-step vertical pixel displacement, and blends newly revealed strips
     with timestamp tick markers on a left gutter. Returns None if frames are not coherent scrolling.
     """
+    if len(frames) < 2:
+        return None
+
+    # Fast <=480px proxy pre-screen for high-res inputs: rejects non-scrolling bursts in ~20ms instead of ~1.8s
+    # while preserving exact full-resolution stitching whenever real scrolling is present.
+    _, src_w = _peek_timestamps_and_width(frames)
+    if max_width > 640 and src_w > 640:
+        p_seq, p_badged = _load_rgb_sequence(frames, max_width=480)
+        if len(p_seq) < 2:
+            return None
+        ph, pw = p_seq[0][1].shape[:2]
+        p_grays = [cv2.cvtColor(pair[1], cv2.COLOR_RGB2GRAY).astype(np.float32) for pair in p_seq]
+        if viewport_bbox is not None:
+            px0 = max(0, int(round(viewport_bbox[0] * pw)))
+            py0 = max(0, int(round(viewport_bbox[1] * ph)))
+            px1 = min(pw, int(round(viewport_bbox[2] * pw)))
+            py1 = min(ph, int(round(viewport_bbox[3] * ph)))
+            if px1 - px0 < 40 or py1 - py0 < 40:
+                px0, py0, px1, py1 = _detect_scroll_viewport(p_grays, from_badged=p_badged)
+        else:
+            px0, py0, px1, py1 = _detect_scroll_viewport(p_grays, from_badged=p_badged)
+        p_crops = [g[py0:py1, px0:px1] for g in p_grays]
+        p_hits = 0
+        for k in range(1, len(p_crops)):
+            dy, dx, corr, gain = _estimate_vertical_shift(p_crops[k - 1], p_crops[k])
+            if abs(dy) >= 2 and abs(dx) <= max(4, int(abs(dy) * 0.30)) and corr >= 0.72 and gain >= 0.14:
+                p_hits += 1
+        if p_hits < min_valid_steps:
+            return None
+
     seq, from_badged = _load_rgb_sequence(frames, max_width=max_width)
     m = len(seq)
     if m < 2:
