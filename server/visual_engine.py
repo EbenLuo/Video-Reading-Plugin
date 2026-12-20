@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import math
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,132 @@ from utils import (
 )
 
 
+_REMOTE_STREAM_URL_CACHE: dict[tuple[str, int, str, str], tuple[float, list[str], dict[str, str]]] = {}
+_REMOTE_STREAM_TTL_SEC = 600.0
+
+
+def _find_cached_video_stream(media_cache_dir: Path, max_height: int = 720) -> Path | None:
+    """Returns an existing non-empty cached video stream for the requested resolution tier, or None."""
+    if not media_cache_dir.exists():
+        return None
+    tier = f"video_{max_height}p"
+    existing = [
+        p
+        for p in media_cache_dir.glob(f"{tier}.*")
+        if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
+    ]
+    if not existing and max_height <= 720:
+        existing = [
+            p
+            for p in media_cache_dir.glob("video.*")
+            if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
+        ]
+    return existing[0] if existing else None
+
+
+def _direct_https_format_selector(max_height: int) -> str:
+    return (
+        f"bestvideo[height<={max_height}][protocol^=https][protocol!*=m3u8][vcodec^=avc][ext=mp4]/"
+        f"best[height<={max_height}][protocol^=https][protocol!*=m3u8][ext=mp4]/"
+        f"bestvideo[height<={max_height}][protocol^=https][protocol!*=m3u8][vcodec!*=av01]/"
+        f"bestvideo[height<={max_height}][protocol^=https][protocol!*=m3u8]/"
+        f"best[height<={max_height}][protocol^=https][protocol!*=m3u8]/"
+        f"bestvideo[height<={max_height}][vcodec!*=av01]/"
+        f"best[height<={max_height}]/"
+        "worst[vcodec!=none]"
+    )
+
+
+def resolve_direct_video_stream_urls(
+    target: ResolvedVideoTarget,
+    max_height: int = 1080,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> tuple[list[str], dict[str, str], str]:
+    """Resolves seekable direct HTTPS video stream URL(s) + HTTP headers WITHOUT downloading the file.
+
+    Used by `extract_precision_frames` for PyAV HTTP-Range seeking so zooming 3 seconds of a
+    2-hour video transfers ~1-3 MB instead of downloading a multi-GB full 1080p file.
+    """
+    cache_key = (target.video_key, int(max_height), cookies_from_browser.strip(), cookie_file.strip())
+    cached = _REMOTE_STREAM_URL_CACHE.get(cache_key)
+    now = time.monotonic()
+    if cached and (now - cached[0]) < _REMOTE_STREAM_TTL_SEC and cached[1]:
+        return list(cached[1]), dict(cached[2]), ""
+
+    has_auth = bool(cookies_from_browser.strip() or cookie_file.strip())
+    # Anonymous Bilibili: fast public DASH playurl API avoids yt-dlp HTTP 412 cleanly
+    if target.platform == "bilibili" and not has_auth:
+        from providers import resolve_bilibili_public_stream_urls
+
+        b_urls, b_hdrs, _ = resolve_bilibili_public_stream_urls(target, kind="video", max_height=max_height)
+        if b_urls:
+            _REMOTE_STREAM_URL_CACHE[cache_key] = (now, list(b_urls), dict(b_hdrs))
+            return b_urls, b_hdrs, ""
+
+    fmt = _direct_https_format_selector(max_height)
+    attempt_profiles: list[tuple[str, dict[str, Any]]] = [("default", {})]
+    if target.platform == "youtube":
+        attempt_profiles.append(
+            ("youtube_android_ios", {"extractor_args": {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}}})
+        )
+
+    last_error = ""
+    for profile_name, extra_opts in attempt_profiles:
+        base_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "skip_download": True,
+            "format": fmt,
+            "noplaylist": True,
+            "socket_timeout": 12,
+            "retries": 1,
+            "logger": StderrYtdlpLogger(),
+            **extra_opts,
+        }
+        opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
+        info: dict[str, Any] | None = None
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target.canonical_url, download=False)
+        except Exception as exc:
+            last_error = f"[{profile_name}] {exc}"
+            if cookies_from_browser:
+                try:
+                    with yt_dlp.YoutubeDL(base_opts) as ydl:
+                        info = ydl.extract_info(target.canonical_url, download=False)
+                except Exception as plain_exc:
+                    last_error = f"[{profile_name}_plain] {plain_exc}"
+        if not info:
+            continue
+
+        stream_url = str(info.get("url") or "").strip()
+        hdrs = dict(info.get("http_headers") or {})
+        if not stream_url and isinstance(info.get("requested_formats"), list):
+            for rf in info["requested_formats"]:
+                if rf.get("vcodec") and rf.get("vcodec") != "none" and rf.get("url"):
+                    stream_url = str(rf["url"]).strip()
+                    hdrs = dict(rf.get("http_headers") or hdrs)
+                    break
+        if stream_url and stream_url.startswith(("http://", "https://")) and ".m3u8" not in stream_url.lower():
+            if target.platform == "bilibili" and "Referer" not in hdrs:
+                hdrs["Referer"] = "https://www.bilibili.com/"
+            _REMOTE_STREAM_URL_CACHE[cache_key] = (now, [stream_url], dict(hdrs))
+            return [stream_url], hdrs, ""
+
+    # Fallback to public Bilibili DASH playurl API if authed yt-dlp hit HTTP 412
+    if target.platform == "bilibili":
+        from providers import resolve_bilibili_public_stream_urls
+
+        b_urls, b_hdrs, _ = resolve_bilibili_public_stream_urls(target, kind="video", max_height=max_height)
+        if b_urls:
+            _REMOTE_STREAM_URL_CACHE[cache_key] = (now, list(b_urls), dict(b_hdrs))
+            return b_urls, b_hdrs, ""
+
+    return [], {}, last_error or "Unable to resolve seekable direct stream URL."
+
+
 def ensure_video_stream(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -38,33 +165,13 @@ def ensure_video_stream(
     Returns (video_path_or_none, error_message_if_failed).
     """
     media_cache_dir.mkdir(parents=True, exist_ok=True)
-    tier = f"video_{max_height}p"
-    existing = [
-        p
-        for p in media_cache_dir.glob(f"{tier}.*")
-        if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
-    ]
-    # Also recognize legacy v1.0 cached `video.*` stream for <= 720p tier so upgrades stay seamless
-    if not existing and max_height <= 720:
-        existing = [
-            p
-            for p in media_cache_dir.glob("video.*")
-            if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
-        ]
-    if existing:
-        return existing[0], ""
+    cached = _find_cached_video_stream(media_cache_dir, max_height=max_height)
+    if cached is not None:
+        return cached, ""
 
+    tier = f"video_{max_height}p"
     # Strictly prefer direct HTTPS streams (avoid m3u8_native HLS which requires external ffmpeg CLI)
-    fmt = (
-        f"bestvideo[height<={max_height}][protocol^=https][protocol!*=m3u8][vcodec^=avc][ext=mp4]/"
-        f"best[height<={max_height}][protocol^=https][protocol!*=m3u8][ext=mp4]/"
-        f"bestvideo[height<={max_height}][protocol^=https][protocol!*=m3u8][vcodec!*=av01]/"
-        f"bestvideo[height<={max_height}][protocol^=https][protocol!*=m3u8]/"
-        f"best[height<={max_height}][protocol^=https][protocol!*=m3u8]/"
-        f"bestvideo[height<={max_height}][vcodec!*=av01]/"
-        f"best[height<={max_height}]/"
-        "worst[vcodec!=none]"
-    )
+    fmt = _direct_https_format_selector(max_height)
 
     attempt_profiles: list[tuple[str, dict[str, Any]]] = [("default", {})]
     if target.platform == "youtube":
@@ -216,18 +323,45 @@ def _decode_frame_at_sec_opencv(cap: cv2.VideoCapture, sec: float) -> np.ndarray
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
-def _decode_frames_at_timestamps(video_path: Path, timestamps: list[float]) -> list[tuple[float, np.ndarray]]:
-    """Decodes RGB frames at sorted timestamps using PyAV (fast seek) with OpenCV fallback."""
+def _decode_frames_at_timestamps(
+    video_source: Path | str,
+    timestamps: list[float],
+    *,
+    http_headers: dict[str, str] | None = None,
+) -> list[tuple[float, np.ndarray]]:
+    """Decodes RGB frames at sorted timestamps using PyAV (supports BOTH local files and
+    HTTP-Range remote URLs without downloading the full video), with local OpenCV fallback."""
     sorted_ts = sorted(set(max(0.0, round(float(t), 2)) for t in timestamps))
     if not sorted_ts:
         return []
 
-    # Try PyAV first (handles VP9/HEVC/H264 cleanly via bundled FFmpeg libs)
+    src_str = str(video_source)
+    is_remote = src_str.startswith(("http://", "https://"))
+
+    # Try PyAV first (handles VP9/HEVC/H264 & HTTP Range seeking natively via bundled FFmpeg libs)
     try:
         import av
 
+        av_opts: dict[str, str] = {}
+        if is_remote:
+            av_opts = {
+                "seekable": "1",
+                "reconnect": "1",
+                "reconnect_streamed": "1",
+                "reconnect_delay_max": "2",
+                "rw_timeout": "15000000",
+            }
+            if http_headers:
+                hdr_lines = "".join(
+                    f"{k}: {v}\r\n"
+                    for k, v in http_headers.items()
+                    if str(k).lower() not in ("range", "accept-encoding")
+                )
+                if hdr_lines:
+                    av_opts["headers"] = hdr_lines
+
         decoded: list[tuple[float, np.ndarray]] = []
-        with av.open(str(video_path)) as container:
+        with av.open(src_str, options=av_opts or None) as container:
             if not container.streams.video:
                 raise RuntimeError("No video stream in container")
             vstream = container.streams.video[0]
@@ -261,11 +395,14 @@ def _decode_frames_at_timestamps(video_path: Path, timestamps: list[float]) -> l
         if decoded:
             return decoded
     except Exception as exc:
-        logger.debug("PyAV frame decode fallback to OpenCV (%s)", exc)
+        logger.debug("PyAV frame decode failed for %s (%s)", "remote_url" if is_remote else src_str, exc)
 
-    # Fallback: OpenCV VideoCapture
+    if is_remote:
+        return []
+
+    # Fallback: OpenCV VideoCapture (local files only)
     results: list[tuple[float, np.ndarray]] = []
-    cap = cv2.VideoCapture(str(video_path))
+    cap = cv2.VideoCapture(src_str)
     try:
         if not cap.isOpened():
             return []
@@ -2009,16 +2146,56 @@ def extract_precision_frames(
     zoom_region: str = "",
     include_raw: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Extracts high-resolution frames (up to 1080p, max 36 frames) at exact or sub-second burst timestamps, with optional spatial crop."""
-    video_path, err = ensure_video_stream(
-        target,
-        media_cache_dir=media_cache_dir,
-        max_height=1080,
-        cookies_from_browser=cookies_from_browser,
-        cookie_file=cookie_file,
-    )
-    if video_path is None:
-        # Fallback to 720p tier if 1080p stream is unavailable
+    """Extracts high-resolution frames (up to 1080p, max 36 frames) at exact or sub-second burst timestamps,
+    with optional spatial crop and zero full-video 1080p re-downloading.
+
+    Resolution strategy:
+    1. Cached local `video_1080p.*` (instant, zero network);
+    2. On-demand remote 1080p HTTP-Range direct seeking via PyAV (~1-3 MB transferred, zero disk bloat);
+    3. Cached local `video_720p.*` (instant offline/fallback without triggering full-video download);
+    4. Last resort only when no local video exists: download `video_720p.*`.
+    """
+    clamped = timestamps[:36]
+    if not clamped:
+        return [], ""
+
+    decoded: list[tuple[float, np.ndarray]] = []
+    source_tier = ""
+    err = ""
+
+    # Tier 1: Already cached local 1080p stream
+    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080)
+    if local_1080 is not None:
+        decoded = _decode_frames_at_timestamps(local_1080, clamped)
+        if decoded:
+            source_tier = "local_1080p"
+
+    # Tier 2: On-demand 1080p HTTP-Range direct seek (never downloads full GB-sized 1080p file!)
+    if not decoded:
+        remote_urls, remote_hdrs, r_err = resolve_direct_video_stream_urls(
+            target,
+            max_height=1080,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
+        for r_url in remote_urls:
+            decoded = _decode_frames_at_timestamps(r_url, clamped, http_headers=remote_hdrs)
+            if decoded:
+                source_tier = "ranged_1080p"
+                break
+        if not decoded and r_err:
+            err = r_err
+
+    # Tier 3: Instant fallback to already cached local 720p stream (no full-file re-download!)
+    if not decoded:
+        local_720 = _find_cached_video_stream(media_cache_dir, max_height=720)
+        if local_720 is not None:
+            decoded = _decode_frames_at_timestamps(local_720, clamped)
+            if decoded:
+                source_tier = "local_720p"
+
+    # Tier 4: Last resort when no local video exists at all — download 720p tier (never multi-GB 1080p)
+    if not decoded:
         video_path, err720 = ensure_video_stream(
             target,
             media_cache_dir=media_cache_dir,
@@ -2027,18 +2204,21 @@ def extract_precision_frames(
             cookie_file=cookie_file,
         )
         if video_path is None:
-            return [], err or err720
+            return [], err720 or err or "Unable to extract precision frames."
+        decoded = _decode_frames_at_timestamps(video_path, clamped)
+        source_tier = "downloaded_720p"
+
+    if not decoded:
+        return [], err or "Failed to decode requested timestamps."
 
     inspect_dir = visual_dir / "inspected"
     inspect_dir.mkdir(parents=True, exist_ok=True)
 
-    clamped = timestamps[:36]
     # Show centiseconds when timestamps are sub-second spaced or collide on integer seconds
     int_secs = [int(t) for t in clamped]
     show_subsec = len(set(int_secs)) < len(int_secs) or any(abs(t - round(t)) >= 0.01 for t in clamped)
     crop_box = parse_zoom_region(zoom_region)
 
-    decoded = _decode_frames_at_timestamps(video_path, clamped)
     results: list[dict[str, Any]] = []
     for idx, (ts, rgb) in enumerate(decoded, start=1):
         lbl = _format_precision_ts_label(ts, show_subsec=show_subsec)
@@ -2062,6 +2242,7 @@ def extract_precision_frames(
             "path": str(fpath.resolve()),
             "deep_link": build_timestamp_url(target, ts),
             "region": zoom_region.strip() if crop_suffix else "",
+            "source_tier": source_tier,
         }
         if include_raw:
             rec["rgb"] = work_rgb

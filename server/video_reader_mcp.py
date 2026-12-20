@@ -869,10 +869,15 @@ def search_in_video(
                     )
                 except OSError:
                     pass
-                ocr_note = f"（已为 {ocr_idx['frame_count']} 张洁净终态帧建立离线 OCR 索引，耗时 {ocr_idx['elapsed_sec']}s，引擎 `{ocr_idx['engine']}`，后续检索毫秒级复用）"
+                reuse_note = (
+                    f"，跨帧复用 {ocr_idx['reused_boxes']} 个静态文本框"
+                    if int(ocr_idx.get("reused_boxes") or 0) > 0
+                    else ""
+                )
+                ocr_note = f"（已为 {ocr_idx['frame_count']} 张关键帧建立离线 OCR 索引，耗时 {ocr_idx['elapsed_sec']}s{reuse_note}，引擎 `{ocr_idx['engine']}`，后续检索毫秒级复用）"
         ocr_hits = search_ocr_index(ocr_idx, keyword=keyword, target=target, max_hits=min(limit, 10))
         if ocr_hits:
-            sections.append(f"## 画面文字命中（OCR 洁净终态页，{len(ocr_hits)} 处）{ocr_note}\n" + "\n".join(ocr_hits))
+            sections.append(f"## 画面文字命中（全关键帧 OCR，{len(ocr_hits)} 处）{ocr_note}\n" + "\n".join(ocr_hits))
 
     # Layer C: Optional combined event filter when both keyword and event_type are supplied
     if (event_type or "").strip():
