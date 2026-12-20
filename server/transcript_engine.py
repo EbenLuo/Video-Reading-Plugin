@@ -52,6 +52,23 @@ def deduplicate_and_compact_cues(raw_cues: list[dict[str, Any]]) -> list[dict[st
         if end < start:
             end = start + 1.5
 
+        # Preserve compact word-level timestamps when text is not rewritten by rolling overlap
+        raw_words = cue.get("words") if isinstance(cue.get("words"), list) else None
+        words_clean: list[list[Any]] | None = None
+        if raw_words:
+            parsed_w: list[list[Any]] = []
+            for w in raw_words:
+                if isinstance(w, (list, tuple)) and len(w) >= 3:
+                    w_txt = str(w[2])
+                    if w_txt.strip():
+                        parsed_w.append([round(float(w[0]), 2), round(float(w[1]), 2), w_txt])
+                elif isinstance(w, dict) and str(w.get("word") or "").strip():
+                    parsed_w.append(
+                        [round(float(w.get("start") or start), 2), round(float(w.get("end") or end), 2), str(w["word"])]
+                    )
+            if parsed_w:
+                words_clean = parsed_w
+
         if cleaned:
             prev = cleaned[-1]
             prev_txt = prev["text"]
@@ -63,6 +80,10 @@ def deduplicate_and_compact_cues(raw_cues: list[dict[str, Any]]) -> list[dict[st
             if txt.startswith(prev_txt) and (start - prev["start"]) < 6.0:
                 prev["text"] = txt
                 prev["end"] = max(prev["end"], end)
+                if words_clean:
+                    prev["words"] = words_clean
+                else:
+                    prev.pop("words", None)
                 continue
             # Previous cue already contains current cue as trailing suffix
             if prev_txt.endswith(txt) and (start - prev["start"]) < 4.0:
@@ -79,11 +100,15 @@ def deduplicate_and_compact_cues(raw_cues: list[dict[str, Any]]) -> list[dict[st
                         trimmed = True
                     else:
                         txt = remainder
+                        words_clean = None  # trimmed rolling caption no longer aligns 1:1
                     break
             if trimmed:
                 continue
 
-        cleaned.append({"start": round(start, 2), "end": round(end, 2), "text": txt})
+        entry: dict[str, Any] = {"start": round(start, 2), "end": round(end, 2), "text": txt}
+        if words_clean:
+            entry["words"] = words_clean
+        cleaned.append(entry)
 
     # Merge ultra-short consecutive fragments (< 35 chars and < 1.2s gap) for readability
     compacted: list[dict[str, Any]] = []
@@ -101,6 +126,10 @@ def deduplicate_and_compact_cues(raw_cues: list[dict[str, Any]]) -> list[dict[st
                 sep = "" if re.search(r"[\u4e00-\u9fff]$", prev["text"]) else " "
                 prev["text"] = f"{prev['text']}{sep}{cue['text']}".strip()
                 prev["end"] = cue["end"]
+                if prev.get("words") and cue.get("words"):
+                    prev["words"] = list(prev["words"]) + list(cue["words"])
+                else:
+                    prev.pop("words", None)
                 continue
         compacted.append(cue)
     return compacted
@@ -408,36 +437,64 @@ def split_long_asr_segment(
     if not clean_txt:
         return []
     span = max(0.0, float(end) - float(start))
-    if span <= max_sec and len(clean_txt) <= max_chars:
-        return [{"start": round(float(start), 2), "end": round(float(end), 2), "text": clean_txt}]
 
-    # Path 1: Accurate word-level timestamps from faster-whisper (word_timestamps=True)
+    # Normalize optional Whisper word-level timestamps into compact [start, end, word] entries
+    norm_words: list[list[Any]] = []
     if words:
-        chunks: list[dict[str, Any]] = []
-        buf_words: list[str] = []
-        buf_start: float | None = None
-        buf_end: float = float(start)
+        cur_t = float(start)
         for w in words:
-            w_txt = str(getattr(w, "word", "") if not isinstance(w, dict) else w.get("word", ""))
+            if isinstance(w, (list, tuple)) and len(w) >= 3:
+                w_txt = str(w[2])
+                w_st, w_et = float(w[0]), float(w[1])
+            elif isinstance(w, dict):
+                w_txt = str(w.get("word", ""))
+                w_st = float(w.get("start", cur_t))
+                w_et = float(w.get("end", w_st + 0.2))
+            else:
+                w_txt = str(getattr(w, "word", ""))
+                w_st = float(getattr(w, "start", cur_t))
+                w_et = float(getattr(w, "end", w_st + 0.2))
             if not w_txt.strip():
                 continue
-            w_st = float(getattr(w, "start", buf_end) if not isinstance(w, dict) else w.get("start", buf_end))
-            w_et = float(getattr(w, "end", w_st + 0.2) if not isinstance(w, dict) else w.get("end", w_st + 0.2))
+            w_et = max(w_st, w_et)
+            cur_t = max(cur_t, w_et)
+            norm_words.append([round(w_st, 2), round(w_et, 2), w_txt])
+
+    if span <= max_sec and len(clean_txt) <= max_chars:
+        item: dict[str, Any] = {"start": round(float(start), 2), "end": round(float(end), 2), "text": clean_txt}
+        if norm_words:
+            item["words"] = norm_words
+        return [item]
+
+    # Path 1: Accurate word-level timestamps from faster-whisper (word_timestamps=True)
+    if norm_words:
+        chunks: list[dict[str, Any]] = []
+        buf_words: list[str] = []
+        buf_entries: list[list[Any]] = []
+        buf_start: float | None = None
+        buf_end: float = float(start)
+        for w_st, w_et, w_txt in norm_words:
             if buf_start is None:
                 buf_start = w_st
             buf_words.append(w_txt)
+            buf_entries.append([w_st, w_et, w_txt])
             buf_end = max(buf_end, w_et)
             joined = "".join(buf_words).strip()
             hit_punct = joined.endswith(("。", "！", "？", "；", "，", ".", "!", "?", ";", ","))
             cur_span = buf_end - buf_start
             if (cur_span >= max_sec or len(joined) >= max_chars) or (hit_punct and cur_span >= 3.5):
-                chunks.append({"start": round(buf_start, 2), "end": round(buf_end, 2), "text": joined})
+                chunks.append(
+                    {"start": round(buf_start, 2), "end": round(buf_end, 2), "text": joined, "words": list(buf_entries)}
+                )
                 buf_words = []
+                buf_entries = []
                 buf_start = None
         if buf_words and buf_start is not None:
             joined = "".join(buf_words).strip()
             if joined:
-                chunks.append({"start": round(buf_start, 2), "end": round(buf_end, 2), "text": joined})
+                chunks.append(
+                    {"start": round(buf_start, 2), "end": round(buf_end, 2), "text": joined, "words": list(buf_entries)}
+                )
         if chunks:
             return chunks
 
@@ -828,6 +885,41 @@ def _find_anchor_match(text: str, lang_dict: dict[str, list[str]]) -> tuple[int,
     return (best_pos, best_phrase) if best_pos >= 0 else None
 
 
+def _resolve_anchor_timestamp(cue: dict[str, Any], txt: str, pos: int, st: float, span: float) -> float:
+    """Resolves anchor timestamp using exact Whisper word-level timestamps when available,
+    falling back to character-proportion interpolation only when word timings are absent."""
+    words = cue.get("words")
+    if isinstance(words, list) and words:
+        parsed: list[tuple[float, float, int]] = []
+        total_w_nws = 0
+        for w in words:
+            if isinstance(w, (list, tuple)) and len(w) >= 3:
+                w_st, w_et, w_txt = float(w[0]), float(w[1]), str(w[2])
+            elif isinstance(w, dict):
+                w_st = float(w.get("start") or st)
+                w_et = float(w.get("end") or w_st)
+                w_txt = str(w.get("word") or "")
+            else:
+                continue
+            nws = len(re.sub(r"\s+", "", w_txt))
+            if nws > 0:
+                parsed.append((w_st, max(w_st, w_et), nws))
+                total_w_nws += nws
+        total_txt_nws = len(re.sub(r"\s+", "", txt))
+        if parsed and total_txt_nws > 0 and abs(total_w_nws - total_txt_nws) <= max(2, int(0.20 * total_txt_nws)):
+            target_nws = len(re.sub(r"\s+", "", txt[:pos]))
+            acc = 0
+            for w_st, w_et, nws in parsed:
+                if acc + nws > target_nws:
+                    inner_ratio = (target_nws - acc) / max(1, nws)
+                    return round(w_st + inner_ratio * (w_et - w_st), 2)
+                acc += nws
+            return round(parsed[-1][0], 2)
+
+    ratio = pos / max(1, len(txt))
+    return round(st + ratio * span, 2)
+
+
 def detect_audio_anchors(
     cues: list[dict[str, Any]],
     total_duration: float = 0.0,
@@ -861,9 +953,7 @@ def detect_audio_anchors(
             if hit is None:
                 continue
             pos, phrase = hit
-            # Character-proportion timestamp interpolation inside the cue
-            ratio = pos / max(1, len(txt))
-            est_t = round(st + ratio * span, 2)
+            est_t = _resolve_anchor_timestamp(cue, txt, pos, st, span)
             anchors.append(
                 {
                     "t": est_t,

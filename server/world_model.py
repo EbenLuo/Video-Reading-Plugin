@@ -13,7 +13,12 @@ from utils import format_timestamp
 
 
 def compute_active_canvas_mask(stack: np.ndarray) -> np.ndarray:
-    """Identifies pixels that vary across the video (excludes static IDE/Blender/Krita toolbars & watermarks)."""
+    """Identifies pixels that vary across the video (excludes static IDE/Blender/Krita toolbars & watermarks).
+
+    Combines a baseline 95-5 percentile range (robust to full-screen intro/outro cards) with a
+    workspace-conditioned transient rescue pass so localized `<5%`-duration popups, error dialogs,
+    or architecture overlays are never permanently masked out of Sobel edge analysis.
+    """
     n = stack.shape[0]
     if n == 0:
         return np.ones((1, 1), dtype=bool)
@@ -21,7 +26,31 @@ def compute_active_canvas_mask(stack: np.ndarray) -> np.ndarray:
     sub = stack[::step]
     p95 = np.percentile(sub, 95, axis=0)
     p05 = np.percentile(sub, 5, axis=0)
-    active = (p95 - p05) >= 16.0
+    base_active = (p95 - p05) >= 16.0
+
+    # Rescue localized transient panels/popups (<5% duration) without letting full-screen
+    # intro/outro/cutaway cards contaminate the static-chrome mask.
+    if n >= 6:
+        med = np.median(sub, axis=0).astype(np.int16)
+        bg = ~base_active
+        if float(np.mean(bg)) >= 0.05:
+            h, w = stack.shape[1], stack.shape[2]
+            bg_med = med[bg]
+            transient_hits = np.zeros((h, w), dtype=np.int32)
+            for st in range(0, n, 256):
+                blk = stack[st : st + 256].astype(np.int16)
+                bg_diff = np.abs(blk[:, bg] - bg_med[None, :])
+                in_workspace = np.mean(bg_diff <= 14, axis=1) >= 0.75
+                if np.any(in_workspace):
+                    ws_blk = blk[in_workspace]
+                    transient_hits += np.sum(np.abs(ws_blk - med[None, :, :]) >= 32, axis=0)
+            min_frames = min(8, max(3, int(n * 0.005)))
+            active = base_active | (transient_hits >= min_frames)
+        else:
+            active = base_active
+    else:
+        active = base_active
+
     if float(np.mean(active)) < 0.015:
         return np.ones(stack.shape[1:], dtype=bool)
     # Dilate by 1px so thin whiteboard/diagram strokes keep their full Sobel neighborhood

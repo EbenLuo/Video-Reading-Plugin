@@ -266,13 +266,29 @@ def _build_subject_tracks(
     w: int,
     h: int,
     m: int,
+    timestamps: list[float] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Associates moving components across frames into up to 3 coherent subject tracks using
-    linear-velocity prediction + appearance color consistency (prevents identity swaps when
-    two subjects cross paths).
+    timestamp-accurate linear-velocity prediction + appearance color consistency (prevents identity
+    swaps when two subjects cross paths or under VFR / irregular burst timestamps).
 
     Returns (coherent_tracks_sorted, longest_fallback_track_or_None).
     """
+    use_ts = bool(timestamps and len(timestamps) == m)
+    if use_ts:
+        diffs = [max(1e-3, float(timestamps[i + 1]) - float(timestamps[i])) for i in range(m - 1)]
+        med_dt = float(np.median(diffs)) if diffs else 1.0
+        if med_dt <= 1e-4:
+            use_ts = False
+            med_dt = 1.0
+    else:
+        med_dt = 1.0
+
+    def _dt(k_prev: int, k_cur: int) -> float:
+        if use_ts and timestamps is not None:
+            return max(1e-3, float(timestamps[k_cur]) - float(timestamps[k_prev]))
+        return float(max(1, k_cur - k_prev))
+
     active: list[list[tuple[int, float, float, float, np.ndarray]]] = []
     finished: list[list[tuple[int, float, float, float, np.ndarray]]] = []
 
@@ -297,14 +313,15 @@ def _build_subject_tracks(
         pairs: list[tuple[float, int, int]] = []
         for ti, tr in enumerate(active):
             lk, lx, ly, la, lrgb = tr[-1]
-            dk = max(1, k - lk)
+            dt_cur = _dt(lk, k)
+            dt_norm = max(0.5, dt_cur / med_dt)
             if len(tr) >= 2:
                 pk, px, py, _, _ = tr[-2]
-                pdk = max(1, lk - pk)
-                vx = (lx - px) / pdk
-                vy = (ly - py) / pdk
-                pred_x = lx + vx * dk
-                pred_y = ly + vy * dk
+                dt_prev = _dt(pk, lk)
+                vx = (lx - px) / dt_prev
+                vy = (ly - py) / dt_prev
+                pred_x = lx + vx * dt_cur
+                pred_y = ly + vy * dt_cur
             else:
                 pred_x, pred_y = lx, ly
 
@@ -314,7 +331,7 @@ def _build_subject_tracks(
                 d_last = math.hypot(cx_n - lx, cy_n - ly)
                 d_pos = min(d_pred, d_last)
                 r_a = max(ca, la) / max(1.0, min(ca, la))
-                if d_pos > 0.28 * dk or r_a > 3.2:
+                if d_pos > 0.28 * dt_norm or r_a > 3.2:
                     continue
                 d_col = float(np.linalg.norm(crgb - lrgb)) / 255.0
                 cost = d_pred * 0.8 + d_last * 0.2 + 0.14 * d_col + 0.04 * (r_a - 1.0)
@@ -353,15 +370,17 @@ def _build_subject_tracks(
             k0, cx0, cy0, a0, _ = tr[i - 1]
             k1, cx1, cy1, a1, _ = tr[i]
             dk = max(1, k1 - k0)
+            dt_step = _dt(k0, k1)
+            dt_norm = max(0.5, dt_step / med_dt)
             step_d = math.hypot(cx1 - cx0, cy1 - cy0)
             path_len += step_d
             if step_d > 0.38:
                 jump_breaks += 1
             else:
-                speeds.append(step_d / dk)
+                speeds.append(step_d / dt_step)
             ratio = max(1.0, a1) / max(1.0, a0)
             d_px = math.hypot((cx1 - cx0) * w, (cy1 - cy0) * h)
-            lim = max(3.0 * math.sqrt(max(a0, a1)), 0.12 * w) * dk
+            lim = max(3.0 * math.sqrt(max(a0, a1)), 0.12 * w) * dt_norm
             n_pairs += 1
             if 0.4 <= ratio <= 2.5 and d_px <= lim and dk <= 3:
                 cont_ok += 1
@@ -669,7 +688,8 @@ def build_motion_composite(
             adj_diff = np.maximum(step_diffs[k - 1], step_diffs[k])
 
         if k > 0:
-            se = float(np.mean(step_diffs[k - 1][valid_roi])) / 255.0
+            dt_k = max(0.05, float(ts_list[k]) - float(ts_list[k - 1]))
+            se = (float(np.mean(step_diffs[k - 1][valid_roi])) / 255.0) / dt_k
             step_energy.append(se)
 
         p96 = float(np.percentile(diff_bg[valid_roi], 96)) if valid_roi.any() else 0.0
@@ -732,7 +752,7 @@ def build_motion_composite(
     if not _gate_only and start_overlapped and start_contours:
         cv2.drawContours(canvas, start_contours, -1, _temporal_color(0.0), thickness=max(1, w // 540), lineType=cv2.LINE_AA)
 
-    valid_tracks, fallback_track = _build_subject_tracks(frame_comps, w=w, h=h, m=m)
+    valid_tracks, fallback_track = _build_subject_tracks(frame_comps, w=w, h=h, m=m, timestamps=ts_list)
     primary_track = valid_tracks[0] if valid_tracks else fallback_track
     centroids: list[tuple[int, float, float]] = primary_track["pts"] if primary_track else []
 
@@ -796,34 +816,106 @@ def build_motion_composite(
         valid_tracks = []
         primary_track = None
 
-    # Sparse optical flow arrows when whole-scene / camera motion dominates or foreground mask is fragmented
-    # (skip completely when save_unreliable=False / _gate_only since these cases are guaranteed reliable=False)
+    # Orthogonal dense optical-flow diagnosis when whole-scene / camera motion dominates or foreground
+    # tracking fails. Decomposes translation, radial zoom divergence, and rotational curl per step so
+    # reciprocating/zoom/rotation motion never cancels to zero — and supplies lightweight camera-motion
+    # telemetry even in auto mode when onion-skinning is omitted.
     med_area = float(np.median(fg_areas)) if fg_areas else 0.0
-    use_flow_arrows = save_unreliable and (not _gate_only) and (not is_drawing) and ((med_area > 0.30) or (len(centroids) < 2))
+    coverage_pct_pre = round(float(np.mean(union_fg)) * 100.0, 1)
+    need_flow_diag = (not is_drawing) and (not sparse_sampling) and (
+        (med_area > 0.30) or (coverage_pct_pre > 40.0) or (save_unreliable and len(centroids) < 2)
+    )
     flow_dx_list: list[float] = []
     flow_dy_list: list[float] = []
-    if use_flow_arrows:
-        g_stack = [cv2.cvtColor(cv2.resize(pair[1], (320, 180), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY) for pair in seq]
+    camera_motion_label = ""
+    if need_flow_diag:
+        # Subsample to at most 9 frames so flow diagnosis stays fast (~10-18ms even on 36-frame bursts)
+        f_idx = np.linspace(0, m - 1, min(m, 9)).round().astype(int).tolist()
+        f_idx = sorted(set(f_idx))
+        g_stack = [
+            cv2.cvtColor(cv2.resize(seq[i][1], (320, 180), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+            for i in f_idx
+        ]
+        ny_g, nx_g = np.mgrid[0:180, 0:320].astype(np.float32)
+        nx_g = (nx_g - 159.5) / 160.0
+        ny_g = (ny_g - 89.5) / 90.0
+        r2 = nx_g * nx_g + ny_g * ny_g + 0.04
+        outer_ring = (nx_g * nx_g + ny_g * ny_g) >= 0.16
+
         acc_fx = np.zeros((180, 320), dtype=np.float32)
         acc_fy = np.zeros((180, 320), dtype=np.float32)
-        for k in range(m - 1):
+        best_fx: np.ndarray | None = None
+        best_fy: np.ndarray | None = None
+        best_p75 = -1.0
+        divs: list[float] = []
+        curls: list[float] = []
+        t_mags: list[float] = []
+        n_pairs_f = max(1, len(g_stack) - 1)
+        for k in range(len(g_stack) - 1):
             flow = cv2.calcOpticalFlowFarneback(g_stack[k], g_stack[k + 1], None, 0.5, 3, 15, 3, 5, 1.2, 0)
-            acc_fx += flow[:, :, 0]
-            acc_fy += flow[:, :, 1]
-            flow_dx_list.append(float(np.median(flow[:, :, 0])) / 320.0)
-            flow_dy_list.append(float(np.median(flow[:, :, 1])) / 180.0)
-        mean_fx = acc_fx / max(1, m - 1)
-        mean_fy = acc_fy / max(1, m - 1)
-        sx, sy = w / 320.0, h / 180.0
-        for gy in range(18, 165, 22):
-            for gx in range(24, 300, 32):
-                fx, fy = float(mean_fx[gy, gx]), float(mean_fy[gy, gx])
-                mag = math.hypot(fx, fy)
-                if mag >= 1.2:
-                    p0 = (int(round(gx * sx)), int(round(gy * sy)))
-                    scale = min(4.0, max(1.8, (m - 1) * 0.45))
-                    p1 = (int(round((gx + fx * scale) * sx)), int(round((gy + fy * scale) * sy)))
-                    _draw_arrow_cv(canvas, p0, p1, (245, 158, 11), thickness=2, tip_px=10.0)
+            fx, fy = flow[:, :, 0], flow[:, :, 1]
+            acc_fx += fx
+            acc_fy += fy
+            tx = float(np.median(fx))
+            ty = float(np.median(fy))
+            flow_dx_list.append(tx / 320.0)
+            flow_dy_list.append(ty / 180.0)
+            t_mags.append(math.hypot(tx, ty))
+
+            rfx = fx - tx
+            rfy = fy - ty
+            div_k = float(np.median(((nx_g * rfx + ny_g * rfy) / r2)[outer_ring]))
+            curl_k = float(np.median(((nx_g * rfy - ny_g * rfx) / r2)[outer_ring]))
+            divs.append(div_k)
+            curls.append(curl_k)
+
+            p75_k = float(np.percentile(np.hypot(fx, fy), 75))
+            if p75_k > best_p75:
+                best_p75 = p75_k
+                best_fx = fx
+                best_fy = fy
+
+        sum_tx = sum(dx * 320.0 for dx in flow_dx_list)
+        sum_ty = sum(dy * 180.0 for dy in flow_dy_list)
+        path_t = sum(t_mags)
+        t_consistency = math.hypot(sum_tx, sum_ty) / max(1e-6, path_t) if path_t > 1e-4 else 0.0
+        mean_t = path_t / n_pairs_f
+        mean_div = float(np.mean(divs)) if divs else 0.0
+        mean_curl = float(np.mean(curls)) if curls else 0.0
+        peak_div = max((abs(d) for d in divs), default=0.0)
+        peak_curl = max((abs(c) for c in curls), default=0.0)
+
+        if abs(mean_div) >= 1.5 and abs(mean_div) >= 0.70 * max(1.0, mean_t):
+            camera_motion_label = "镜头拉近/放大（Zoom In）" if mean_div > 0 else "镜头拉远/缩小（Zoom Out）"
+        elif abs(mean_curl) >= 1.5 and abs(mean_curl) >= 0.70 * max(1.0, mean_t):
+            camera_motion_label = "镜头顺时针旋转/视角转动" if mean_curl > 0 else "镜头逆时针旋转/视角转动"
+        elif path_t >= 3.0:
+            if t_consistency >= 0.55:
+                pan_dir = _direction_label_zh(sum_tx / 320.0, sum_ty / 180.0, t_consistency, path_t / 250.0)
+                camera_motion_label = f"全局平移（画面{pan_dir}）"
+            else:
+                camera_motion_label = "往复摆动/来回晃动"
+        elif max(peak_div, peak_curl) >= 2.2:
+            camera_motion_label = "往复缩放/3D 视口转动"
+        elif best_p75 >= 1.8:
+            camera_motion_label = "复杂大面积/3D 视口变化"
+
+        # Draw optical flow arrows only when explicitly rendering unreliable motion composite (`zoom_mode="motion"`)
+        # Uses coherent net flow when steady, or peak-step flow when motion reverses so arrows never cancel to zero!
+        if save_unreliable and (not _gate_only):
+            steady_flow = (t_consistency >= 0.55 and path_t >= 3.0) or abs(mean_div) >= 1.5 or abs(mean_curl) >= 1.5
+            vis_fx = (acc_fx / n_pairs_f) if steady_flow else (best_fx if best_fx is not None else acc_fx / n_pairs_f)
+            vis_fy = (acc_fy / n_pairs_f) if steady_flow else (best_fy if best_fy is not None else acc_fy / n_pairs_f)
+            sx, sy = w / 320.0, h / 180.0
+            for gy in range(18, 165, 22):
+                for gx in range(24, 300, 32):
+                    fx_v, fy_v = float(vis_fx[gy, gx]), float(vis_fy[gy, gx])
+                    mag = math.hypot(fx_v, fy_v)
+                    if mag >= 1.2:
+                        p0 = (int(round(gx * sx)), int(round(gy * sy)))
+                        scale = min(4.0, max(1.8, n_pairs_f * 0.45)) if steady_flow else 2.6
+                        p1 = (int(round((gx + fx_v * scale) * sx)), int(round((gy + fy_v * scale) * sy)))
+                        _draw_arrow_cv(canvas, p0, p1, (245, 158, 11), thickness=2, tip_px=10.0)
 
     # Draw trajectory overlay(s) for coherent subject track(s) (1..3 subjects)
     centroid_speeds: list[float] = primary_track["speeds"] if primary_track else []
@@ -915,7 +1007,10 @@ def build_motion_composite(
     if boundary_fade:
         unreliable_reasons.append("首尾存在淡入/淡出或画面过渡")
     if med_area > 0.30 or coverage_pct > 40.0:
-        unreliable_reasons.append("全局/镜头运动或大面积画面变化")
+        if camera_motion_label:
+            unreliable_reasons.append(f"全局/镜头运动或大面积画面变化（光流诊断：{camera_motion_label}）")
+        else:
+            unreliable_reasons.append("全局/镜头运动或大面积画面变化")
     if med_comps > 4.0:
         unreliable_reasons.append("多区域碎片化变化（如文字编辑/多面板 UI）")
     if len(centroids) < 3 or not coherent_track:
@@ -971,6 +1066,7 @@ def build_motion_composite(
         "subjects": subjects_meta if multi_subject else [],
         "reliable": reliable,
         "mode": "drawing_order" if is_drawing else "onion_skin",
+        "camera_motion": camera_motion_label,
         "unreliable_reasons": unreliable_reasons,
         "median_components": round(med_comps, 1),
     }
@@ -1283,31 +1379,63 @@ def stitch_scroll_panorama(
         return None
     direction = "down" if down_px >= up_px else "up"
 
-    # Build relative vertical positions for each frame along dominant direction
-    placements: list[tuple[int, int]] = [(0, 0)]  # (frame_idx, y_offset)
-    cur_y = 0
+    # Build relative vertical positions via anchor-relative chaining so skipped blurry frames or
+    # temporary back-scroll jitter NEVER accumulate stale (k-1)->k offsets onto an earlier anchor!
+    raw_step_map: dict[tuple[int, int], tuple[int, float, float]] = {
+        (k - 1, k): (dy, corr, gain) for k, dy, corr, gain in step_shifts
+    }
+    start_k = min((k - 1 for k, _, _, _ in step_shifts), default=0)
+    placements: list[tuple[int, int]] = [(start_k, 0)]  # (frame_idx, doc_y)
+    anchor_k = start_k
+    anchor_y = 0
+    min_cov_y = 0
+    max_cov_y = 0
     valid_steps = 0
     corrs: list[float] = []
     gains: list[float] = []
-    for k, dy, corr, gain in step_shifts:
-        if direction == "down" and dy < 0:
-            step_px = -dy
-            if cur_y + vh + step_px > max_canvas_height:
+    for k in range(start_k + 1, m):
+        if (anchor_k, k) in raw_step_map:
+            dy, corr, gain = raw_step_map[(anchor_k, k)]
+        else:
+            # Direct re-estimation against the actual last anchored frame `anchor_k`
+            dy_est, dx_est, corr_est, gain_est = _estimate_vertical_shift(crops_g[anchor_k], crops_g[k])
+            if not (
+                abs(dy_est) >= 4
+                and abs(dx_est) <= max(4, int(abs(dy_est) * 0.25))
+                and corr_est >= 0.80
+                and gain_est >= 0.20
+            ):
+                continue
+            dy, corr, gain = dy_est, corr_est, gain_est
+
+        # Content moving UP (dy < 0) means scrolling DOWN (+y in document space)
+        new_y = anchor_y - dy
+        if direction == "down":
+            if new_y + vh > max_canvas_height:
                 break
-            cur_y += step_px
-            placements.append((k, cur_y))
-            valid_steps += 1
-            corrs.append(corr)
-            gains.append(gain)
-        elif direction == "up" and dy > 0:
-            step_px = dy
-            if abs(cur_y - step_px) + vh > max_canvas_height:
+            if new_y < min_cov_y - vh:
+                continue
+            anchor_k = k
+            anchor_y = new_y
+            if new_y >= max_cov_y + 4:
+                max_cov_y = new_y
+                placements.append((k, new_y))
+                valid_steps += 1
+                corrs.append(corr)
+                gains.append(gain)
+        else:
+            if abs(new_y) + vh > max_canvas_height:
                 break
-            cur_y -= step_px
-            placements.append((k, cur_y))
-            valid_steps += 1
-            corrs.append(corr)
-            gains.append(gain)
+            if new_y > max_cov_y + vh:
+                continue
+            anchor_k = k
+            anchor_y = new_y
+            if new_y <= min_cov_y - 4:
+                min_cov_y = new_y
+                placements.append((k, new_y))
+                valid_steps += 1
+                corrs.append(corr)
+                gains.append(gain)
 
     if valid_steps < min_valid_steps:
         return None

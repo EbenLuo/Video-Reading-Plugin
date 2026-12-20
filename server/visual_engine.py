@@ -377,13 +377,19 @@ def detect_scroll_step(
     }
 
 
-def _detect_subtitle_band(tiles_seq: list[list[float]]) -> bool:
-    """Detects persistent burned-in subtitles flickering in the bottom-center band (row=3, cols 1..2)."""
+def _detect_subtitle_band(
+    tiles_seq: list[list[float]],
+    small_frames: list[np.ndarray] | None = None,
+) -> bool:
+    """Detects persistent burned-in subtitles flickering in the bottom-center band (row=3, cols 1..2),
+    while rejecting left-aligned IDE bottom terminals and full-width video editor timelines."""
     if len(tiles_seq) < 15:
         return False
     arr = np.asarray(tiles_seq, dtype=np.float32)  # (N, 16)
+    bl = arr[:, 12]
     bc_left = arr[:, 13]
     bc_right = arr[:, 14]
+    br = arr[:, 15]
     bc = 0.5 * (bc_left + bc_right)
     upper_med = np.median(arr[:, :12], axis=1)
 
@@ -392,9 +398,32 @@ def _detect_subtitle_band(tiles_seq: list[list[float]]) -> bool:
     p75_upper = float(np.percentile(upper_med, 75))
     p75_l = float(np.percentile(bc_left, 75))
     p75_r = float(np.percentile(bc_right, 75))
+    p75_bl = float(np.percentile(bl, 75))
+    p75_br = float(np.percentile(br, 75))
     sym_ratio = abs(p75_l - p75_r) / max(1.0, max(p75_l, p75_r))
 
-    return active_frac >= 0.30 and p75_bc >= 10.0 and p75_bc >= 2.2 * max(1.0, p75_upper) and sym_ratio <= 0.55
+    if not (active_frac >= 0.30 and p75_bc >= 10.0 and p75_bc >= 2.2 * max(1.0, p75_upper) and sym_ratio <= 0.55):
+        return False
+
+    # Horizontal center concentration: burned-in subtitles peak in bottom-center (tiles 13..14),
+    # whereas left-aligned IDE terminals keep tile 12 heavily active and full-width timelines light up both corners.
+    corner_avg = 0.5 * (p75_bl + p75_br)
+    if p75_bl > 0.72 * p75_bc or corner_avg > 0.68 * p75_bc:
+        return False
+
+    # Optional vertical strip localization: true subtitles concentrate in the bottom ~20% strip
+    # rather than extending uniformly upward into a tall bottom-half terminal/panel.
+    if small_frames is not None and len(small_frames) >= 15:
+        sf = np.stack(small_frames, axis=0)
+        h, w = sf.shape[1], sf.shape[2]
+        sfc = sf[:, :, w // 4 : (3 * w) // 4].astype(np.float32)
+        rd = np.abs(np.diff(sfc, axis=0)).mean(axis=(0, 2))
+        above_rd = float(np.mean(rd[int(h * 0.60) : int(h * 0.75)]))
+        band_rd = float(np.mean(rd[int(h * 0.78) : int(h * 0.97)]))
+        if band_rd < 1.08 * max(0.2, above_rd):
+            return False
+
+    return True
 
 
 def _compute_tile_metrics(
@@ -561,7 +590,7 @@ def scan_visual_timeline(
             cap.release()
 
     # Auto-detect persistent burned-in subtitle strip and downweight its tiles (only when detected)
-    sub_band = _detect_subtitle_band(tiles_raw)
+    sub_band = _detect_subtitle_band(tiles_raw, small_frames=small_frames)
     if sub_band and len(t_list) > 1:
         weights = np.ones(16, dtype=np.float32)
         weights[13] = 0.25

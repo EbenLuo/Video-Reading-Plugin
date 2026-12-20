@@ -119,6 +119,29 @@ def _resolve_cookie_file(cookie_file: str = "") -> str:
     return explicit if explicit else _load_default_cookie_file()
 
 
+def _load_default_cookies_from_browser() -> str:
+    """Reads optional persistent cookies_from_browser name from `${PLUGIN_DATA}/config.json`."""
+    cfg_path = get_data_dir() / "config.json"
+    if not cfg_path.exists():
+        return ""
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return str(cfg.get("cookies_from_browser") or "").strip()
+    except Exception:
+        return ""
+
+
+def _resolve_cookies_from_browser(cookies_from_browser: str = "", session: dict[str, Any] | None = None) -> str:
+    explicit = (cookies_from_browser or "").strip()
+    if explicit:
+        return explicit
+    if session:
+        sess_val = str(session.get("cookies_from_browser") or "").strip()
+        if sess_val:
+            return sess_val
+    return _load_default_cookies_from_browser()
+
+
 def _format_metadata_access_error(action_title: str, target: Any, exc: Exception) -> str:
     """Formats platform auth/anti-bot or network errors into crisp actionable Markdown instead of crashing MCP."""
     err_str = str(exc)
@@ -224,10 +247,11 @@ def get_video_overview(
     """
     target = resolve_video_target(url_or_id, part=part)
     effective_cookie_file = _resolve_cookie_file(cookie_file)
+    effective_browser = _resolve_cookies_from_browser(cookies_from_browser)
     try:
         meta = fetch_video_metadata(
             target,
-            cookies_from_browser=cookies_from_browser,
+            cookies_from_browser=effective_browser,
             cookie_file=effective_cookie_file,
         )
     except Exception as exc:
@@ -310,6 +334,7 @@ def prepare_full_video(
     """
     target = resolve_video_target(url_or_id, part=part)
     effective_cookie_file = _resolve_cookie_file(cookie_file)
+    effective_browser = _resolve_cookies_from_browser(cookies_from_browser)
     sdir = _session_dir(target.video_key)
     session_file = sdir / "session.json"
 
@@ -357,7 +382,7 @@ def prepare_full_video(
             try:
                 meta = fetch_video_metadata(
                     target,
-                    cookies_from_browser=cookies_from_browser,
+                    cookies_from_browser=effective_browser,
                     cookie_file=effective_cookie_file,
                 )
             except Exception as meta_exc:
@@ -374,7 +399,7 @@ def prepare_full_video(
                 preferred_langs=preferred_langs,
                 enable_asr_fallback=enable_asr_fallback,
                 whisper_model=whisper_model,
-                cookies_from_browser=cookies_from_browser,
+                cookies_from_browser=effective_browser,
                 cookie_file=effective_cookie_file,
             )
             # Never clobber good cached transcript with empty data if live refresh hit a rate/bot gate
@@ -405,7 +430,7 @@ def prepare_full_video(
                 total_duration=total_dur_sec,
                 chapters=meta.get("chapters") or [],
                 max_keyframes=max(6, min(int(max_keyframes), 90)),
-                cookies_from_browser=cookies_from_browser,
+                cookies_from_browser=effective_browser,
                 cookie_file=effective_cookie_file,
                 audio_anchors=audio_anchors,
             )
@@ -481,6 +506,8 @@ def prepare_full_video(
         }
         if existing_cached and existing_cached.get("verified_snippets"):
             session["verified_snippets"] = existing_cached["verified_snippets"]
+        if effective_browser:
+            session["cookies_from_browser"] = effective_browser
         session_file.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
 
     meta = session["metadata"]
@@ -566,6 +593,8 @@ def read_video_segment(
     zoom_region: str = "",
     zoom_mode: str = "auto",
     layout: str = "interleaved",
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
 ) -> str:
     """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧、运动残影图与滚动全景拼接图。
 
@@ -581,6 +610,8 @@ def read_video_segment(
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
         zoom_mode: 连拍视觉合成模式，默认 `"auto"`（自动识别滚动并拼接全景图，或对 >=3 帧连续动作合成蓝→青→黄→红时间色带运动残影轨迹图）；可选 `"motion"`（强制合成运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
+        cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
+        cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
     """
     session = _load_cached_session(video_key.strip())
     if not session:
@@ -611,7 +642,8 @@ def read_video_segment(
                 media_cache_dir=sdir / "media",
                 visual_dir=sdir / "visuals",
                 timestamps=ts_list,
-                cookie_file=_resolve_cookie_file(""),
+                cookies_from_browser=_resolve_cookies_from_browser(cookies_from_browser, session=session),
+                cookie_file=_resolve_cookie_file(cookie_file),
                 zoom_region=zoom_region,
                 include_raw=need_synth,
             )

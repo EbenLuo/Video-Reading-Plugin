@@ -46,8 +46,64 @@ def _get_rapid_ocr() -> Any:
     return _RAPID_OCR_SINGLETON
 
 
+_SYNTHETIC_BADGE_LINE_RE = re.compile(r"^\s*#\d{1,3}\s*\[\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*\]\s*$")
+_SYNTHETIC_BADGE_PREFIX_RE = re.compile(r"^\s*#\d{1,3}\s*\[\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*\]\s*")
+
+
+def _detect_synthetic_badge_rect(img: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Detects the tight bounding box of the plugin's synthetic top-left `#01 [00:02]` badge
+    (dark navy fill `(15,23,42)` + bright sky-blue outline `(56,189,248)` anchored at `(10,10)`).
+
+    Returns `(x0, y0, x1, y1)` tightly enclosing ONLY the badge pill, or `None` if no synthetic
+    badge is present — avoiding blind erasure of IDE tabs, URL bars, or slide titles.
+    """
+    h, w = img.shape[:2]
+    if h < 40 or w < 80:
+        return None
+    max_h = min(h, max(64, int(h * 0.12)))
+    max_w = min(w, max(240, int(w * 0.28)))
+    roi = img[:max_h, :max_w]
+
+    # OpenCV BGR for sky-blue outline RGB (56, 189, 248) -> BGR (248, 189, 56), tolerant to JPEG compression
+    b = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    r = roi[:, :, 2].astype(np.int16)
+    cyan = (b >= 170) & (g >= 135) & (r <= 125) & ((b - r) >= 80)
+
+    # Confirm an outline anchored near (10, 10) on both top (y in 8..14) and left (x in 8..14)
+    top_band = cyan[8:min(15, max_h), 10:max_w]
+    left_band = cyan[10:max_h, 8:min(15, max_w)]
+    if int(np.count_nonzero(top_band)) < 16 or int(np.count_nonzero(left_band)) < 10:
+        return None
+
+    # Find connected component of the badge outline touching the (8..15, 8..15) anchor zone
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(cyan.astype(np.uint8), connectivity=8)
+    best_box: tuple[int, int, int, int] | None = None
+    best_area = 0
+    for lid in range(1, num_lbl):
+        bx = int(stats[lid, cv2.CC_STAT_LEFT])
+        by = int(stats[lid, cv2.CC_STAT_TOP])
+        bw = int(stats[lid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lid, cv2.CC_STAT_AREA])
+        if bx <= 14 and by <= 14 and bw >= 50 and bh >= 16 and area > best_area:
+            # Verify dark navy badge interior so an unrelated cyan UI icon isn't masked
+            ix0, iy0 = min(max_w - 1, bx + 4), min(max_h - 1, by + 4)
+            ix1, iy1 = max(ix0 + 1, min(max_w, bx + bw - 4)), max(iy0 + 1, min(max_h, by + bh - 4))
+            interior = roi[iy0:iy1, ix0:ix1]
+            if interior.size > 0 and float(np.median(interior)) < 95.0:
+                best_area = area
+                best_box = (max(0, bx - 2), max(0, by - 2), min(w, bx + bw + 3), min(h, by + bh + 3))
+    return best_box
+
+
+def _strip_synthetic_badge_text(text: str) -> str:
+    """Belt-and-suspenders filter removing any leaked `#01 [00:02]` badge tokens from OCR text."""
+    return _SYNTHETIC_BADGE_PREFIX_RE.sub("", text or "").strip()
+
+
 def _load_image_without_badge(img_path: str) -> np.ndarray | None:
-    """Loads a keyframe image and masks out the synthetic top-left `#01 [00:02]` badge."""
+    """Loads a keyframe image and tightly masks ONLY the synthetic `#01 [00:02]` badge pill when present."""
     p = Path(img_path)
     if not p.is_file():
         return None
@@ -59,11 +115,14 @@ def _load_image_without_badge(img_path: str) -> np.ndarray | None:
         img = cv2.imread(str(p))
     if img is None or img.size == 0:
         return None
-    h, w = img.shape[:2]
-    bh = min(h - 1, max(38, int(h * 0.08)))
-    bw = min(w - 1, max(190, int(w * 0.25)))
-    fill_val = img[bh, bw].copy()
-    img[:bh, :bw] = fill_val
+    rect = _detect_synthetic_badge_rect(img)
+    if rect is not None:
+        x0, y0, x1, y1 = rect
+        h, w = img.shape[:2]
+        sample_y = min(h - 1, y1)
+        sample_x = min(w - 1, x1)
+        fill_val = img[sample_y, sample_x].copy()
+        img[y0:y1, x0:x1] = fill_val
     return img
 
 
@@ -110,7 +169,25 @@ foreach ($p in $paths) {
         ps_file = tmp_p / "win_ocr.ps1"
         lst_file = tmp_p / "paths.txt"
         ps_file.write_text(ps_script, encoding="utf-8")
-        lst_file.write_text("\n".join(paths), encoding="utf-8")
+
+        # Pass tightly badge-masked temp copies so Windows OCR matches RapidOCR behavior cleanly
+        masked_to_orig: dict[str, str] = {}
+        eval_paths: list[str] = []
+        for i, orig in enumerate(paths):
+            masked_img = _load_image_without_badge(orig)
+            if masked_img is not None:
+                mpath = tmp_p / f"masked_{i:03d}.png"
+                ok, buf = cv2.imencode(".png", masked_img)
+                if ok:
+                    mpath.write_bytes(buf.tobytes())
+                    m_str = str(mpath)
+                    masked_to_orig[m_str] = orig
+                    eval_paths.append(m_str)
+                    continue
+            masked_to_orig[orig] = orig
+            eval_paths.append(orig)
+
+        lst_file.write_text("\n".join(eval_paths), encoding="utf-8")
         try:
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_file), str(lst_file)],
@@ -118,7 +195,7 @@ foreach ($p in $paths) {
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=45,
+                timeout=60,
             )
             if proc.returncode == 0:
                 for ln in proc.stdout.splitlines():
@@ -126,9 +203,13 @@ foreach ($p in $paths) {
                         p_str, txt = ln[9:].split("\t", 1)
                         # Collapse spaces inserted between adjacent CJK characters by zh-Hans WinRT OCR
                         clean = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", txt).strip()
-                        out[p_str] = clean
+                        clean = _strip_synthetic_badge_text(clean)
+                        orig_key = masked_to_orig.get(p_str, p_str)
+                        out[orig_key] = clean
+            else:
+                logger.warning("Windows native OCR returned non-zero (%s): %s", proc.returncode, (proc.stderr or "")[:200])
         except Exception as exc:
-            logger.debug("Windows native OCR fallback skipped: %s", exc)
+            logger.warning("Windows native OCR fallback failed/timed out: %s", exc)
     return out
 
 
@@ -170,7 +251,14 @@ def build_clean_deck_ocr_index(session: dict[str, Any], max_frames: int = 30) ->
             except Exception as exc:
                 logger.debug("RapidOCR failed on %s: %s", kf.get("path"), exc)
                 res = None
-            lines = [str(r[1]).strip() for r in (res or []) if len(r) >= 3 and float(r[2]) >= 0.45 and str(r[1]).strip()]
+            lines = [
+                str(r[1]).strip()
+                for r in (res or [])
+                if len(r) >= 3
+                and float(r[2]) >= 0.45
+                and str(r[1]).strip()
+                and not _SYNTHETIC_BADGE_LINE_RE.match(str(r[1]).strip())
+            ]
             text = " | ".join(lines)
             items.append(
                 {
