@@ -338,41 +338,72 @@ def resolve_bilibili_public_stream_urls(
     target: ResolvedVideoTarget,
     kind: str = "video",
     max_height: int = 720,
+    *,
+    timeout: float = 20.0,
+    min_height: int = 0,
 ) -> tuple[list[str], dict[str, str], str]:
     """Resolves Bilibili public DASH CDN URLs + headers via playurl API (without downloading the stream).
 
     Returns `(candidate_urls, cdn_headers, default_filename)`.
     """
-    if target.platform != "bilibili" or not target.video_id.startswith("BV"):
+    vid = (target.video_id or "").strip()
+    is_bv = vid.startswith("BV")
+    is_av = vid.lower().startswith("av") and vid[2:].isdigit()
+    if target.platform != "bilibili" or not (is_bv or is_av):
         return [], {}, ""
     headers = {
         **DEFAULT_HEADERS,
         "Referer": "https://www.bilibili.com/",
     }
+    req_timeout = max(1.5, float(timeout))
     try:
-        with httpx.Client(headers=headers, follow_redirects=True, timeout=20.0) as client:
-            client.get("https://www.bilibili.com/")
-            v_resp = client.get(
-                "https://api.bilibili.com/x/web-interface/view",
-                params={"bvid": target.video_id},
-            ).json()
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=req_timeout) as client:
+            if req_timeout > 4.0:
+                try:
+                    client.get("https://www.bilibili.com/")
+                except Exception:
+                    pass  # Warmup cookie failure must not abort API lookup
+
+            view_params = {"bvid": vid} if is_bv else {"aid": vid[2:]}
+            v_http = client.get("https://api.bilibili.com/x/web-interface/view", params=view_params)
+            if v_http.status_code == 412 and req_timeout >= 8.0:
+                time.sleep(0.6)
+                v_http = client.get("https://api.bilibili.com/x/web-interface/view", params=view_params)
+            if v_http.status_code != 200:
+                return [], {}, ""
+            v_resp = v_http.json()
             if v_resp.get("code") != 0 or not v_resp.get("data"):
                 return [], {}, ""
             vdata = v_resp["data"]
+            resolved_bvid = str(vdata.get("bvid") or (vid if is_bv else ""))
             pages = vdata.get("pages") or []
-            cid = vdata.get("cid")
-            for p in pages:
-                if int(p.get("page") or 1) == target.part:
-                    cid = p.get("cid")
-                    break
+            cid = None
+            if pages:
+                for p in pages:
+                    if int(p.get("page") or 1) == int(target.part or 1):
+                        cid = p.get("cid")
+                        break
+                if cid is None:
+                    if int(target.part or 1) == 1:
+                        cid = vdata.get("cid")
+                    else:
+                        logger.warning("Bilibili part P%s not found in %s (%d pages)", target.part, vid, len(pages))
+                        return [], {}, ""
+            else:
+                cid = vdata.get("cid")
             if not cid:
                 return [], {}, ""
 
             qn = 80 if max_height >= 1080 else 64
-            p_resp = client.get(
-                "https://api.bilibili.com/x/player/playurl",
-                params={"bvid": target.video_id, "cid": cid, "qn": qn, "fnval": 16},
-            ).json()
+            play_params: dict[str, Any] = {"cid": cid, "qn": qn, "fnval": 16}
+            if resolved_bvid:
+                play_params["bvid"] = resolved_bvid
+            else:
+                play_params["avid"] = vid[2:]
+            p_http = client.get("https://api.bilibili.com/x/player/playurl", params=play_params)
+            if p_http.status_code != 200:
+                return [], {}, ""
+            p_resp = p_http.json()
             if p_resp.get("code") != 0:
                 return [], {}, ""
             dash = (p_resp.get("data") or {}).get("dash") or {}
@@ -395,7 +426,10 @@ def resolve_bilibili_public_stream_urls(
                 pool = avc_fit or fit
                 pool.sort(key=lambda v: (int(v.get("height") or 0), int(v.get("bandwidth") or 0)), reverse=True)
                 chosen = pool[0]
-                fname = f"video_{max_height}p.m4s"
+                actual_h = int(chosen.get("height") or 0)
+                if min_height > 0 and actual_h > 0 and actual_h < min_height:
+                    return [], {}, ""
+                fname = f"video_{actual_h or max_height}p.m4s"
 
             for key in ("baseUrl", "base_url"):
                 if chosen.get(key):

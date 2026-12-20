@@ -2,7 +2,7 @@
   "name": "video-reading-plugin",
   "displayName": "Video Reading & Knowledge Synthesis",
   "description": "面向屏幕/技术教学视频的深度理解引擎（v2.0）：支持 YouTube/Bilibili 检索与多P解析、全量字幕与词级时间戳 Whisper 转写、自适应时长关键帧与分层时空索引、按需 PyAV HTTP-Range 1080p 定点抽帧与原生 MP4 短视频切片直通、全关键帧布局感知 RapidOCR（ONNX 提速+框复用+形近模糊容错）+ 本地多语种 SigLIP2 ONNX 视觉语义搜图、全分辨率 RGB/HSV 结构化区域代码/UI 文本 Diff 与光标点击定位、屏幕世界模型与受限代码沙箱验证闭环。",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": {
     "name": "EbenLuo",
     "url": "https://github.com/EbenLuo"

@@ -13,6 +13,7 @@ Solves the 2D screen-tutorial blindspots exposed by the dynamic-vision audit:
 from __future__ import annotations
 
 import difflib
+import hashlib
 import math
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,21 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from ocr_index import _get_rapid_ocr, _norm_bbox_to_loc_zh, _poly_to_bbox
+from ocr_index import _get_rapid_ocr, _load_image_without_badge, _norm_bbox_to_loc_zh, _poly_to_bbox
 from visual_engine import _load_badge_font, _sanitize_badge_ascii
+
+
+def _is_subtitle_band(x0: int, y0: int, x1: int, y1: int, w: int, h: int) -> bool:
+    """Identifies typical burned-in hard-subtitle bars near the bottom center of a video frame."""
+    bw = x1 - x0
+    bh = y1 - y0
+    cx = 0.5 * (x0 + x1)
+    return (
+        y0 >= int(h * 0.78)
+        and bh <= int(h * 0.16)
+        and bw >= int(w * 0.14)
+        and (0.20 * w) <= cx <= (0.80 * w)
+    )
 
 
 def _merge_boxes(
@@ -88,13 +102,18 @@ def detect_highres_changes(
     diff_gray = np.abs(gray_b - gray_a).astype(np.uint8)
 
     # HSV saturation/hue chromatic shift for subtle syntax/selection highlights
+    # Gate strictly by luminance floor (V >= 35) and RGB delta (>= 18) so dark H.264 chroma noise cannot explode!
     hsv_a = cv2.cvtColor(rgb_a, cv2.COLOR_RGB2HSV).astype(np.int16)
     hsv_b = cv2.cvtColor(rgb_b, cv2.COLOR_RGB2HSV).astype(np.int16)
     sat_diff = np.abs(hsv_b[:, :, 1] - hsv_a[:, :, 1])
     hue_raw = np.abs(hsv_b[:, :, 0] - hsv_a[:, :, 0])
     hue_diff = np.minimum(hue_raw, 180 - hue_raw)
     vivid = (hsv_a[:, :, 1] >= 45) | (hsv_b[:, :, 1] >= 45)
-    chroma_mask = (sat_diff >= 32) | (vivid & (hue_diff >= 18) & (diff_rgb >= 18))
+    lit = (hsv_a[:, :, 2] >= 35) | (hsv_b[:, :, 2] >= 35)
+    chroma_mask = (
+        ((sat_diff >= 32) & (diff_rgb >= 18) & lit)
+        | (vivid & (hue_diff >= 18) & (diff_rgb >= 18) & lit)
+    )
 
     changed_mask = ((diff_rgb >= 24) | chroma_mask).astype(np.uint8) * 255
     changed_frac = float(np.mean(changed_mask > 0))
@@ -115,19 +134,21 @@ def detect_highres_changes(
         bw = int(stats[lid, cv2.CC_STAT_WIDTH])
         bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
         area = int(stats[lid, cv2.CC_STAT_AREA])
-        # Keep micro-changes down to 12px (catches single `-` -> `+`, dot, or tiny checkbox!)
-        if area < 12 or (bw < 3 and bh < 3):
+        # Keep micro-changes down to 12px (catches `-` -> `+`, dot, checkbox) + crisp 1px horizontal strokes (`>= 8px`)
+        is_crisp_stroke = bw >= 8 and area >= 8 and int(np.max(diff_rgb[by : by + bh, bx : bx + bw])) >= 40
+        if (area < 12 or (bw < 3 and bh < 3)) and not is_crisp_stroke:
             continue
         raw_boxes.append((bx, by, bx + bw, by + bh, area))
-        if 20 <= area <= 1800 and 5 <= bw <= 48 and 5 <= bh <= 52:
+        if 36 <= area <= 1800 and 5 <= bw <= 48 and 5 <= bh <= 52:
             aspect = bw / max(1.0, float(bh))
             if 0.35 <= aspect <= 2.4:
                 small_sprites.append((bx, by, bx + bw, by + bh, area))
 
     # Detect cursor/pointer displacement when screen is otherwise static and two compact sprites match
     cursor_move: dict[str, Any] | None = None
-    if (not is_full_cut) and changed_frac < 0.12 and len(small_sprites) >= 2:
-        # Pick the two most compact sprites whose sizes are comparable (old cursor pos & new cursor pos)
+    cursor_matched_boxes: set[tuple[int, int, int, int]] = set()
+    if (not is_full_cut) and changed_frac < 0.12 and 2 <= len(small_sprites) <= 8:
+        small_sprites.sort(key=lambda b: b[4], reverse=True)
         for i in range(min(len(small_sprites), 6)):
             ax0, ay0, ax1, ay1, aa = small_sprites[i]
             for j in range(i + 1, min(len(small_sprites), 6)):
@@ -148,6 +169,8 @@ def detect_highres_changes(
                         from_box, to_box = (bx0, by0, bx1, by1), (ax0, ay0, ax1, ay1)
                     else:
                         continue
+                    cursor_matched_boxes.add(from_box)
+                    cursor_matched_boxes.add(to_box)
                     fx, fy = round(0.5 * (from_box[0] + from_box[2]) / w, 3), round(0.5 * (from_box[1] + from_box[3]) / h, 3)
                     tx, ty = round(0.5 * (to_box[0] + to_box[2]) / w, 3), round(0.5 * (to_box[1] + to_box[3]) / h, 3)
                     cursor_move = {
@@ -161,39 +184,56 @@ def detect_highres_changes(
             if cursor_move:
                 break
 
+    # Exclude matched pointer-sprite boxes so pure cursor movement doesn't trigger bogus OCR boxes
+    filtered_boxes = [
+        (x0, y0, x1, y1)
+        for x0, y0, x1, y1, _ in raw_boxes
+        if (x0, y0, x1, y1) not in cursor_matched_boxes
+    ]
     merged = _merge_boxes(
-        [(x0, y0, x1, y1) for x0, y0, x1, y1, _ in raw_boxes],
+        filtered_boxes,
         pad_x=max(24, int(w * 0.03)),
         pad_y=max(10, int(h * 0.018)),
         w=w,
         h=h,
     )
 
-    regions: list[dict[str, Any]] = []
-    for x0, y0, x1, y1 in merged[: max(1, int(max_regions))]:
+    scored_regions: list[tuple[int, float, dict[str, Any]]] = []
+    for x0, y0, x1, y1 in merged:
         sub_mask = changed_mask[y0:y1, x0:x1] > 0
         if not np.any(sub_mask):
             continue
+        changed_px = int(np.count_nonzero(sub_mask))
         mean_rgb_d = float(np.mean(diff_rgb[y0:y1, x0:x1][sub_mask]))
         mean_gray_d = float(np.mean(diff_gray[y0:y1, x0:x1][sub_mask]))
         chroma_frac = float(np.mean(chroma_mask[y0:y1, x0:x1][sub_mask]))
+        is_sub = (not is_full_cut) and _is_subtitle_band(x0, y0, x1, y1, w, h)
         # Isoluminant color flip or highlight bar: strong RGB/chroma shift while luminance barely changed
         is_color_hl = (chroma_frac >= 0.45 and mean_gray_d <= 0.45 * max(1.0, mean_rgb_d)) or (
             chroma_frac >= 0.65 and mean_gray_d < 16.0
         )
-        kind = "color_highlight" if is_color_hl else "text_or_ui_edit"
+        kind = "subtitle_change" if is_sub else ("color_highlight" if is_color_hl else "text_or_ui_edit")
         norm_bb = [round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)]
-        regions.append(
-            {
-                "kind": kind,
-                "bbox_px": [x0, y0, x1, y1],
-                "bbox_norm": norm_bb,
-                "loc": _norm_bbox_to_loc_zh(norm_bb),
-                "changed_px": int(np.count_nonzero(sub_mask)),
-                "mean_rgb_diff": round(mean_rgb_d, 1),
-                "mean_gray_diff": round(mean_gray_d, 1),
-            }
+        impact = float(changed_px) * max(1.0, mean_rgb_d)
+        scored_regions.append(
+            (
+                1 if is_sub else 0,
+                -impact,
+                {
+                    "kind": kind,
+                    "bbox_px": [x0, y0, x1, y1],
+                    "bbox_norm": norm_bb,
+                    "loc": _norm_bbox_to_loc_zh(norm_bb),
+                    "changed_px": changed_px,
+                    "mean_rgb_diff": round(mean_rgb_d, 1),
+                    "mean_gray_diff": round(mean_gray_d, 1),
+                },
+            )
         )
+
+    # Rank by visual impact descending (with subtitle strips deprioritized to the end) BEFORE capping
+    scored_regions.sort(key=lambda item: (item[0], item[1]))
+    regions = [item[2] for item in scored_regions[: max(1, int(max_regions))]]
 
     return {
         "changed_frac": round(changed_frac, 4),
@@ -277,7 +317,9 @@ def _render_region_diff_card(
     cursor_move: dict[str, Any] | None,
     out_path: Path,
 ) -> str:
-    """Renders a crisp annotated before/after side-by-side card + enlarged crop strip for changed regions."""
+    """Renders a crisp annotated before/after side-by-side card + uniform-scaled enlarged crop strips."""
+    if rgb_a.shape != rgb_b.shape:
+        rgb_b = cv2.resize(rgb_b, (rgb_a.shape[1], rgb_a.shape[0]), interpolation=cv2.INTER_AREA)
     h, w = rgb_a.shape[:2]
     # Draw change boxes on thumbnails (half-width side-by-side overview)
     half_w = min(640, max(320, w // 2))
@@ -286,14 +328,16 @@ def _render_region_diff_card(
     ann_b = rgb_b.copy()
     sx_thick = max(2, w // 420)
 
-    for idx, reg in enumerate(regions[:4], start=1):
+    primary_regions = [r for r in regions if r.get("kind") != "subtitle_change"] or regions
+    for idx, reg in enumerate(primary_regions[:4], start=1):
         x0, y0, x1, y1 = reg["bbox_px"]
         col_a = (239, 68, 68) if reg["kind"] == "text_or_ui_edit" else (245, 158, 11)
         col_b = (34, 197, 94) if reg["kind"] == "text_or_ui_edit" else (245, 158, 11)
         cv2.rectangle(ann_a, (x0, y0), (x1, y1), col_a, sx_thick)
         cv2.rectangle(ann_b, (x0, y0), (x1, y1), col_b, sx_thick)
-        cv2.putText(ann_a, f"R{idx}", (x0 + 4, max(18, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col_a, 2)
-        cv2.putText(ann_b, f"R{idx}", (x0 + 4, max(18, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col_b, 2)
+        lbl_y = min(h - 6, y0 + 20) if y0 < 22 else max(18, y0 - 4)
+        cv2.putText(ann_a, f"R{idx}", (x0 + 4, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col_a, 2)
+        cv2.putText(ann_b, f"R{idx}", (x0 + 4, lbl_y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col_b, 2)
 
     if cursor_move:
         fx = int(round(cursor_move["from_pos"][0] * w))
@@ -307,11 +351,11 @@ def _render_region_diff_card(
     thumb_a = cv2.resize(ann_a, (half_w, half_h), interpolation=cv2.INTER_AREA)
     thumb_b = cv2.resize(ann_b, (half_w, half_h), interpolation=cv2.INTER_AREA)
 
-    # Enlarged side-by-side zoom strips for top 2 changed regions so micro-edits are immediately readable
+    # Uniform-scale letterboxed zoom strips for top 2 non-subtitle changed regions (zero aspect-ratio distortion!)
     crop_rows: list[np.ndarray] = []
-    for reg in regions[:2]:
+    zoom_candidates = [r for r in regions if r.get("kind") != "subtitle_change"][:2]
+    for reg in zoom_candidates:
         x0, y0, x1, y1 = reg["bbox_px"]
-        # Expand slightly vertically for surrounding line context
         ey0, ey1 = max(0, y0 - 16), min(h, y1 + 16)
         ex0, ex1 = max(0, x0 - 20), min(w, x1 + 20)
         ca = rgb_a[ey0:ey1, ex0:ex1]
@@ -319,12 +363,21 @@ def _render_region_diff_card(
         if ca.size == 0 or cb.size == 0:
             continue
         cw, ch = ca.shape[1], ca.shape[0]
-        target_w = half_w
-        target_h = min(220, max(72, int(round(ch * (target_w / max(1, cw))))))
-        ra = cv2.resize(ca, (target_w, target_h), interpolation=cv2.INTER_CUBIC if target_w > cw else cv2.INTER_AREA)
-        rb = cv2.resize(cb, (target_w, target_h), interpolation=cv2.INTER_CUBIC if target_w > cw else cv2.INTER_AREA)
-        gap = np.full((target_h, 4, 3), (56, 189, 248), dtype=np.uint8)
-        crop_rows.append(np.concatenate([ra, gap, rb], axis=1))
+        scale = min(half_w / max(1.0, float(cw)), 220.0 / max(1.0, float(ch)), 3.0)
+        nw = max(1, min(half_w, int(round(cw * scale))))
+        nh = max(1, min(220, int(round(ch * scale))))
+        interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        ra_s = cv2.resize(ca, (nw, nh), interpolation=interp)
+        rb_s = cv2.resize(cb, (nw, nh), interpolation=interp)
+        row_h = max(72, nh)
+        tile_a = np.full((row_h, half_w, 3), (20, 26, 38), dtype=np.uint8)
+        tile_b = np.full((row_h, half_w, 3), (20, 26, 38), dtype=np.uint8)
+        oy = (row_h - nh) // 2
+        ox = (half_w - nw) // 2
+        tile_a[oy : oy + nh, ox : ox + nw] = ra_s
+        tile_b[oy : oy + nh, ox : ox + nw] = rb_s
+        gap = np.full((row_h, 4, 3), (56, 189, 248), dtype=np.uint8)
+        crop_rows.append(np.concatenate([tile_a, gap, tile_b], axis=1))
 
     header_h = 34
     total_w = half_w * 2 + 4
@@ -359,9 +412,13 @@ def compute_structured_region_diff(
     ts_b_lbl: str,
     out_dir: Path,
     run_ocr: bool = True,
+    region_tag: str = "",
+    skip_full_cut_card: bool = False,
 ) -> dict[str, Any]:
     """Compares two high-res frames and returns structured line-level OCR diff, color-highlight alerts,
     cursor motion, and a rendered before/after visual diff image."""
+    if rgb_a.shape != rgb_b.shape:
+        rgb_b = cv2.resize(rgb_b, (rgb_a.shape[1], rgb_a.shape[0]), interpolation=cv2.INTER_AREA)
     det = detect_highres_changes(rgb_a, rgb_b, max_regions=6)
     regions = det["regions"]
     cursor_move = det["cursor_move"]
@@ -384,13 +441,14 @@ def compute_structured_region_diff(
     unified_chunks: list[str] = []
 
     if ocr is not None and (not det["is_full_cut"]):
-        for idx, reg in enumerate(regions[:4], start=1):
+        ocr_targets = [r for r in regions if r.get("kind") != "subtitle_change"][:4]
+        for idx, reg in enumerate(ocr_targets, start=1):
             x0, y0, x1, y1 = reg["bbox_px"]
-            # Expand horizontally to capture full code/formula line around a single-character edit!
+            # Expand horizontally for full code/formula line while keeping vertical margin tight (±4px) to avoid neighbor lines
             lx0 = max(0, x0 - int(w * 0.12))
             lx1 = min(w, x1 + int(w * 0.12))
-            ly0 = max(0, y0 - 12)
-            ly1 = min(h, y1 + 12)
+            ly0 = max(0, y0 - 4)
+            ly1 = min(h, y1 + 4)
             lines_a = _ocr_crop_to_lines(ocr, rgb_a[ly0:ly1, lx0:lx1])
             lines_b = _ocr_crop_to_lines(ocr, rgb_b[ly0:ly1, lx0:lx1])
             if lines_a == lines_b:
@@ -418,8 +476,17 @@ def compute_structured_region_diff(
                 )
                 unified_chunks.append("\n".join(udiff))
 
-    out_path = out_dir / f"diff_{int(ts_a):05d}s_{int(ts_b):05d}s.jpg"
-    card_path = _render_region_diff_card(rgb_a, rgb_b, ts_a_lbl, ts_b_lbl, regions, cursor_move, out_path)
+    card_path = ""
+    if not (det["is_full_cut"] and skip_full_cut_card):
+        sa, ca = divmod(int(round(max(0.0, float(ts_a)) * 100)), 100)
+        sb, cb = divmod(int(round(max(0.0, float(ts_b)) * 100)), 100)
+        rhash = (
+            "_" + hashlib.sha1(region_tag.strip().lower().encode("utf-8")).hexdigest()[:6]
+            if (region_tag or "").strip()
+            else ""
+        )
+        out_path = out_dir / f"diff_{sa:05d}s_{ca:02d}_{sb:05d}s_{cb:02d}{rhash}.jpg"
+        card_path = _render_region_diff_card(rgb_a, rgb_b, ts_a_lbl, ts_b_lbl, regions, cursor_move, out_path)
 
     return {
         "has_changes": True,
@@ -434,16 +501,16 @@ def compute_structured_region_diff(
 
 
 def track_cursor_in_burst(frames: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Detects compact mouse-cursor motion & causal click hotspots across a static-screen UI burst (>=3 frames).
+    """Detects compact mouse-cursor motion & causal click hotspots across a dense static-screen UI burst (>=3 frames).
 
-    A causal click hotspot is flagged when the cursor moves to a position, dwells/pauses or arrives
-    immediately before a larger localized UI change appears nearby.
+    A causal click hotspot is flagged ONLY when the cursor moves smoothly along a consistent trajectory,
+    decelerates/dwells, and immediately precedes a non-subtitle localized UI state change.
     """
     seq: list[tuple[float, np.ndarray]] = []
     for fr in frames:
         rgb = fr.get("rgb")
         if rgb is None and fr.get("path") and Path(str(fr["path"])).is_file():
-            bgr = cv2.imread(str(fr["path"]))
+            bgr = _load_image_without_badge(str(fr["path"]))
             if bgr is not None:
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         if rgb is not None:
@@ -451,15 +518,25 @@ def track_cursor_in_burst(frames: list[dict[str, Any]]) -> dict[str, Any] | None
     if len(seq) < 3:
         return None
 
+    # Reject sparse time-lapses (>1.25s median frame gap cannot reliably track mouse pointer motion)
+    ts_arr = [s[0] for s in seq]
+    dts = [ts_arr[i + 1] - ts_arr[i] for i in range(len(ts_arr) - 1) if ts_arr[i + 1] > ts_arr[i]]
+    if dts and float(np.median(dts)) > 1.25:
+        return None
+
     h, w = seq[0][1].shape[:2]
-    stack = np.stack([s[1] for s in seq], axis=0)
-    grays = [cv2.cvtColor(s[1], cv2.COLOR_RGB2GRAY).astype(np.float32) for s in seq]
+    aligned = [
+        s[1] if s[1].shape[:2] == (h, w) else cv2.resize(s[1], (w, h), interpolation=cv2.INTER_AREA)
+        for s in seq
+    ]
+    stack = np.stack(aligned, axis=0)
+    grays = [cv2.cvtColor(im, cv2.COLOR_RGB2GRAY).astype(np.float32) for im in aligned]
     step_diffs = [
         np.max(np.abs(stack[k + 1].astype(np.int16) - stack[k].astype(np.int16)), axis=2)
         for k in range(len(seq) - 1)
     ]
     step_fracs = [float(np.mean(d >= 22)) for d in step_diffs]
-    # Reject bursts with global scene/camera motion (>15% median per-step diff)
+    # Reject bursts with global scene/camera motion (>12% median per-step diff)
     if float(np.median(step_fracs)) > 0.12:
         return None
 
@@ -477,39 +554,68 @@ def track_cursor_in_burst(frames: list[dict[str, Any]]) -> dict[str, Any] | None
             bh = int(stats[lid, cv2.CC_STAT_HEIGHT])
             bx = int(stats[lid, cv2.CC_STAT_LEFT])
             by = int(stats[lid, cv2.CC_STAT_TOP])
-            if 20 <= area <= 1600 and 5 <= bw <= 48 and 5 <= bh <= 52 and 0.35 <= (bw / max(1.0, bh)) <= 2.4:
+            # Ignore burned-in bottom subtitle bars for both pointer sprites and UI click responses
+            if by >= int(h * 0.80) and bh <= int(h * 0.15):
+                continue
+            if 45 <= area <= 1600 and 6 <= bw <= 48 and 6 <= bh <= 52 and 0.35 <= (bw / max(1.0, bh)) <= 2.4:
                 small_blobs.append((bx, by, bx + bw, by + bh, area, float(cents[lid][0]) / w, float(cents[lid][1]) / h))
-            elif area >= 1500:
+            elif area >= 1800 and not _is_subtitle_band(bx, by, bx + bw, by + bh, w, h):
                 ui_changes.append((k + 1, seq[k + 1][0], (bx / w, by / h, (bx + bw) / w, (by + bh) / h)))
 
-        # Pairwise sprite transition: pointer leaves one compact blob in frame k and appears in another in frame k+1
-        if len(small_blobs) >= 2:
-            small_blobs.sort(key=lambda b: b[4])
-            matched = False
-            for i in range(min(len(small_blobs), 6)):
-                ax0, ay0, ax1, ay1, aa, acx, acy = small_blobs[i]
-                for j in range(i + 1, min(len(small_blobs), 6)):
-                    bx0, by0, bx1, by1, ba, bcx, bcy = small_blobs[j]
-                    if max(aa, ba) / max(1.0, min(aa, ba)) > 2.4:
+        # Reject noisy typing/scrolling steps (>10 small blobs means characters/scroll ticks, not a lone pointer)
+        if not (2 <= len(small_blobs) <= 10):
+            continue
+
+        # Sort descending by area (favor real cursor sprites over tiny 20px noise specks)
+        small_blobs.sort(key=lambda b: b[4], reverse=True)
+        prev_pt = pointer_by_frame.get(k)
+        best_pair: tuple[float, float, float, float, float] | None = None  # (score, from_x, from_y, to_x, to_y)
+        for i in range(min(len(small_blobs), 6)):
+            ax0, ay0, ax1, ay1, aa, acx, acy = small_blobs[i]
+            for j in range(i + 1, min(len(small_blobs), 6)):
+                bx0, by0, bx1, by1, ba, bcx, bcy = small_blobs[j]
+                if max(aa, ba) / max(1.0, min(aa, ba)) > 2.2:
+                    continue
+                step_dist = math.hypot(acx - bcx, acy - bcy)
+                if step_dist < 0.015 or step_dist > 0.65:
+                    continue
+                pa_0 = float(cv2.Laplacian(grays[k][ay0:ay1, ax0:ax1], cv2.CV_32F).var())
+                pa_1 = float(cv2.Laplacian(grays[k + 1][ay0:ay1, ax0:ax1], cv2.CV_32F).var())
+                pb_0 = float(cv2.Laplacian(grays[k][by0:by1, bx0:bx1], cv2.CV_32F).var())
+                pb_1 = float(cv2.Laplacian(grays[k + 1][by0:by1, bx0:bx1], cv2.CV_32F).var())
+                if pa_0 > pa_1 * 1.30 and pb_1 > pb_0 * 1.30:
+                    fx, fy, tx, ty = acx, acy, bcx, bcy
+                elif pa_1 > pa_0 * 1.30 and pb_0 > pb_1 * 1.30:
+                    fx, fy, tx, ty = bcx, bcy, acx, acy
+                else:
+                    continue
+                # Enforce temporal track continuity when we already tracked the pointer into frame k
+                if prev_pt is not None:
+                    cont_d = math.hypot(fx - prev_pt[1], fy - prev_pt[2])
+                    if cont_d > 0.08:
                         continue
-                    pa_0 = float(cv2.Laplacian(grays[k][ay0:ay1, ax0:ax1], cv2.CV_32F).var())
-                    pa_1 = float(cv2.Laplacian(grays[k + 1][ay0:ay1, ax0:ax1], cv2.CV_32F).var())
-                    pb_0 = float(cv2.Laplacian(grays[k][by0:by1, bx0:bx1], cv2.CV_32F).var())
-                    pb_1 = float(cv2.Laplacian(grays[k + 1][by0:by1, bx0:bx1], cv2.CV_32F).var())
-                    if pa_0 > pa_1 * 1.25 and pb_1 > pb_0 * 1.25:
-                        pointer_by_frame.setdefault(k, (seq[k][0], acx, acy))
-                        pointer_by_frame[k + 1] = (seq[k + 1][0], bcx, bcy)
-                        matched = True
-                        break
-                    if pa_1 > pa_0 * 1.25 and pb_0 > pb_1 * 1.25:
-                        pointer_by_frame.setdefault(k, (seq[k][0], bcx, bcy))
-                        pointer_by_frame[k + 1] = (seq[k + 1][0], acx, acy)
-                        matched = True
-                        break
-                if matched:
-                    break
+                    score = -cont_d
+                else:
+                    score = float(aa + ba)
+                if best_pair is None or score > best_pair[0]:
+                    best_pair = (score, fx, fy, tx, ty)
+        if best_pair is not None:
+            _, fx, fy, tx, ty = best_pair
+            pointer_by_frame.setdefault(k, (seq[k][0], fx, fy))
+            pointer_by_frame[k + 1] = (seq[k + 1][0], tx, ty)
 
     pointer_pts = [(k, v[0], v[1], v[2]) for k, v in sorted(pointer_by_frame.items())]
+    if len(pointer_pts) < 2:
+        return None
+
+    # Keep the longest contiguous tracked run so isolated single-step glitches don't fabricate a track
+    runs: list[list[tuple[int, float, float, float]]] = []
+    for pt in pointer_pts:
+        if not runs or pt[0] > runs[-1][-1][0] + 1:
+            runs.append([pt])
+        else:
+            runs[-1].append(pt)
+    pointer_pts = max(runs, key=len)
     if len(pointer_pts) < 2:
         return None
 
@@ -517,25 +623,31 @@ def track_cursor_in_burst(frames: list[dict[str, Any]]) -> dict[str, Any] | None
     xs = [p[2] for p in pointer_pts]
     ys = [p[3] for p in pointer_pts]
     travel = sum(math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]) for i in range(1, len(xs)))
-    if travel < 0.03:
+    if travel < 0.04:
         return None
 
-    # Find click/dwell hotspot: latest cursor position where pointer slowed/stopped right before or near a UI change
+    # Ground click/dwell hotspot ONLY when cursor stops/dwells at the end of its track (or is near the changed UI)
     click_hotspot: dict[str, Any] | None = None
-    for k, ts, cx, cy in reversed(pointer_pts):
-        for uk, uts, ubb in ui_changes:
-            if uk >= k and (uk - k) <= 3:
-                # Check if cursor is near or inside the UI change (or triggered a panel elsewhere right after stopping)
-                click_hotspot = {
-                    "t": round(ts, 2),
-                    "pos": [round(cx, 3), round(cy, 3)],
-                    "loc": _norm_bbox_to_loc_zh([cx, cy, cx, cy]),
-                    "zoom_region": f"{max(0.0, cx - 0.18):.2f},{max(0.0, cy - 0.15):.2f},{min(1.0, cx + 0.18):.2f},{min(1.0, cy + 0.15):.2f}",
-                    "triggered_ui_loc": _norm_bbox_to_loc_zh(list(ubb)),
-                    "triggered_at": round(uts, 2),
-                }
-                break
-        if click_hotspot:
+    last_k, last_ts, last_cx, last_cy = pointer_pts[-1]
+    for uk, uts, ubb in ui_changes:
+        if uk < last_k or (uk - last_k) > 2:
+            continue
+        # Confirm either cursor dwelled motionless after reaching last_k (uk > last_k) OR landed near/inside the UI box
+        dwelled = (uk > last_k) and (last_k + 1 not in pointer_by_frame)
+        ucx, ucy = 0.5 * (ubb[0] + ubb[2]), 0.5 * (ubb[1] + ubb[3])
+        near_ui = (
+            (ubb[0] - 0.15 <= last_cx <= ubb[2] + 0.15 and ubb[1] - 0.15 <= last_cy <= ubb[3] + 0.15)
+            or math.hypot(last_cx - ucx, last_cy - ucy) <= 0.30
+        )
+        if dwelled or near_ui:
+            click_hotspot = {
+                "t": round(last_ts, 2),
+                "pos": [round(last_cx, 3), round(last_cy, 3)],
+                "loc": _norm_bbox_to_loc_zh([last_cx, last_cy, last_cx, last_cy]),
+                "zoom_region": f"{max(0.0, last_cx - 0.18):.2f},{max(0.0, last_cy - 0.15):.2f},{min(1.0, last_cx + 0.18):.2f},{min(1.0, last_cy + 0.15):.2f}",
+                "triggered_ui_loc": _norm_bbox_to_loc_zh(list(ubb)),
+                "triggered_at": round(uts, 2),
+            }
             break
 
     end_p = pointer_pts[-1]
@@ -556,12 +668,27 @@ def format_region_diff_markdown(diff_res: dict[str, Any], ts_a_lbl: str, ts_b_lb
     if not diff_res.get("has_changes"):
         return f"\n> 区域变化比对（`{ts_a_lbl}` → `{ts_b_lbl}`）：两帧画面基本一致（变化占比 `{diff_res.get('changed_frac', 0.0)*100:.2f}%`）。"
 
+    regions = diff_res.get("regions") or []
+    non_sub_regions = [r for r in regions if r.get("kind") != "subtitle_change"]
+    sub_regions = [r for r in regions if r.get("kind") == "subtitle_change"]
+
     lines = [
         f"\n## 结构化区域差异比对（Region Diff：`{ts_a_lbl}` → `{ts_b_lbl}`，全分辨率 RGB + 色彩高亮 + 局部 OCR 行级 Diff）",
-        f"- **前后对照差异图**: `{diff_res['path']}`（请用 `read_file` 查看，红框=变化前、绿框=变化后，底部附局部放大裁片）",
-        f"- **变化概览**: 共检测到 `{len(diff_res['regions'])}` 处局部变化（全屏变化占比 `{diff_res['changed_frac']*100:.1f}%`）",
     ]
-    hl_regions = [r for r in diff_res["regions"] if r["kind"] == "color_highlight"]
+    if diff_res.get("path"):
+        lines.append(
+            f"- **前后对照差异图**: `{diff_res['path']}`（请用 `read_file` 查看，红框=变化前、绿框=变化后，底部附局部放大裁片）"
+        )
+    if diff_res.get("is_full_cut"):
+        lines.append(
+            f"- **变化概览**: 检测到全屏场景切换（全屏变化占比 `{diff_res['changed_frac']*100:.1f}%`，已跳过局部代码/UI OCR Diff，请直接对照上方前后差异图）"
+        )
+    else:
+        sub_note = f"（另有 {len(sub_regions)} 处底部字幕变化已自动过滤）" if sub_regions else ""
+        lines.append(
+            f"- **变化概览**: 共检测到 `{len(non_sub_regions)}` 处有效局部变化{sub_note}（全屏变化占比 `{diff_res['changed_frac']*100:.1f}%`）"
+        )
+    hl_regions = [r for r in non_sub_regions if r.get("kind") == "color_highlight"]
     if hl_regions:
         locs = "、".join(sorted({r["loc"] for r in hl_regions}))
         lines.append(f"- **色彩/高亮状态变化（等亮度敏感检测）**: `{locs}`（可能为语法高亮、错误标红、状态灯切换或选中行变化）")
@@ -573,7 +700,9 @@ def format_region_diff_markdown(diff_res: dict[str, Any], ts_a_lbl: str, ts_b_lb
     if diff_res.get("unified_diff"):
         lines.append("\n### 局部代码 / 公式 / UI 文本行级 Diff")
         lines.append("```diff\n" + diff_res["unified_diff"] + "\n```")
-    elif not diff_res.get("is_full_cut"):
-        locs = "、".join(f"`{r['loc']}`({r['changed_px']}px)" for r in diff_res["regions"][:4])
+    elif (not diff_res.get("is_full_cut")) and non_sub_regions:
+        locs = "、".join(f"`{r['loc']}`({r['changed_px']}px)" for r in non_sub_regions[:4])
         lines.append(f"- **局部像素/图形变化位置**: {locs}（无文本增删或为纯图形/参数微调，请核对上方差异图底部放大裁片）")
+    elif (not diff_res.get("is_full_cut")) and not non_sub_regions and not diff_res.get("cursor_move"):
+        lines.append("- **说明**: 仅检测到画面底部硬字幕变化，主体代码/PPT/UI 区域保持不变。")
     return "\n".join(lines)

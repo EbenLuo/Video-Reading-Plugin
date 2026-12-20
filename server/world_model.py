@@ -762,7 +762,7 @@ def build_hierarchical_chapter_index(
         seg_hints: list[dict[str, Any]] = []
         for h in hints:
             ht = float(h.get("start", 0.0))
-            if st <= ht < en or (ht == en and seg is segments[-1]):
+            if st <= ht < en or (ht >= en and seg is segments[-1]):
                 seg_hints.append(
                     {
                         "start": ht,

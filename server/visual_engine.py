@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
+import hashlib
 import io
 import math
 import time
@@ -27,8 +29,83 @@ from utils import (
 )
 
 
-_REMOTE_STREAM_URL_CACHE: dict[tuple[str, int, str, str], tuple[float, list[str], dict[str, str]]] = {}
+_REMOTE_STREAM_URL_CACHE: dict[tuple[str, int, str, str, int], tuple[float, list[str], dict[str, str]]] = {}
+_REMOTE_STREAM_NEG_CACHE: dict[tuple[str, int, str, str, int, bool], tuple[float, str]] = {}
 _REMOTE_STREAM_TTL_SEC = 600.0
+_REMOTE_STREAM_NEG_TTL_SEC = 30.0
+_REMOTE_STREAM_CACHE_MAX = 128
+
+
+def _cookie_file_sig(cookie_file: str) -> str:
+    raw = (cookie_file or "").strip()
+    if not raw:
+        return ""
+    try:
+        st = Path(raw).expanduser().stat()
+        return f"{raw}|{int(st.st_mtime_ns)}|{int(st.st_size)}"
+    except OSError:
+        return raw
+
+
+def _evict_stream_caches() -> None:
+    if len(_REMOTE_STREAM_URL_CACHE) > _REMOTE_STREAM_CACHE_MAX:
+        oldest = sorted(_REMOTE_STREAM_URL_CACHE.items(), key=lambda kv: kv[1][0])[: len(_REMOTE_STREAM_URL_CACHE) - _REMOTE_STREAM_CACHE_MAX]
+        for k, _ in oldest:
+            _REMOTE_STREAM_URL_CACHE.pop(k, None)
+    if len(_REMOTE_STREAM_NEG_CACHE) > _REMOTE_STREAM_CACHE_MAX:
+        oldest_n = sorted(_REMOTE_STREAM_NEG_CACHE.items(), key=lambda kv: kv[1][0])[: len(_REMOTE_STREAM_NEG_CACHE) - _REMOTE_STREAM_CACHE_MAX]
+        for k, _ in oldest_n:
+            _REMOTE_STREAM_NEG_CACHE.pop(k, None)
+
+
+def _invalidate_remote_stream_cache(
+    target: ResolvedVideoTarget,
+    max_height: int = 1080,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+    min_height: int = 0,
+) -> None:
+    pos_key = (
+        target.video_key,
+        int(max_height),
+        cookies_from_browser.strip().lower(),
+        _cookie_file_sig(cookie_file),
+        int(min_height),
+    )
+    _REMOTE_STREAM_URL_CACHE.pop(pos_key, None)
+
+
+def _probe_local_video_info(video_path: Path) -> tuple[int, float]:
+    """Fast header-only probe returning `(height_px, duration_sec)` for a local video file."""
+    try:
+        import av
+
+        with av.open(str(video_path)) as c:
+            if c.streams.video:
+                vs = c.streams.video[0]
+                h = int(vs.height or 0)
+                dur = 0.0
+                if c.duration is not None and c.duration > 0:
+                    dur = float(c.duration) / float(av.time_base)
+                elif vs.duration is not None and vs.time_base:
+                    dur = float(vs.duration * vs.time_base)
+                return h, max(0.0, dur)
+    except Exception:
+        pass
+    try:
+        cap = cv2.VideoCapture(str(video_path))
+        try:
+            if cap.isOpened():
+                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                cnt = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+                dur = (cnt / fps) if (fps > 0 and cnt > 0) else 0.0
+                return h, max(0.0, dur)
+        finally:
+            cap.release()
+    except Exception:
+        pass
+    return 0, 0.0
 
 
 def _find_cached_video_stream(media_cache_dir: Path, max_height: int = 720) -> Path | None:
@@ -70,30 +147,47 @@ def resolve_direct_video_stream_urls(
     cookie_file: str = "",
     *,
     fast_fail: bool = False,
+    min_height: int = 0,
 ) -> tuple[list[str], dict[str, str], str]:
     """Resolves seekable direct HTTPS video stream URL(s) + HTTP headers WITHOUT downloading the file.
 
-    Used by `extract_precision_frames` for PyAV HTTP-Range seeking so zooming 3 seconds of a
-    2-hour video transfers ~1-3 MB instead of downloading a multi-GB full 1080p file.
-    Caches both positive resolutions (10 min) and offline/blocked failures (3 min) to avoid repeat waits.
+    Used by `extract_precision_frames` and `extract_video_clip` for PyAV HTTP-Range seeking so zooming
+    3 seconds of a 2-hour video transfers ~1-3 MB instead of downloading a multi-GB full 1080p file.
     """
-    cache_key = (target.video_key, int(max_height), cookies_from_browser.strip(), cookie_file.strip())
-    cached = _REMOTE_STREAM_URL_CACHE.get(cache_key)
+    browser_norm = cookies_from_browser.strip().lower()
+    cookie_sig = _cookie_file_sig(cookie_file)
+    min_h = max(0, int(min_height))
+    pos_key = (target.video_key, int(max_height), browser_norm, cookie_sig, min_h)
+    neg_key = (target.video_key, int(max_height), browser_norm, cookie_sig, min_h, bool(fast_fail))
     now = time.monotonic()
-    if cached:
-        ttl = _REMOTE_STREAM_TTL_SEC if cached[1] else 180.0
-        if (now - cached[0]) < ttl:
-            return list(cached[1]), dict(cached[2]), "" if cached[1] else "cached_remote_unavailable"
 
-    has_auth = bool(cookies_from_browser.strip() or cookie_file.strip())
+    cached_pos = _REMOTE_STREAM_URL_CACHE.get(pos_key)
+    if cached_pos and (now - cached_pos[0]) < _REMOTE_STREAM_TTL_SEC:
+        return list(cached_pos[1]), dict(cached_pos[2]), ""
+
+    cached_neg = _REMOTE_STREAM_NEG_CACHE.get(neg_key)
+    if cached_neg and (now - cached_neg[0]) < _REMOTE_STREAM_NEG_TTL_SEC:
+        return [], {}, cached_neg[1] or "cached_remote_unavailable"
+
+    has_auth = bool(browser_norm or cookie_file.strip())
+    bili_timeout = 3.0 if fast_fail else 15.0
+
     # Anonymous Bilibili: fast public DASH playurl API avoids yt-dlp HTTP 412 cleanly
     if target.platform == "bilibili" and not has_auth:
         from providers import resolve_bilibili_public_stream_urls
 
-        b_urls, b_hdrs, _ = resolve_bilibili_public_stream_urls(target, kind="video", max_height=max_height)
+        b_urls, b_hdrs, _ = resolve_bilibili_public_stream_urls(
+            target, kind="video", max_height=max_height, timeout=bili_timeout, min_height=min_h
+        )
         if b_urls:
-            _REMOTE_STREAM_URL_CACHE[cache_key] = (now, list(b_urls), dict(b_hdrs))
+            _REMOTE_STREAM_URL_CACHE[pos_key] = (now, list(b_urls), dict(b_hdrs))
+            _evict_stream_caches()
             return b_urls, b_hdrs, ""
+        # Anonymous Bilibili without cookies cannot exceed public playurl via yt-dlp either when fast_fail=True
+        if fast_fail:
+            _REMOTE_STREAM_NEG_CACHE[neg_key] = (now, "bilibili_public_stream_unavailable")
+            _evict_stream_caches()
+            return [], {}, "bilibili_public_stream_unavailable"
 
     fmt = _direct_https_format_selector(max_height)
     attempt_profiles: list[tuple[str, dict[str, Any]]] = [("default", {})]
@@ -120,6 +214,7 @@ def resolve_direct_video_stream_urls(
         }
         opts = apply_cookie_opts(base_opts, cookies_from_browser, cookie_file)
         info: dict[str, Any] | None = None
+        used_unauth_fallback = False
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(target.canonical_url, download=False)
@@ -129,6 +224,7 @@ def resolve_direct_video_stream_urls(
                 try:
                     with yt_dlp.YoutubeDL(base_opts) as ydl:
                         info = ydl.extract_info(target.canonical_url, download=False)
+                    used_unauth_fallback = True
                 except Exception as plain_exc:
                     last_error = f"[{profile_name}_plain] {plain_exc}"
         if not info:
@@ -136,29 +232,41 @@ def resolve_direct_video_stream_urls(
 
         stream_url = str(info.get("url") or "").strip()
         hdrs = dict(info.get("http_headers") or {})
+        stream_h = int(info.get("height") or 0)
         if not stream_url and isinstance(info.get("requested_formats"), list):
             for rf in info["requested_formats"]:
                 if rf.get("vcodec") and rf.get("vcodec") != "none" and rf.get("url"):
                     stream_url = str(rf["url"]).strip()
                     hdrs = dict(rf.get("http_headers") or hdrs)
+                    stream_h = int(rf.get("height") or stream_h)
                     break
+        if min_h > 0 and stream_h > 0 and stream_h < min_h:
+            last_error = f"remote stream height {stream_h}p < required {min_h}p"
+            continue
         if stream_url and stream_url.startswith(("http://", "https://")) and ".m3u8" not in stream_url.lower():
             if target.platform == "bilibili" and "Referer" not in hdrs:
                 hdrs["Referer"] = "https://www.bilibili.com/"
-            _REMOTE_STREAM_URL_CACHE[cache_key] = (now, [stream_url], dict(hdrs))
+            # Never poison an authenticated cache key with an unauthenticated fallback stream!
+            if not (has_auth and used_unauth_fallback):
+                _REMOTE_STREAM_URL_CACHE[pos_key] = (now, [stream_url], dict(hdrs))
+                _evict_stream_caches()
             return [stream_url], hdrs, ""
 
-    # Fallback to public Bilibili DASH playurl API if authed yt-dlp hit HTTP 412
-    if target.platform == "bilibili":
+    # Fallback to public Bilibili DASH playurl API ONLY if authed yt-dlp hit HTTP 412 (never repeat for anon!)
+    if target.platform == "bilibili" and has_auth:
         from providers import resolve_bilibili_public_stream_urls
 
-        b_urls, b_hdrs, _ = resolve_bilibili_public_stream_urls(target, kind="video", max_height=max_height)
+        b_urls, b_hdrs, _ = resolve_bilibili_public_stream_urls(
+            target, kind="video", max_height=max_height, timeout=bili_timeout, min_height=min_h
+        )
         if b_urls:
-            _REMOTE_STREAM_URL_CACHE[cache_key] = (now, list(b_urls), dict(b_hdrs))
+            # Do not store anonymous fallback under the authenticated browser/cookie cache key
             return b_urls, b_hdrs, ""
 
-    _REMOTE_STREAM_URL_CACHE[cache_key] = (now, [], {})
-    return [], {}, last_error or "Unable to resolve seekable direct stream URL."
+    err_msg = last_error or "Unable to resolve seekable direct stream URL."
+    _REMOTE_STREAM_NEG_CACHE[neg_key] = (now, err_msg)
+    _evict_stream_caches()
+    return [], {}, err_msg
 
 
 def ensure_video_stream(
@@ -375,14 +483,16 @@ def _decode_frames_at_timestamps(
             vstream = container.streams.video[0]
             vstream.thread_type = "AUTO"
             time_base = float(vstream.time_base) if vstream.time_base else (1.0 / 1000.0)
+            start_pts = int(vstream.start_time) if vstream.start_time is not None else 0
 
             frame_iter = None
             last_frame = None
             last_sec = -1.0
+            seen_actual: set[float] = set()
             for target_sec in sorted_ts:
                 # Avoid redundant backward seeks & GOP re-decoding when consecutive burst targets are close ahead
                 if frame_iter is None or target_sec < last_sec - 0.02 or (target_sec - last_sec) > 4.0:
-                    pts_target = int(target_sec / time_base)
+                    pts_target = start_pts + int(max(0.0, target_sec) / time_base)
                     container.seek(pts_target, stream=vstream, any_frame=False, backward=True)
                     frame_iter = container.decode(vstream)
                     last_frame = None
@@ -391,15 +501,18 @@ def _decode_frames_at_timestamps(
                 actual_sec = last_sec if last_frame is not None else target_sec
                 if best_frame is None or actual_sec < target_sec - 0.02:
                     for frame in frame_iter:
-                        f_sec = float(frame.pts * time_base) if frame.pts is not None else target_sec
+                        f_sec = float((frame.pts - start_pts) * time_base) if frame.pts is not None else target_sec
                         best_frame = frame
-                        actual_sec = f_sec
+                        actual_sec = max(0.0, f_sec)
                         last_frame = frame
-                        last_sec = f_sec
-                        if f_sec >= target_sec - 0.02:
+                        last_sec = actual_sec
+                        if actual_sec >= target_sec - 0.02:
                             break
                 if best_frame is not None:
-                    decoded.append((round(actual_sec, 2), best_frame.to_ndarray(format="rgb24")))
+                    rounded_sec = round(actual_sec, 2)
+                    if rounded_sec not in seen_actual:
+                        seen_actual.add(rounded_sec)
+                        decoded.append((rounded_sec, best_frame.to_ndarray(format="rgb24")))
         if decoded:
             return decoded
     except Exception as exc:
@@ -1575,6 +1688,7 @@ def _save_selected_keyframes_with_deltas(
         old_f.unlink(missing_ok=True)
     for old_s in sheets_dir.glob("*.jpg"):
         old_s.unlink(missing_ok=True)
+    (visual_dir / "siglip_embeddings.npz").unlink(missing_ok=True)
 
     if not decoded:
         return {"keyframes": [], "storyboards": [], "visual_source": "unavailable"}
@@ -1723,15 +1837,17 @@ def _select_and_save_keyframes(
         old_f.unlink(missing_ok=True)
     for old_s in sheets_dir.glob("*.jpg"):
         old_s.unlink(missing_ok=True)
+    (visual_dir / "siglip_embeddings.npz").unlink(missing_ok=True)
 
     keyframes_meta: list[dict[str, Any]] = []
     for idx, (ts, rgb, reason) in enumerate(selected, start=1):
         lbl = format_timestamp(ts)
         badge = f"#{idx:02d}  [{lbl}]"
-        pil_img = _annotate_frame_pil(rgb, badge)
-        if pil_img.width > 1280:
-            new_h = int(pil_img.height * (1280 / pil_img.width))
-            pil_img = pil_img.resize((1280, new_h), Image.Resampling.LANCZOS)
+        work_rgb = rgb
+        if work_rgb.shape[1] > 1280:
+            new_h = int(work_rgb.shape[0] * (1280 / work_rgb.shape[1]))
+            work_rgb = cv2.resize(work_rgb, (1280, new_h), interpolation=cv2.INTER_AREA)
+        pil_img = _annotate_frame_pil(work_rgb, badge)
 
         fname = f"kf_{idx:03d}_{int(ts):05d}s.jpg"
         fpath = frames_dir / fname
@@ -2164,7 +2280,16 @@ def extract_precision_frames(
     3. Cached local `video_720p.*` (instant offline/fallback without triggering full-video download);
     4. Last resort only when no local video exists: download `video_720p.*`.
     """
-    clamped = timestamps[:36]
+    # Deduplicate BEFORE enforcing the 36-frame cap so duplicate inputs never drop later unique timestamps
+    clamped: list[float] = []
+    seen_ts: set[float] = set()
+    for raw_t in timestamps:
+        rt = max(0.0, round(float(raw_t), 2))
+        if rt not in seen_ts:
+            seen_ts.add(rt)
+            clamped.append(rt)
+            if len(clamped) >= 36:
+                break
     if not clamped:
         return [], ""
 
@@ -2179,8 +2304,14 @@ def extract_precision_frames(
         if decoded:
             source_tier = "local_1080p"
 
-    # Tier 2: On-demand 1080p HTTP-Range direct seek (never downloads full GB-sized 1080p file!)
+    # Tier 2: On-demand 1080p HTTP-Range direct seek (never downloads full GB-sized 1080p file,
+    # and NEVER downgrades resolution below an already-cached local 720p stream!)
     local_720 = _find_cached_video_stream(media_cache_dir, max_height=720)
+    local_h = 0
+    if local_720 is not None:
+        local_h, _ = _probe_local_video_info(local_720)
+    min_remote_h = (local_h + 1) if local_h >= 480 else 0
+
     if not decoded:
         remote_urls, remote_hdrs, r_err = resolve_direct_video_stream_urls(
             target,
@@ -2188,12 +2319,32 @@ def extract_precision_frames(
             cookies_from_browser=cookies_from_browser,
             cookie_file=cookie_file,
             fast_fail=(local_720 is not None),
+            min_height=min_remote_h,
         )
+        remote_decode_failed = False
         for r_url in remote_urls:
-            decoded = _decode_frames_at_timestamps(r_url, clamped, http_headers=remote_hdrs)
-            if decoded:
+            cand = _decode_frames_at_timestamps(r_url, clamped, http_headers=remote_hdrs)
+            if cand:
+                # Guard against resolution downgrade if local_720p is already equal or sharper
+                if local_720 is not None and local_h > 0 and cand[0][1].shape[0] <= local_h:
+                    logger.debug(
+                        "Skipping remote stream (%dp) <= cached local_720p (%dp)",
+                        cand[0][1].shape[0],
+                        local_h,
+                    )
+                    continue
+                decoded = cand
                 source_tier = "ranged_1080p"
                 break
+            remote_decode_failed = True
+        if not decoded and remote_decode_failed:
+            _invalidate_remote_stream_cache(
+                target,
+                max_height=1080,
+                cookies_from_browser=cookies_from_browser,
+                cookie_file=cookie_file,
+                min_height=min_remote_h,
+            )
         if not decoded and r_err:
             err = r_err
 
@@ -2203,8 +2354,8 @@ def extract_precision_frames(
         if decoded:
             source_tier = "local_720p"
 
-    # Tier 4: Last resort when no local video exists at all — download 720p tier (never multi-GB 1080p)
-    if not decoded:
+    # Tier 4: Last resort ONLY when no local video exists at all — download 720p tier (never multi-GB 1080p)
+    if not decoded and local_720 is None and local_1080 is None:
         video_path, err720 = ensure_video_stream(
             target,
             media_cache_dir=media_cache_dir,
@@ -2227,6 +2378,11 @@ def extract_precision_frames(
     int_secs = [int(t) for t in clamped]
     show_subsec = len(set(int_secs)) < len(int_secs) or any(abs(t - round(t)) >= 0.01 for t in clamped)
     crop_box = parse_zoom_region(zoom_region)
+    crop_hash = (
+        hashlib.sha1(f"{crop_box[0]:.3f},{crop_box[1]:.3f},{crop_box[2]:.3f},{crop_box[3]:.3f}".encode("ascii")).hexdigest()[:6]
+        if crop_box is not None
+        else ""
+    )
 
     results: list[dict[str, Any]] = []
     for idx, (ts, rgb) in enumerate(decoded, start=1):
@@ -2239,11 +2395,12 @@ def extract_precision_frames(
             cx1, cy1 = int(round(crop_box[2] * w)), int(round(crop_box[3] * h))
             if cx1 - cx0 >= 32 and cy1 - cy0 >= 32:
                 work_rgb = work_rgb[cy0:cy1, cx0:cx1]
-                crop_suffix = "_crop"
+                crop_suffix = f"_crop_{crop_hash}"
         region_tag = f" ({zoom_region.strip()})" if crop_suffix else ""
         badge = f"#{idx:02d} [{lbl}]{region_tag}" if len(decoded) >= 4 else f"ZOOM [{lbl}]{region_tag}"
         pil_img = _annotate_frame_pil(work_rgb, badge, pad_top=bool(crop_suffix))
-        fpath = inspect_dir / f"zoom_{int(ts):05d}s_{int((ts % 1) * 100):02d}{crop_suffix}.jpg"
+        sec_i, cs_i = divmod(int(round(max(0.0, float(ts)) * 100)), 100)
+        fpath = inspect_dir / f"zoom_{sec_i:05d}s_{cs_i:02d}{crop_suffix}.jpg"
         pil_img.save(fpath, format="JPEG", quality=92, optimize=True)
         rec: dict[str, Any] = {
             "timestamp": ts,
@@ -2266,11 +2423,13 @@ def _cut_clip_pyav(
     end_sec: float,
     *,
     http_headers: dict[str, str] | None = None,
+    crop_box: tuple[float, float, float, float] | None = None,
+    min_src_height: int = 0,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Extracts a compact native MP4 video clip `[start_sec, end_sec]` via bundled PyAV (zero external ffmpeg).
+    """Extracts a compact silent native MP4 video clip `[start_sec, end_sec]` via bundled PyAV (zero external ffmpeg).
 
-    Decodes the exact `[start_sec, end_sec]` interval (seeking via HTTP Range when remote) and encodes
-    to a clean, universally playable MP4 (trying H.264 `libx264` first, then `mpeg4`).
+    Preserves true 1.00x real-time playback speed across 6fps/24fps/30fps/60fps/VFR sources by
+    subsampling >30fps streams cleanly and encoding real timestamp-derived PTS on a 1ms timebase.
     """
     import av
 
@@ -2303,63 +2462,98 @@ def _cut_clip_pyav(
                 return None, "No video stream in source"
             in_v = in_c.streams.video[0]
             in_v.thread_type = "AUTO"
+            src_h = int(in_v.height or 0)
+            if min_src_height > 0 and src_h > 0 and src_h < min_src_height:
+                return None, f"source_height_{src_h}p_below_{min_src_height}p"
+
             tb = float(in_v.time_base) if in_v.time_base else (1.0 / 1000.0)
+            start_pts = int(in_v.start_time) if in_v.start_time is not None else 0
             src_fps = float(in_v.average_rate) if in_v.average_rate else 24.0
-            out_fps = max(12, min(30, int(round(src_fps))))
+            if src_fps <= 0.1 or src_fps > 240.0:
+                src_fps = 24.0
+            target_fps = min(30.0, src_fps)
+            min_step = (1.0 / target_fps) - 0.002 if src_fps > 30.5 else 0.0
 
-            # Seek cleanly to keyframe at or before start_sec
-            in_c.seek(int(max(0.0, start_sec) / tb), stream=in_v, any_frame=False, backward=True)
+            # Seek cleanly to keyframe at or before start_sec (respecting non-zero start_time)
+            in_c.seek(start_pts + int(max(0.0, start_sec) / tb), stream=in_v, any_frame=False, backward=True)
 
-            frames_rgb: list[np.ndarray] = []
+            frames_timed: list[tuple[float, np.ndarray]] = []
             first_ts: float | None = None
+            last_kept_ts: float = -1e9
             last_ts: float = start_sec
             for frame in in_c.decode(in_v):
-                f_sec = float(frame.pts * tb) if frame.pts is not None else last_ts
+                f_sec = float((frame.pts - start_pts) * tb) if frame.pts is not None else last_ts
                 if f_sec < start_sec - 0.05:
                     continue
                 if f_sec > end_sec + 0.05:
                     break
+                if min_step > 0.0 and frames_timed and (f_sec - last_kept_ts) < min_step:
+                    continue
                 if first_ts is None:
                     first_ts = f_sec
+                last_kept_ts = f_sec
                 last_ts = f_sec
                 arr = frame.to_ndarray(format="rgb24")
+                if crop_box is not None:
+                    fh, fw = arr.shape[:2]
+                    cx0, cy0 = int(round(crop_box[0] * fw)), int(round(crop_box[1] * fh))
+                    cx1, cy1 = int(round(crop_box[2] * fw)), int(round(crop_box[3] * fh))
+                    if cx1 - cx0 >= 32 and cy1 - cy0 >= 32:
+                        arr = arr[cy0:cy1, cx0:cx1]
                 # Cap width at 1280 for compact, fast VLM ingestion while keeping code/UI razor-sharp
                 if arr.shape[1] > 1280:
                     nh = int(round(arr.shape[0] * (1280.0 / arr.shape[1])))
                     nh = max(2, nh - (nh % 2))
                     arr = cv2.resize(arr, (1280, nh), interpolation=cv2.INTER_AREA)
-                frames_rgb.append(arr)
-                if len(frames_rgb) >= int(out_fps * 22):
+                frames_timed.append((f_sec, arr))
+                if len(frames_timed) >= int(math.ceil(max(1.0, target_fps) * 22.0)):
                     break
 
-        if not frames_rgb:
+        if not frames_timed:
             return None, "No video frames decoded in requested clip interval"
 
-        h, w = frames_rgb[0].shape[:2]
+        h, w = frames_timed[0][1].shape[:2]
         # Ensure even dimensions required by yuv420p encoders
-        ew, eh = w - (w % 2), h - (h % 2)
+        ew, eh = max(2, w - (w % 2)), max(2, h - (h % 2))
         if ew != w or eh != h:
-            frames_rgb = [fr[:eh, :ew] for fr in frames_rgb]
+            frames_timed = [(ts_f, fr[:eh, :ew]) for ts_f, fr in frames_timed]
             w, h = ew, eh
 
-        # Prefer universally playable H.264 (`libx264`) with fallback to `mpeg4`
+        # Compute actual nominal fps & exact 1ms PTS so playback speed is strictly 1.00x (for 6fps, 24fps, 60fps & VFR!)
+        actual_st_raw = first_ts if first_ts is not None else start_sec
+        span_raw = max(0.05, last_ts - actual_st_raw)
+        est_fps = (
+            max(1, min(30, int(round((len(frames_timed) - 1) / span_raw))))
+            if len(frames_timed) >= 2 and span_raw >= 0.2
+            else max(1, min(30, int(round(target_fps))))
+        )
+        ms_tb = Fraction(1, 1000)
+
+        # Prefer universally playable H.264 (`libx264`) with fallback to `mpeg4`; put `movflags=+faststart` on container!
         codec_used = ""
         last_enc_err = ""
         for codec_name, codec_opts in (
-            ("libx264", {"crf": "23", "preset": "veryfast", "movflags": "+faststart"}),
+            ("libx264", {"crf": "23", "preset": "veryfast"}),
             ("mpeg4", {"qscale:v": "4"}),
         ):
             try:
-                with av.open(str(tmp_out), mode="w", format="mp4") as out_c:
-                    out_s = out_c.add_stream(codec_name, rate=out_fps)
+                with av.open(str(tmp_out), mode="w", format="mp4", options={"movflags": "+faststart"}) as out_c:
+                    out_s = out_c.add_stream(codec_name, rate=est_fps)
                     out_s.width = w
                     out_s.height = h
                     out_s.pix_fmt = "yuv420p"
+                    out_s.time_base = ms_tb
                     if codec_opts:
                         out_s.options = codec_opts
-                    for idx_f, rgb in enumerate(frames_rgb):
+                    prev_pts = -1
+                    for f_sec, rgb in frames_timed:
                         vf = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-                        vf.pts = idx_f
+                        pts_ms = int(round(max(0.0, f_sec - actual_st_raw) * 1000.0))
+                        if pts_ms <= prev_pts:
+                            pts_ms = prev_pts + 1
+                        prev_pts = pts_ms
+                        vf.pts = pts_ms
+                        vf.time_base = ms_tb
                         for pkt in out_s.encode(vf):
                             out_c.mux(pkt)
                     for pkt in out_s.encode(None):
@@ -2376,19 +2570,20 @@ def _cut_clip_pyav(
 
         tmp_out.replace(out_path)
         size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
-        actual_st = round(first_ts if first_ts is not None else start_sec, 2)
+        actual_st = round(actual_st_raw, 2)
         actual_en = round(max(actual_st + 0.1, last_ts), 2)
         return {
             "path": str(out_path.resolve()),
             "start": actual_st,
             "end": actual_en,
             "duration_sec": round(actual_en - actual_st, 2),
-            "frame_count": len(frames_rgb),
-            "fps": out_fps,
+            "frame_count": len(frames_timed),
+            "fps": est_fps,
             "width": w,
             "height": h,
             "size_mb": size_mb,
             "codec": codec_used,
+            "has_audio": False,
         }, ""
     except Exception as exc:
         tmp_out.unlink(missing_ok=True)
@@ -2404,24 +2599,37 @@ def extract_video_clip(
     *,
     cookies_from_browser: str = "",
     cookie_file: str = "",
+    zoom_region: str = "",
     max_duration: float = 20.0,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Exports a compact native `.mp4` clip `[start_sec, end_sec]` (clamped to 1..20s) for native VLM playback.
+    """Exports a compact silent native `.mp4` clip `[start_sec, end_sec]` (clamped to <=20s) for native VLM playback.
 
     Reuses the exact 4-tier zero-full-download resolution chain (`local_1080p` -> `ranged_1080p` ->
     `local_720p` -> fallback `downloaded_720p`) and requires zero external `ffmpeg` binary.
     """
     st = max(0.0, float(start_sec))
-    en = float(end_sec)
-    if en <= st + 0.5:
+    en = max(0.0, float(end_sec))
+    if en < st:
+        st, en = en, st
+    if (en - st) < 0.25:
+        # Single timestamp point -> expand into a 6s contextual clip centered near the point
         st = max(0.0, st - 2.5)
         en = st + 6.0
     if en - st > max_duration:
         en = st + max_duration
 
+    crop_box = parse_zoom_region(zoom_region)
+    rtag = (
+        "_crop_"
+        + hashlib.sha1(f"{crop_box[0]:.3f},{crop_box[1]:.3f},{crop_box[2]:.3f},{crop_box[3]:.3f}".encode("ascii")).hexdigest()[:6]
+        if crop_box is not None
+        else ""
+    )
     clips_dir = visual_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
-    out_path = clips_dir / f"clip_{int(round(st)):05d}s_{int(round(en)):05d}s.mp4"
+    st_s, st_cs = divmod(int(round(st * 100)), 100)
+    en_s, en_cs = divmod(int(round(en * 100)), 100)
+    out_path = clips_dir / f"clip_{st_s:05d}s_{st_cs:02d}_{en_s:05d}s_{en_cs:02d}{rtag}.mp4"
 
     meta: dict[str, Any] | None = None
     source_tier = ""
@@ -2430,36 +2638,53 @@ def extract_video_clip(
     # Tier 1: Local cached 1080p
     local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080)
     if local_1080 is not None:
-        meta, err = _cut_clip_pyav(local_1080, out_path, st, en)
+        meta, err = _cut_clip_pyav(local_1080, out_path, st, en, crop_box=crop_box)
         if meta:
             source_tier = "local_1080p"
 
-    # Tier 2: On-demand 1080p HTTP-Range direct seek
+    # Tier 2: On-demand 1080p HTTP-Range direct seek (skip downgrade if local_720p is already sharper!)
     local_720 = _find_cached_video_stream(media_cache_dir, max_height=720)
-    if meta is None:
+    local_h, local_dur = _probe_local_video_info(local_720) if local_720 is not None else (0, 0.0)
+    min_remote_h = (local_h + 1) if local_h >= 480 else 0
+    beyond_local_eof = local_dur > 0.5 and st >= local_dur + 0.5
+
+    if meta is None and not beyond_local_eof:
         remote_urls, remote_hdrs, r_err = resolve_direct_video_stream_urls(
             target,
             max_height=1080,
             cookies_from_browser=cookies_from_browser,
             cookie_file=cookie_file,
             fast_fail=(local_720 is not None),
+            min_height=min_remote_h,
         )
+        remote_failed = False
         for r_url in remote_urls:
-            meta, err = _cut_clip_pyav(r_url, out_path, st, en, http_headers=remote_hdrs)
+            meta, err = _cut_clip_pyav(
+                r_url, out_path, st, en, http_headers=remote_hdrs, crop_box=crop_box, min_src_height=min_remote_h
+            )
             if meta:
                 source_tier = "ranged_1080p"
                 break
+            remote_failed = True
+        if meta is None and remote_failed:
+            _invalidate_remote_stream_cache(
+                target,
+                max_height=1080,
+                cookies_from_browser=cookies_from_browser,
+                cookie_file=cookie_file,
+                min_height=min_remote_h,
+            )
         if meta is None and r_err and not err:
             err = r_err
 
     # Tier 3: Instant local cached 720p
     if meta is None and local_720 is not None:
-        meta, err = _cut_clip_pyav(local_720, out_path, st, en)
+        meta, err = _cut_clip_pyav(local_720, out_path, st, en, crop_box=crop_box)
         if meta:
             source_tier = "local_720p"
 
-    # Tier 4: Last resort download 720p
-    if meta is None:
+    # Tier 4: Last resort ONLY when no local video exists at all
+    if meta is None and local_720 is None and local_1080 is None:
         video_path, err720 = ensure_video_stream(
             target,
             media_cache_dir=media_cache_dir,
@@ -2469,7 +2694,7 @@ def extract_video_clip(
         )
         if video_path is None:
             return None, err720 or err or "Unable to export video clip."
-        meta, err = _cut_clip_pyav(video_path, out_path, st, en)
+        meta, err = _cut_clip_pyav(video_path, out_path, st, en, crop_box=crop_box)
         if meta:
             source_tier = "downloaded_720p"
 
@@ -2477,6 +2702,7 @@ def extract_video_clip(
         return None, err or "Failed to export MP4 clip."
 
     meta["source_tier"] = source_tier
+    meta["region"] = zoom_region.strip() if crop_box is not None else ""
     meta["start_label"] = format_timestamp(meta["start"])
     meta["end_label"] = format_timestamp(meta["end"])
     meta["deep_link"] = build_timestamp_url(target, meta["start"])

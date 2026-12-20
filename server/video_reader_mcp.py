@@ -481,9 +481,14 @@ def prepare_full_video(
             screen_world_model = vis.get("screen_world_model") or {}
             visual_source = vis.get("visual_source") or "unavailable"
             visual_error = vis.get("visual_error") or ""
+            preserved_legacy_visuals = False
             if not keyframes and existing_cached and existing_cached.get("keyframes"):
+                preserved_legacy_visuals = True
                 keyframes = existing_cached["keyframes"]
                 storyboards = existing_cached.get("storyboards") or []
+                visual_timeline = visual_timeline or existing_cached.get("visual_timeline") or {}
+                visual_events = visual_events or existing_cached.get("visual_events") or []
+                screen_world_model = screen_world_model or existing_cached.get("screen_world_model") or {}
                 visual_source = f"{existing_cached.get('visual_source', 'cached')} (preserved_cache)"
 
         segments = build_video_segments(
@@ -523,8 +528,13 @@ def prepare_full_video(
 
         # Remove internal raw subtitle URLs before persisting
         clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
+        eff_schema = (
+            str(existing_cached.get("schema_version") or "1.4")
+            if (locals().get("preserved_legacy_visuals") and existing_cached)
+            else "2.0"
+        )
         session = {
-            "schema_version": "2.0",
+            "schema_version": eff_schema,
             "video_key": target.video_key,
             "target": {
                 "platform": target.platform,
@@ -554,6 +564,8 @@ def prepare_full_video(
         }
         if existing_cached and existing_cached.get("verified_snippets"):
             session["verified_snippets"] = existing_cached["verified_snippets"]
+        if locals().get("preserved_legacy_visuals") and existing_cached and existing_cached.get("ocr_index"):
+            session["ocr_index"] = existing_cached["ocr_index"]
         if effective_browser:
             session["cookies_from_browser"] = effective_browser
         session_file.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -666,7 +678,7 @@ def read_video_segment(
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
-        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`（强制前后结构化区域代码/UI 文本 Diff）、`"clip"`（导出 1~20s 原生 MP4 动态短视频切片供原生视频多模态模型直看）、`"motion"`（强制运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
+        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`（强制前后结构化区域代码/UI 文本 Diff）、`"clip"`（导出 1~20s 无声纯画面原生 MP4 短视频切片供原生视频多模态模型直看，支持 `zoom_region` 裁剪）、`"motion"`（强制运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
@@ -691,16 +703,16 @@ def read_video_segment(
         t_info = session["target"]
         target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
         sdir = _session_dir(target.video_key)
-        ts_list = _parse_timestamp_spec(zoom_timestamps)
-        if ts_list:
-            z_mode = (zoom_mode or "auto").strip().lower()
-            eff_browser = _resolve_cookies_from_browser(cookies_from_browser, session=session)
-            eff_cookie = _resolve_cookie_file(cookie_file)
-            z_frames: list[dict[str, Any]] = []
-            z_err = ""
-            if z_mode == "clip":
-                clip_st = min(ts_list)
-                clip_en = max(ts_list)
+        z_mode = (zoom_mode or "auto").strip().lower()
+        eff_browser = _resolve_cookies_from_browser(cookies_from_browser, session=session)
+        eff_cookie = _resolve_cookie_file(cookie_file)
+        z_frames: list[dict[str, Any]] = []
+        z_err = ""
+
+        if z_mode == "clip":
+            clip_span = _parse_clip_interval(zoom_timestamps)
+            if clip_span is not None:
+                clip_st, clip_en = clip_span
                 clip_meta, clip_err = extract_video_clip(
                     target,
                     media_cache_dir=sdir / "media",
@@ -709,18 +721,24 @@ def read_video_segment(
                     end_sec=clip_en,
                     cookies_from_browser=eff_browser,
                     cookie_file=eff_cookie,
+                    zoom_region=zoom_region,
                 )
                 if clip_meta:
+                    reg_bit = f" | 裁剪区域 `{clip_meta['region']}`" if clip_meta.get("region") else ""
                     out.append(
-                        "\n## 原生动态短视频切片（Native Video Clip，保留连续动作与原始帧率；如宿主支持原生视频输入可直接用 `read_file` 观看）\n"
+                        "\n## 原生动态短视频切片（Native Video Clip，无声纯画面切片，保留连续动作与原始帧率；如宿主支持原生视频输入可直接用 `read_file` 观看）\n"
                         f"- **短视频切片路径**: `{clip_meta['path']}`\n"
                         f"- **切片信息**: [`{clip_meta['start_label']} → {clip_meta['end_label']}`]({clip_meta['deep_link']}) "
-                        f"（时长 `{clip_meta['duration_sec']}s` | `{clip_meta['width']}x{clip_meta['height']}` @ `{clip_meta['fps']}fps` | "
-                        f"`{clip_meta['size_mb']} MB` | `{clip_meta['codec']}` / `{clip_meta['source_tier']}`）"
+                        f"（无声纯画面，时长 `{clip_meta['duration_sec']}s` | `{clip_meta['width']}x{clip_meta['height']}` @ `{clip_meta['fps']}fps` | "
+                        f"`{clip_meta['size_mb']} MB` | `{clip_meta['codec']}` / `{clip_meta['source_tier']}`{reg_bit}）"
                     )
                 else:
                     out.append(f"\n> 原生短视频切片导出失败（{clip_err}），可改用 `zoom_mode=\"auto\"` 查看高清连拍帧。")
             else:
+                out.append(f"\n> 原生短视频切片提示：无法解析时间区间 `{zoom_timestamps}`（示例：`\"00:10-00:16\"` 或 `\"00:10, 00:16\"`）。")
+        else:
+            ts_list = _parse_timestamp_spec(zoom_timestamps)
+            if ts_list:
                 need_synth = z_mode in ("auto", "motion", "panorama", "diff") and len(ts_list) >= 2
                 z_frames, z_err = extract_precision_frames(
                     target,
@@ -764,6 +782,8 @@ def read_video_segment(
                             ts_b_lbl=str(fb["timestamp_label"]),
                             out_dir=inspected_dir,
                             run_ocr=True,
+                            region_tag=zoom_region,
+                            skip_full_cut_card=(z_mode == "auto"),
                         )
                         if z_mode == "diff" or (rdiff.get("has_changes") and not rdiff.get("is_full_cut")):
                             out.append(format_region_diff_markdown(rdiff, str(fa["timestamp_label"]), str(fb["timestamp_label"])))
@@ -914,7 +934,9 @@ def read_video_segment(
             if include_keyframes and kfs:
                 out.append("- **本段高清关键帧（可用 `read_file` 查看 PPT/代码/图表细节）**:")
                 for kf in kfs:
-                    out.append(f"  - `[{kf['timestamp_label']}]` ({kf['reason']}): `{kf['path']}`")
+                    kf_lbl = kf.get("timestamp_label") or format_timestamp(float(kf.get("timestamp") or 0.0))
+                    kf_rsn = kf.get("reason") or "keyframe"
+                    out.append(f"  - `[{kf_lbl}]` ({kf_rsn}): `{kf.get('path', '')}`")
             out.append("\n### 逐字稿内容")
             out.append(body_text)
         accumulated_chars += seg_chars
@@ -966,11 +988,11 @@ def search_in_video(
             return f"在 `{vk}` 中未找到类型为 `{event_type}` 的视觉事件或语音锚点。"
         return f"# 视频事件检索：`{event_type}`（命中 {len(ev_hits)} 处）\n\n" + "\n".join(ev_hits)
 
-    # 3. Direct Visual Semantic Search (`visual_query="棋盘格贴图"` / `"3D wireframe"`)
+    # 3. Direct Visual Semantic Search (`visual_query="棋盘格贴图"` / `"3D wireframe"`) when neither keyword nor event_type is set
     vq = (visual_query or "").strip()
-    if vq and not (keyword or "").strip():
+    if vq and not (keyword or "").strip() and not (event_type or "").strip():
         sem_hits, sem_note, _ = search_visual_semantic(
-            session, visual_dir, vq, target, top_k=min(limit, 8), allow_download=True
+            session, visual_dir, vq, target, top_k=min(limit, 8), min_sim=0.068, allow_download=True
         )
         if not sem_hits:
             return f"在 `{vk}` 视觉语义检索 `{vq}` 未命中可用结果。{sem_note}"
@@ -985,16 +1007,17 @@ def search_in_video(
     # Layer A: Transcript cues search
     cues: list[dict[str, Any]] = session.get("cues") or []
     scored_hits: list[tuple[int, str]] = []
-    for i, cue in enumerate(cues):
-        txt_low = cue["text"].lower()
-        matched_count = sum(1 for term in terms if term in txt_low)
-        if matched_count > 0:
-            prev_txt = cues[i - 1]["text"] if i > 0 else ""
-            next_txt = cues[i + 1]["text"] if i + 1 < len(cues) else ""
-            ts_lbl = format_timestamp(cue["start"])
-            link = build_timestamp_url(target, cue["start"])
-            context = " / ".join(x for x in (prev_txt, f"**{cue['text']}**", next_txt) if x)
-            scored_hits.append((matched_count, f"- [`{ts_lbl}`]({link}) {context}"))
+    if terms:
+        for i, cue in enumerate(cues):
+            txt_low = cue["text"].lower()
+            matched_count = sum(1 for term in terms if term in txt_low)
+            if matched_count > 0:
+                prev_txt = cues[i - 1]["text"] if i > 0 else ""
+                next_txt = cues[i + 1]["text"] if i + 1 < len(cues) else ""
+                ts_lbl = format_timestamp(cue["start"])
+                link = build_timestamp_url(target, cue["start"])
+                context = " / ".join(x for x in (prev_txt, f"**{cue['text']}**", next_txt) if x)
+                scored_hits.append((matched_count, f"- [`{ts_lbl}`]({link}) {context}"))
     scored_hits.sort(key=lambda x: x[0], reverse=True)
     text_hits = [line for _, line in scored_hits[:limit]]
     if text_hits:
@@ -1003,12 +1026,28 @@ def search_in_video(
     # Layer B: Lazy Full-Keyframe Layout OCR search (recovers garbled ASR terms/code/formulas!)
     ocr_note = ""
     ocr_hits: list[str] = []
-    if search_visuals and (session.get("keyframes") or []):
+    if terms and search_visuals and (session.get("keyframes") or []):
+        all_kfs = session.get("keyframes") or []
+        ocr_cap = max(30, min(90, len(all_kfs)))
         ocr_idx = session.get("ocr_index")
-        if not ocr_idx or not (ocr_idx.get("items") or []):
-            ocr_cap = max(30, min(60, len(session.get("keyframes") or [])))
-            ocr_idx = build_clean_deck_ocr_index(session, max_frames=ocr_cap)
-            if ocr_idx.get("items"):
+        ocr_items = (ocr_idx or {}).get("items") or []
+        valid_kf_disk = sum(1 for k in all_kfs[:ocr_cap] if k.get("path") and Path(str(k["path"])).is_file())
+        legacy_missing_blocks = (
+            bool(ocr_items)
+            and (ocr_idx or {}).get("engine") == "rapidocr_onnxruntime"
+            and all("blocks" not in it for it in ocr_items)
+            and valid_kf_disk > 0
+        )
+        incomplete_legacy_coverage = (
+            bool(ocr_items)
+            and (ocr_idx or {}).get("engine") == "rapidocr_onnxruntime"
+            and len(ocr_items) < valid_kf_disk
+            and valid_kf_disk <= ocr_cap
+        )
+        if not ocr_idx or not ocr_items or legacy_missing_blocks or incomplete_legacy_coverage:
+            new_ocr_idx = build_clean_deck_ocr_index(session, max_frames=ocr_cap)
+            if new_ocr_idx.get("items"):
+                ocr_idx = new_ocr_idx
                 session["ocr_index"] = ocr_idx
                 try:
                     (_session_dir(vk) / "session.json").write_text(
@@ -1026,8 +1065,10 @@ def search_in_video(
         if ocr_hits:
             sections.append(f"## 画面文字命中（全关键帧 OCR，{len(ocr_hits)} 处）{ocr_note}\n" + "\n".join(ocr_hits))
 
-    # Layer C: Local SigLIP 2 Visual Semantic Search (explicit `visual_query` OR automatic offline fallback when text+OCR missed!)
+    # Layer C: Local SigLIP 2 Visual Semantic Search (explicit `visual_query` OR high-precision automatic offline fallback!)
     sem_hits: list[str] = []
+    sem_note = ""
+    is_explicit_vq = bool(vq)
     sem_q = vq or (keyword.strip() if (search_visuals and not text_hits and not ocr_hits and (session.get("keyframes") or [])) else "")
     if sem_q and (session.get("keyframes") or []):
         sem_hits, sem_note, _ = search_visual_semantic(
@@ -1036,13 +1077,18 @@ def search_in_video(
             sem_q,
             target,
             top_k=min(limit, 6),
-            allow_download=bool(vq),  # automatic fallback stays strictly offline/cached so zero surprise download!
+            min_sim=0.068 if is_explicit_vq else 0.115,
+            min_z=None if is_explicit_vq else 1.5,
+            allow_download=is_explicit_vq,  # automatic fallback stays strictly offline/cached so zero surprise download!
         )
         if sem_hits:
-            hdr_lbl = "视觉语义命中（SigLIP2）" if vq else "视觉语义兜底命中（SigLIP2，逐字稿与 OCR 未命中时自动语义搜图）"
+            hdr_lbl = "视觉语义命中（SigLIP2）" if is_explicit_vq else "视觉语义兜底命中（SigLIP2，逐字稿与 OCR 未命中时自动语义搜图）"
             sections.append(f"## {hdr_lbl}（{len(sem_hits)} 帧）{sem_note}\n" + "\n".join(sem_hits))
+        elif is_explicit_vq:
+            sections.append(f"## 视觉语义检索（SigLIP2）\n> 未命中 `{vq}`。{sem_note}")
 
-    # Layer D: Optional combined event filter when both keyword and event_type are supplied
+    # Layer D: Optional combined event filter when event_type is supplied alongside keyword or visual_query
+    ev_hits: list[str] = []
     if (event_type or "").strip():
         ev_hits = query_visual_events(session, target, event_type=event_type, max_hits=min(limit, 12))
         if ev_hits:
@@ -1050,11 +1096,43 @@ def search_in_video(
 
     if not sections:
         extra_tip = f" {ocr_note}" if ocr_note else ""
-        return f"在 `{vk}` 全片逐字稿、画面 OCR 与本地视觉语义中均未找到包含 `{keyword}` 的内容。{extra_tip}"
+        return f"在 `{vk}` 全片逐字稿、画面 OCR 与本地视觉语义中均未找到包含 `{keyword or vq}` 的内容。{extra_tip}"
 
-    total_found = len(text_hits) + len(ocr_hits) + len(sem_hits)
+    total_found = len(text_hits) + len(ocr_hits) + len(sem_hits) + len(ev_hits)
     query_label = f"{keyword} / 视觉:{vq}" if (keyword.strip() and vq) else (keyword.strip() or vq)
     return f"# 视频内跨模态检索 `{query_label}`（共命中 {total_found} 处，优先多词全匹配）\n\n" + "\n\n".join(sections)
+
+
+def _parse_clip_interval(spec: str) -> tuple[float, float] | None:
+    """Parses a raw `[start, end]` interval for `zoom_mode="clip"` without discrete stepping or 36-frame caps.
+
+    Handles reversed endpoints (`"00:20-00:14"` -> `(14.0, 20.0)`), sub-second bounds (`"00:09.2-00:11.8"`),
+    burst syntax (`"00:02-00:12@0.1"` -> `(2.0, 12.0)`), comma pairs (`"00:10, 00:16"`), and single points.
+    """
+    pts: list[float] = []
+    for raw_tok in (spec or "").split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if "-" in tok and not tok.startswith("-"):
+            range_str = tok.rpartition("@")[0] if "@" in tok else tok
+            if range_str.count("-") == 1:
+                a_str, b_str = range_str.split("-", 1)
+                if "@" not in tok and ":" in b_str and b_str.count(":") > a_str.count(":"):
+                    b_str = b_str.rpartition(":")[0]
+                try:
+                    pts.append(max(0.0, float(parse_timestamp_str(a_str))))
+                    pts.append(max(0.0, float(parse_timestamp_str(b_str))))
+                    continue
+                except ValueError:
+                    pass
+        try:
+            pts.append(max(0.0, float(parse_timestamp_str(tok))))
+        except ValueError:
+            continue
+    if not pts:
+        return None
+    return (min(pts), max(pts))
 
 
 def _parse_timestamp_spec(spec: str) -> list[float]:
