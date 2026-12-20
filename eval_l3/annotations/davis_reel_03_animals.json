@@ -1,6 +1,6 @@
-{
+﻿{
   "video_id": "davis_reel_03_animals",
-  "review_status": "human-verified",
+  "review_status": "ai-draft",
   "visual_queries": [
     {
       "id": "davis_reel_03_animals_VQ01",
@@ -13,7 +13,7 @@
           3.417
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ02",
@@ -26,7 +26,7 @@
           7.167
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ03",
@@ -39,7 +39,7 @@
           11.5
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ04",
@@ -52,7 +52,7 @@
           14.833
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ05",
@@ -65,7 +65,7 @@
           18.167
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ06",
@@ -78,7 +78,7 @@
           21.417
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ07",
@@ -91,7 +91,7 @@
           23.5
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ08",
@@ -104,7 +104,7 @@
           27.667
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ09",
@@ -117,7 +117,7 @@
           31.417
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_03_animals_VQ10",
@@ -130,7 +130,7 @@
           33.5
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     }
   ],
   "blind_questions": []

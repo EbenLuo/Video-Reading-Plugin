@@ -1,8 +1,8 @@
 """Tier-1 Whole-Video L3 Indexing Orchestrator (P1-Lite + P3 SigLIP2 NaFlex + P4 CED-Mini).
 
 Enforces strict serial GPU execution via ModelHost and saves:
-- `l3_tier1.json`   (schema_version="2.0-l3", camera shots, merged audio events, novelty peaks, telemetry)
-- `l3_semantic.npz` (SigLIP 2 Base-NaFlex float16 embeddings + logit_scale/bias + shot_ids)
+- `l3_tier1.json`   (schema_version="2.0-l3", camera shots, merged audio events, onset-visual clicks, novelty peaks, telemetry)
+- `l3_semantic.npz` (SigLIP 2 Base-NaFlex float16 embeddings + logit_scale/bias + shot_ids + blank_mask)
 - `l3_audio.npz`    (RMS dB + spectral flux z-score envelopes)
 """
 
@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from .audio_events import AudioAnalysisResult, analyze_audio_events
+from .audio_events import AudioAnalysisResult, analyze_audio_events, match_onset_visual_clicks
 from .camera_motion import CameraMotionReport, analyze_camera_motion
 from .config import apply_l3_cache_env
 from .media_io import decode_audio_to_16k_mono, decode_video_rgb_pts
@@ -26,18 +26,65 @@ from .semantic_index import (
     build_siglip2_index,
 )
 
+_SIBLING_AUDIO_EXTS = (".m4a", ".m4s", ".mp3", ".wav", ".opus", ".webm", ".aac", ".ogg", ".flac")
 
-def _assign_shot_ids(timestamps: list[float], cam: CameraMotionReport) -> list[int]:
+
+def _find_sibling_audio(video_path: Path) -> Path | None:
+    """Auto-detects Bilibili/YouTube sibling separate audio files (e.g. `audio.m4a`) when video is video-only."""
+    parent = video_path.parent
+    stem = video_path.stem
+    candidates: list[Path] = []
+    for ext in _SIBLING_AUDIO_EXTS:
+        candidates.append(parent / f"audio{ext}")
+        candidates.append(parent / f"{stem}_audio{ext}")
+        candidates.append(parent / f"{stem}{ext}")
+    for c in candidates:
+        if c != video_path and c.exists() and c.stat().st_size > 0:
+            return c
+    return None
+
+
+def _assign_shot_ids(
+    timestamps: list[float],
+    cam: CameraMotionReport,
+    *,
+    frame_indices: list[int] | None = None,
+) -> list[int]:
+    """Maps each semantic frame cleanly to its shot_id without falling through gaps to the last shot."""
     if not cam.shots:
-        return [0] * len(timestamps)
+        return [-1] * len(timestamps)
+
+    if frame_indices is not None and len(frame_indices) == len(timestamps):
+        out_idx: list[int] = []
+        for fi in frame_indices:
+            matched = None
+            for sh in cam.shots:
+                if sh.start_idx <= fi <= sh.end_idx:
+                    matched = sh.shot_id
+                    break
+            if matched is None:
+                # Nearest shot by index distance
+                matched = min(
+                    cam.shots,
+                    key=lambda sh: min(abs(fi - sh.start_idx), abs(fi - sh.end_idx)),
+                ).shot_id
+            out_idx.append(matched)
+        return out_idx
+
     out: list[int] = []
     for t in timestamps:
-        sid = cam.shots[-1].shot_id
+        matched_sid = None
         for sh in cam.shots:
             if sh.start_sec - 1e-3 <= t <= sh.end_sec + 1e-3:
-                sid = sh.shot_id
+                matched_sid = sh.shot_id
                 break
-        out.append(sid)
+        if matched_sid is None:
+            # Nearest shot boundary in time (NEVER silently jump to cam.shots[-1]!)
+            matched_sid = min(
+                cam.shots,
+                key=lambda sh: min(abs(t - sh.start_sec), abs(t - sh.end_sec)),
+            ).shot_id
+        out.append(matched_sid)
     return out
 
 
@@ -60,6 +107,7 @@ def run_tier1_index(
 ) -> dict[str, Any]:
     """Runs the complete Tier-1 L3 indexing pipeline on a local video/audio pair."""
     apply_l3_cache_env()
+    vpath = Path(video_path)
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     mh = host or get_model_host()
@@ -68,7 +116,7 @@ def run_tier1_index(
     # Stage 1: Single RGB decode @ camera_fps (512px wide) -> P1-Lite Camera Motion & Shot Cuts
     t0 = time.perf_counter()
     frames_cam, ts_cam, vmeta = decode_video_rgb_pts(
-        video_path,
+        vpath,
         target_fps=camera_fps,
         max_width=512,
         dim_align=2,
@@ -81,26 +129,11 @@ def run_tier1_index(
     cam_report = analyze_camera_motion(frames_cam, ts_cam, work_width=512)
     t_cam = time.perf_counter() - t0
 
-    # Stage 2: P4 Audio Events (CPU ONNX CED-Mini + Layer-2 transients/prosody, 0 VRAM)
-    audio_res: AudioAnalysisResult | None = None
-    audio_npz_path: Path | None = None
-    t_audio = 0.0
-    if run_audio:
-        t0 = time.perf_counter()
-        a_src = audio_path if (audio_path is not None and Path(audio_path).exists()) else video_path
-        wav, _ = decode_audio_to_16k_mono(a_src, start_sec=start_sec, end_sec=end_sec)
-        if len(wav) > 0:
-            audio_res = analyze_audio_events(wav, speech_cues=speech_cues, run_neural_tagger=True)
-            audio_npz_path = audio_res.save_npz(out_p / "l3_audio.npz")
-        t_audio = time.perf_counter() - t0
-
-    # Stage 3: P3 Visual Semantic Index (SigLIP 2 Base-NaFlex BF16 via ModelHost)
-    sem_idx: SigLIP2SemanticIndex | None = None
-    sem_npz_path: Path | None = None
-    sem_telemetry: dict[str, Any] = {}
-    novelty_peaks: list[dict[str, Any]] = []
+    # Extract semantic subset early and release full `frames_cam` list to reduce peak RAM!
+    sem_frames: list[np.ndarray] = []
+    sem_ts: list[float] = []
+    sem_shots: list[int] = []
     if run_siglip and frames_cam:
-        # Subsample frames_cam to ~semantic_fps + always include first frame of every shot!
         min_dt = (1.0 / float(semantic_fps)) if semantic_fps > 0 else 0.0
         shot_starts = {sh.start_idx for sh in cam_report.shots}
         sel_idx: list[int] = []
@@ -111,8 +144,45 @@ def run_tier1_index(
                 last_t = t
         sem_frames = [frames_cam[i] for i in sel_idx]
         sem_ts = [ts_cam[i] for i in sel_idx]
-        sem_shots = _assign_shot_ids(sem_ts, cam_report)
+        sem_shots = _assign_shot_ids(sem_ts, cam_report, frame_indices=sel_idx)
+    frames_cam.clear()
 
+    # Stage 2: P4 Audio Events (CPU ONNX CED-Mini + Layer-2 transients/prosody, 0 VRAM)
+    audio_res: AudioAnalysisResult | None = None
+    audio_npz_path: Path | None = None
+    resolved_audio_path: Path | None = None
+    onset_visual_clicks: list[dict[str, float]] = []
+    t_audio = 0.0
+    if run_audio:
+        t0 = time.perf_counter()
+        if audio_path is not None and Path(audio_path).exists():
+            resolved_audio_path = Path(audio_path)
+            a_src: Path = resolved_audio_path
+        elif not vmeta.get("has_audio"):
+            sib = _find_sibling_audio(vpath)
+            resolved_audio_path = sib
+            a_src = sib if sib is not None else vpath
+        else:
+            a_src = vpath
+
+        wav, _ = decode_audio_to_16k_mono(a_src, start_sec=start_sec, end_sec=end_sec)
+        if len(wav) > 0:
+            audio_res = analyze_audio_events(wav, speech_cues=speech_cues, run_neural_tagger=True)
+            audio_npz_path = audio_res.save_npz(out_p / "l3_audio.npz")
+            if cam_report.frame_motion_energy:
+                onset_visual_clicks = match_onset_visual_clicks(
+                    audio_res.onset_peaks,
+                    cam_report.timestamps,
+                    cam_report.frame_motion_energy,
+                )
+        t_audio = time.perf_counter() - t0
+
+    # Stage 3: P3 Visual Semantic Index (SigLIP 2 Base-NaFlex BF16 via ModelHost)
+    sem_idx: SigLIP2SemanticIndex | None = None
+    sem_npz_path: Path | None = None
+    sem_telemetry: dict[str, Any] = {}
+    novelty_peaks: list[dict[str, Any]] = []
+    if run_siglip and sem_frames:
         sem_idx, sem_telemetry = build_siglip2_index(
             sem_frames,
             sem_ts,
@@ -123,6 +193,7 @@ def run_tier1_index(
             host=mh,
             unload_after=True,
         )
+        sem_frames.clear()
         sem_npz_path = sem_idx.save_npz(out_p / "l3_semantic.npz")
 
         nz = sem_idx.novelty["novelty_z"]
@@ -149,17 +220,24 @@ def run_tier1_index(
     )
     nvml_device_peak_mb = float(sem_telemetry.get("nvml_device_peak_mb") or 0.0)
 
+    audio_summary: dict[str, Any] = (
+        audio_res.to_summary_dict() if audio_res else {"event_count": 0, "note": "no_audio"}
+    )
+    if onset_visual_clicks:
+        audio_summary["onset_visual_clicks"] = onset_visual_clicks[:60]
+
     manifest: dict[str, Any] = {
         "schema_version": "2.0-l3",
-        "video_path": str(Path(video_path).resolve()),
-        "audio_path": str(Path(audio_path).resolve()) if audio_path else None,
+        "video_path": str(vpath.resolve()),
+        "audio_path": str(resolved_audio_path.resolve()) if resolved_audio_path else None,
         "video_meta": vmeta,
         "camera_motion": cam_report.to_dict(),
-        "audio_summary": audio_res.to_summary_dict() if audio_res else {"event_count": 0, "note": "no_audio"},
+        "audio_summary": audio_summary,
         "semantic_summary": {
             "model_id": siglip_model_id,
             "max_num_patches": max_num_patches,
             "indexed_frames": len(sem_idx.timestamps) if sem_idx else 0,
+            "blank_frames": int(sem_idx.frame_is_blank.sum()) if sem_idx else 0,
             "logit_scale": round(sem_idx.logit_scale, 4) if sem_idx else None,
             "logit_bias": round(sem_idx.logit_bias, 4) if sem_idx else None,
             "novelty_peaks": novelty_peaks,

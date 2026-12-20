@@ -1,6 +1,6 @@
-{
+﻿{
   "video_id": "davis_reel_05_dance_stunts",
-  "review_status": "human-verified",
+  "review_status": "ai-draft",
   "visual_queries": [
     {
       "id": "davis_reel_05_dance_stunts_VQ01",
@@ -13,7 +13,7 @@
           2.5
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ02",
@@ -26,7 +26,7 @@
           6.25
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ03",
@@ -39,7 +39,7 @@
           9.292
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ04",
@@ -52,7 +52,7 @@
           12.25
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ05",
@@ -65,7 +65,7 @@
           13.708
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ06",
@@ -78,7 +78,7 @@
           15.875
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ07",
@@ -91,7 +91,7 @@
           18.833
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ08",
@@ -104,7 +104,7 @@
           21.542
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ09",
@@ -117,7 +117,7 @@
           24.875
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_05_dance_stunts_VQ10",
@@ -130,7 +130,7 @@
           26.958
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     }
   ],
   "blind_questions": []

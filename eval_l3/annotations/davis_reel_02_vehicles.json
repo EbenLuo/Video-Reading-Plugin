@@ -1,6 +1,6 @@
-{
+﻿{
   "video_id": "davis_reel_02_vehicles",
-  "review_status": "human-verified",
+  "review_status": "ai-draft",
   "visual_queries": [
     {
       "id": "davis_reel_02_vehicles_VQ01",
@@ -13,7 +13,7 @@
           2.167
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ02",
@@ -26,7 +26,7 @@
           3.833
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ03",
@@ -39,7 +39,7 @@
           6.958
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ04",
@@ -52,7 +52,7 @@
           10.292
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ05",
@@ -65,7 +65,7 @@
           13.417
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ06",
@@ -78,7 +78,7 @@
           15.208
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ07",
@@ -91,7 +91,7 @@
           17.667
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ08",
@@ -104,7 +104,7 @@
           20.292
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ09",
@@ -117,7 +117,7 @@
           22.375
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_02_vehicles_VQ10",
@@ -130,7 +130,7 @@
           23.958
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     }
   ],
   "blind_questions": []

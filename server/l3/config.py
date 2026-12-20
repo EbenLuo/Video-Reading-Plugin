@@ -1,8 +1,8 @@
 """Centralized path & environment configuration for Route B (L3) assets.
 
 Keeps large model caches, weights, evaluation media, and isolated L3 plugin data
-on `D:\\video-l3-data` (configurable via `L3_DATA_DIR`) so C: and Route A caches
-remain untouched.
+on `D:\\video-l3-data` (configurable via `L3_DATA_DIR`, with safe home-dir
+fallback if `D:\\` does not exist) so C: and Route A caches remain untouched.
 """
 
 from __future__ import annotations
@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_L3_DATA_DIR = Path(r"D:\video-l3-data")
+
+
+def _default_l3_root() -> Path:
+    if os.name == "nt" and Path("D:\\").exists():
+        return DEFAULT_L3_DATA_DIR
+    return Path.home() / ".cache" / "video-l3-data"
 
 
 @dataclass(frozen=True)
@@ -38,10 +44,17 @@ class L3Paths:
 
 
 def get_l3_paths(root_override: str | Path | None = None) -> L3Paths:
-    raw = str(root_override) if root_override else os.environ.get("L3_DATA_DIR", "").strip()
-    root = Path(raw).expanduser() if raw else DEFAULT_L3_DATA_DIR
-    eval_raw = os.environ.get("L3_EVAL_MEDIA_DIR", "").strip()
-    eval_dir = Path(eval_raw).expanduser() if eval_raw else root / "eval_media"
+    override_str = str(root_override).strip() if root_override is not None else ""
+    if override_str:
+        root = Path(override_str).expanduser()
+        # Explicit root_override MUST isolate eval_media_dir under the overridden root
+        # rather than leaking back to an earlier import-time L3_EVAL_MEDIA_DIR.
+        eval_dir = root / "eval_media"
+    else:
+        env_root = os.environ.get("L3_DATA_DIR", "").strip()
+        root = Path(env_root).expanduser() if env_root else _default_l3_root()
+        eval_raw = os.environ.get("L3_EVAL_MEDIA_DIR", "").strip()
+        eval_dir = Path(eval_raw).expanduser() if eval_raw else root / "eval_media"
     return L3Paths(
         root=root,
         hf_cache=root / "hf_cache",
@@ -53,19 +66,38 @@ def get_l3_paths(root_override: str | Path | None = None) -> L3Paths:
     )
 
 
-def apply_l3_cache_env(paths: L3Paths | None = None, *, create_dirs: bool = True) -> L3Paths:
-    """Sets Hugging Face, PyTorch Hub, and Ultralytics cache env vars before model imports."""
+def apply_l3_cache_env(
+    paths: L3Paths | None = None,
+    *,
+    create_dirs: bool = True,
+    override: bool | None = None,
+) -> L3Paths:
+    """Sets Hugging Face, PyTorch Hub, and Ultralytics cache env vars before model imports.
+
+    When an explicit `paths` object is passed, `override` defaults to `True` so callers
+    actually switch cache env vars instead of hitting a silent `setdefault` no-op.
+    When `paths is None` (e.g. package import time), `override` defaults to `False`.
+    """
     resolved = paths or get_l3_paths()
+    should_override = (paths is not None) if override is None else bool(override)
     if create_dirs:
         try:
             resolved.ensure_dirs()
         except OSError:
             pass
-    os.environ.setdefault("L3_DATA_DIR", str(resolved.root))
-    os.environ.setdefault("HF_HOME", str(resolved.hf_cache))
-    os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(resolved.hf_cache / "hub"))
-    os.environ.setdefault("TORCH_HOME", str(resolved.torch_cache))
-    os.environ.setdefault("YOLO_CONFIG_DIR", str(resolved.ultralytics_dir))
-    os.environ.setdefault("ULTRALYTICS_SETTINGS_DIR", str(resolved.ultralytics_dir))
-    os.environ.setdefault("L3_EVAL_MEDIA_DIR", str(resolved.eval_media_dir))
+
+    env_map = {
+        "L3_DATA_DIR": str(resolved.root),
+        "HF_HOME": str(resolved.hf_cache),
+        "HUGGINGFACE_HUB_CACHE": str(resolved.hf_cache / "hub"),
+        "TORCH_HOME": str(resolved.torch_cache),
+        "YOLO_CONFIG_DIR": str(resolved.ultralytics_dir),
+        "ULTRALYTICS_SETTINGS_DIR": str(resolved.ultralytics_dir),
+        "L3_EVAL_MEDIA_DIR": str(resolved.eval_media_dir),
+    }
+    for key, val in env_map.items():
+        if should_override:
+            os.environ[key] = val
+        else:
+            os.environ.setdefault(key, val)
     return resolved

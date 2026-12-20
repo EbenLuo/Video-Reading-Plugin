@@ -58,8 +58,9 @@ def evaluate_visual_queries(
     *,
     host: ModelHost,
     slack_sec: float = 3.0,
+    use_production_gating: bool = True,
 ) -> dict[str, Any]:
-    """Evaluates blind text-free visual queries: Recall@1, Recall@5, MRR."""
+    """Evaluates blind text-free visual queries with production gating ON by default."""
     if not queries:
         return {"count": 0, "recall@1": 0.0, "recall@5": 0.0, "mrr": 0.0}
     texts = [str(q["query"]) for q in queries]
@@ -76,15 +77,23 @@ def evaluate_visual_queries(
         if idx is None:
             continue
         gold_windows = q["gold_windows"]
-        hits = idx.search_with_text_embedding(
-            emb,
-            str(q["query"]),
-            top_k=5,
-            nms_sec=3.0,
-            min_floor_prob=0.0,
-            min_sigmoid_prob=0.0,  # Evaluate pure ranking + record calibrated prob separately
-            min_z_score=-99.0,
-        )
+        if use_production_gating:
+            hits = idx.search_with_text_embedding(
+                emb,
+                str(q["query"]),
+                top_k=5,
+                nms_sec=3.0,
+            )
+        else:
+            hits = idx.search_with_text_embedding(
+                emb,
+                str(q["query"]),
+                top_k=5,
+                nms_sec=3.0,
+                min_floor_prob=0.0,
+                min_sigmoid_prob=0.0,
+                min_z_score=-99.0,
+            )
 
         first_hit_rank = 0
         for h in hits:

@@ -7,6 +7,7 @@ or >=4 FPS (sees all 12 codes), dictating whether `clip_slowmo_025x.mp4` must be
 
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -24,9 +25,17 @@ def generate_host_fps_probe_mp4(
     fps: int = 30,
 ) -> dict[str, Any]:
     """Creates a crisp high-contrast flash-code MP4 and returns the ground-truth code schedule."""
+    if not math.isfinite(duration_sec) or duration_sec <= 0:
+        raise ValueError(f"duration_sec must be > 0, got {duration_sec!r}")
+    if not math.isfinite(flash_hz) or flash_hz <= 0:
+        raise ValueError(f"flash_hz must be > 0, got {flash_hz!r}")
+    if int(fps) < 1:
+        raise ValueError(f"fps must be >= 1, got {fps!r}")
+    fps_i = int(fps)
+
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    n_codes = int(round(duration_sec * flash_hz))
+    n_codes = max(1, int(round(duration_sec * flash_hz)))
     codes = [f"{1000 + (i + 1) * 73:04d}" for i in range(n_codes)]
     palette = [
         (30, 60, 140),
@@ -35,16 +44,16 @@ def generate_host_fps_probe_mp4(
         (135, 95, 25),
     ]
 
-    total_frames = int(round(duration_sec * fps))
+    total_frames = max(1, int(round(duration_sec * fps_i)))
     with av.open(str(p), mode="w", format="mp4", options={"movflags": "faststart"}) as out:
-        stream = out.add_stream("libx264", rate=fps)
-        stream.width = 640
-        stream.height = 360
-        stream.pix_fmt = "yuv420p"
-        stream.options = {"preset": "veryfast", "crf": "18"}
+        stream = out.add_stream("libx264", rate=fps_i)
+        stream.codec_context.width = 640
+        stream.codec_context.height = 360
+        stream.codec_context.pix_fmt = "yuv420p"
+        stream.codec_context.options = {"preset": "veryfast", "crf": "18"}
 
         for fi in range(total_frames):
-            t = fi / float(fps)
+            t = fi / float(fps_i)
             c_idx = min(n_codes - 1, int(t * flash_hz))
             code = codes[c_idx]
             bg = palette[c_idx % len(palette)]
@@ -63,7 +72,7 @@ def generate_host_fps_probe_mp4(
             )
             vf = av.VideoFrame.from_ndarray(img, format="rgb24").reformat(format="yuv420p")
             vf.pts = fi
-            vf.time_base = Fraction(1, fps)
+            vf.time_base = Fraction(1, fps_i)
             for pkt in stream.encode(vf):
                 out.mux(pkt)
         for pkt in stream.encode(None):

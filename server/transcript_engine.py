@@ -40,12 +40,47 @@ def _parse_vtt_or_srt_time(raw: str) -> float:
     return parse_timestamp_str(raw)
 
 
-def deduplicate_and_compact_cues(raw_cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Removes rolling karaoke overlap from auto-captions and merges micro-fragments cleanly."""
+_NON_SPEECH_MARKER_RE = re.compile(
+    r"^(?:\[(?:music|applause|laughter|cheering|sigh|cough|alarm|beep|音乐|掌声|笑声)\]|♪+)$",
+    re.IGNORECASE,
+)
+
+
+def extract_non_speech_caption_markers(raw_cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Preserves caption non-speech sound cues (`[Music]`, `[Applause]`, `♪`, etc.) for P4 fusion."""
+    markers: list[dict[str, Any]] = []
+    for cue in raw_cues:
+        txt = _clean_caption_text(str(cue.get("text") or ""))
+        if not txt or not _NON_SPEECH_MARKER_RE.match(txt):
+            continue
+        start = float(cue.get("start") or 0.0)
+        end = float(cue.get("end") or (start + 2.0))
+        if end < start:
+            end = start + 1.5
+        markers.append({"start": round(start, 2), "end": round(end, 2), "marker": txt})
+    return markers
+
+
+def deduplicate_and_compact_cues(
+    raw_cues: list[dict[str, Any]],
+    *,
+    non_speech_out: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Removes rolling karaoke overlap from auto-captions and merges micro-fragments cleanly.
+
+    If `non_speech_out` list is provided, non-speech caption markers (`[Music]`, `[Applause]`, `♪`)
+    are appended there instead of being discarded so P4 acoustic indexing can leverage them.
+    """
     cleaned: list[dict[str, Any]] = []
     for cue in raw_cues:
         txt = _clean_caption_text(str(cue.get("text") or ""))
-        if not txt or txt in ("[Music]", "[Applause]", "♪"):
+        if not txt:
+            continue
+        if _NON_SPEECH_MARKER_RE.match(txt):
+            if non_speech_out is not None:
+                st = float(cue.get("start") or 0.0)
+                en = float(cue.get("end") or (st + 2.0))
+                non_speech_out.append({"start": round(st, 2), "end": round(max(en, st), 2), "marker": txt})
             continue
         start = float(cue.get("start") or 0.0)
         end = float(cue.get("end") or (start + 2.0))

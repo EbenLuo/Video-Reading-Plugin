@@ -20,6 +20,9 @@ from typing import Any
 TIME_LEAK_PATTERNS = [
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b"),
     re.compile(r"第\s*\d+\s*[分秒]"),
+    re.compile(r"\d+\s*分\s*\d+\s*秒"),
+    re.compile(r"\b\d+m\d+s\b", re.IGNORECASE),
+    re.compile(r"\bt\s*=\s*\d+(?:\.\d+)?\b", re.IGNORECASE),
     re.compile(r"\b\d+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes)\b", re.IGNORECASE),
     re.compile(r"(?:在|大约|约|around|at)\s*\d+(?:\.\d+)?\s*(?:s|秒)\b", re.IGNORECASE),
     re.compile(r"\btimestamp\b", re.IGNORECASE),
@@ -62,6 +65,8 @@ def validate_benchmark(
     stats: dict[str, Any] = {
         "videos": len(manifest),
         "domains": {},
+        "annotated_videos": 0,
+        "missing_annotations": [],
         "total_blind_questions": 0,
         "human_verified_questions": 0,
         "total_visual_queries": 0,
@@ -91,7 +96,9 @@ def validate_benchmark(
 
         ann_path = eval_dir / "annotations" / f"{vid}.json"
         if not ann_path.exists():
+            stats["missing_annotations"].append(vid)
             continue
+        stats["annotated_videos"] += 1
         ann = json.loads(ann_path.read_text(encoding="utf-8"))
         status = ann.get("review_status")
         if status not in VALID_REVIEW_STATUS:

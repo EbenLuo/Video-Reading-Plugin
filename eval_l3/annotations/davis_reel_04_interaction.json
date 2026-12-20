@@ -1,6 +1,6 @@
-{
+﻿{
   "video_id": "davis_reel_04_interaction",
-  "review_status": "human-verified",
+  "review_status": "ai-draft",
   "visual_queries": [
     {
       "id": "davis_reel_04_interaction_VQ01",
@@ -13,7 +13,7 @@
           3.167
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ02",
@@ -26,7 +26,7 @@
           5.25
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ03",
@@ -39,7 +39,7 @@
           6.917
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ04",
@@ -52,7 +52,7 @@
           8.875
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ05",
@@ -65,7 +65,7 @@
           12.667
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ06",
@@ -78,7 +78,7 @@
           15.542
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ07",
@@ -91,7 +91,7 @@
           18.875
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ08",
@@ -104,7 +104,7 @@
           19.917
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ09",
@@ -117,7 +117,7 @@
           23.625
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     },
     {
       "id": "davis_reel_04_interaction_VQ10",
@@ -130,7 +130,7 @@
           26.125
         ]
       ],
-      "review_status": "human-verified"
+      "review_status": "ai-draft"
     }
   ],
   "blind_questions": []

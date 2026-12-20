@@ -1,17 +1,20 @@
 """Pillar 4: Non-speech acoustic event tagging (CED-Mini CPU ONNX) + physical transient & prosody layer.
 
-Audit-hardened design:
-- Zero `torchaudio`, zero `optimum`, zero GPU VRAM (runs `mispeech/ced-mini/model.onnx` on CPU ORT).
-- True multi-label activation check (NEVER `argmax`/`softmax`; applies `sigmoid` when output is logits).
-- Accurate AudioSet 527 ontology mapping (drops `Mouse` rodent trap; routes mouse clicks & impacts
-  to Layer-2 +-50ms spectral-flux onset peaks + visual delta; honestly labels `crowd_chatter`).
-- Per-group thresholds + per-video baseline MAD subtraction + contiguous window merging.
-- Bilingual CN/EN acoustic query dictionary for RRF fusion.
+Audit-hardened guarantees:
+- Zero `torchaudio`, zero `optimum`, zero GPU VRAM (runs cached `mispeech/ced-mini/model.onnx` on CPU ORT).
+- 100% verified `mispeech/ced-mini/config.json` AudioSet-527 label ontology (zero dead comma labels,
+  excludes `Mouse` rodent trap, includes Explosion/Boom/Gunshot/Fusillade/Hammer/Shatter).
+- Sanitizes `NaN`/`Inf` & stereo PCM safely; guards malformed `speech_cues`.
+- Voiced-frame `prosody_emphasis`, salience-first summary capping (zero chronological tail truncation),
+  short-clip-safe p25 MAD baseline, word-boundary bilingual query matching, and `onset ∩ visual_delta` clicks.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,19 +26,22 @@ from scipy.signal import find_peaks, stft
 from .config import apply_l3_cache_env
 from .semantic_index import TimeWindowCandidate
 
-# Clean AudioSet 527 group mapping (strictly excluding `Mouse` rodent!)
+logger = logging.getLogger("video_reader.l3.audio_events")
+
+# 100% verified against `mispeech/ced-mini/config.json` (0 comma-containing labels in CED-Mini!)
+# Strictly excludes `Mouse` (rodent) and uses word-boundary / compound synonyms to prevent false matches.
 AUDIO_EVENT_GROUPS: dict[str, dict[str, Any]] = {
     "laughter": {
-        "labels": {"Laughter", "Giggle", "Snicker", "Chuckle, chortle", "Belly laugh", "Baby laughter"},
+        "labels": {"Laughter", "Giggle", "Snicker", "Chuckle", "Belly laugh", "Baby laughter"},
         "threshold": 0.16,
         "zh": "笑声",
-        "synonyms": ["laugh", "laughter", "giggle", "chuckle", "funny", "笑", "笑声", "大笑", "偷笑", "发笑"],
+        "synonyms": ["laugh", "laughter", "giggle", "chuckle", "snicker", "笑声", "大笑", "偷笑", "发笑", "哄笑"],
     },
     "applause": {
         "labels": {"Applause", "Cheering", "Clapping"},
         "threshold": 0.16,
         "zh": "掌声/欢呼",
-        "synonyms": ["applause", "clap", "clapping", "cheer", "掌声", "鼓掌", "欢呼", "拍手"],
+        "synonyms": ["applause", "clap", "clapping", "cheer", "cheering", "掌声", "鼓掌", "欢呼", "拍手"],
     },
     "music": {
         "labels": {"Music", "Background music", "Singing", "Musical instrument", "Theme music"},
@@ -45,41 +51,121 @@ AUDIO_EVENT_GROUPS: dict[str, dict[str, Any]] = {
     },
     "keyboard": {
         "labels": {"Computer keyboard", "Typing", "Typewriter"},
-        "threshold": 0.15,
+        "threshold": 0.18,
         "zh": "键盘敲击",
-        "synonyms": ["keyboard", "typing", "type", "keystroke", "键盘", "打字", "敲键盘", "敲击"],
+        "synonyms": ["keyboard", "typing", "typewriter", "keystroke", "键盘声", "敲键盘", "打字", "打字声", "键盘敲击"],
     },
     "click_tap": {
         "labels": {"Clicking", "Clickety-clack", "Tick", "Tap"},
-        "threshold": 0.10,
+        "threshold": 0.12,
         "zh": "点击/轻敲",
-        "synonyms": ["click", "clicking", "tap", "tick", "mouse click", "点击", "鼠标", "轻敲", "咔哒"],
+        "synonyms": ["click", "clicking", "mouse click", "tapping", "ticking", "点击声", "鼠标点击", "轻敲", "咔哒"],
     },
     "impact": {
-        "labels": {"Knock", "Thump, thud", "Bang", "Slam", "Whack, thwack", "Smash, crash", "Clatter", "Chopping (food)"},
-        "threshold": 0.14,
-        "zh": "碰撞/敲击/切菜",
-        "synonyms": ["knock", "bang", "slam", "thump", "crash", "impact", "chop", "hit", "碰撞", "撞击", "拍桌", "敲门", "切菜", "摔"],
+        "labels": {
+            "Knock",
+            "Thump",
+            "Bang",
+            "Slam",
+            "Whack",
+            "Smash",
+            "Clatter",
+            "Chopping (food)",
+            "Chop",
+            "Explosion",
+            "Boom",
+            "Gunshot",
+            "Machine gun",
+            "Fusillade",
+            "Shatter",
+            "Hammer",
+        },
+        "threshold": 0.16,
+        "zh": "碰撞/爆炸/敲击/切菜",
+        "synonyms": [
+            "knock",
+            "bang",
+            "slam",
+            "thump",
+            "crash",
+            "smash",
+            "impact",
+            "explosion",
+            "gunshot",
+            "boom",
+            "shatter",
+            "hammer",
+            "chopping",
+            "碰撞",
+            "撞击",
+            "爆炸",
+            "枪声",
+            "拍桌",
+            "敲门",
+            "切菜",
+            "摔碎",
+        ],
     },
     "alert_beep": {
-        "labels": {"Beep, bleep", "Alarm", "Buzzer", "Ding", "Chime", "Bell", "Telephone bell ringing"},
-        "threshold": 0.10,
+        "labels": {
+            "Beep",
+            "Reversing beeps",
+            "Alarm",
+            "Alarm clock",
+            "Fire alarm",
+            "Buzzer",
+            "Ding",
+            "Ding-dong",
+            "Doorbell",
+            "Chime",
+            "Bell",
+            "Telephone bell ringing",
+        },
+        "threshold": 0.14,
         "zh": "提示音/报错音/警报",
-        "synonyms": ["beep", "alarm", "buzzer", "ding", "bell", "alert", "error sound", "提示音", "警报", "报错音", "叮", "铃声", "滴滴"],
+        "synonyms": [
+            "beep",
+            "bleep",
+            "alarm",
+            "buzzer",
+            "chime",
+            "doorbell",
+            "ringtone",
+            "alert sound",
+            "error sound",
+            "提示音",
+            "警报",
+            "报错音",
+            "门铃",
+            "叮咚",
+            "铃声",
+            "滴滴声",
+        ],
     },
     "sigh_breath": {
         "labels": {"Sigh", "Gasp", "Breathing", "Groan", "Cough"},
-        "threshold": 0.10,
+        "threshold": 0.12,
         "zh": "叹气/倒吸气/呼吸",
-        "synonyms": ["sigh", "gasp", "breath", "groan", "cough", "叹气", "倒吸气", "呼吸", "咳嗽", "惊呼"],
+        "synonyms": ["sigh", "gasp", "breathing", "groan", "cough", "叹气", "倒吸气", "呼吸声", "咳嗽", "惊呼"],
     },
     "crowd_chatter": {
-        "labels": {"Chatter", "Hubbub, speech noise, speech babble"},
+        "labels": {"Chatter", "Hubbub", "Crowd"},
         "threshold": 0.18,
         "zh": "人群嘈杂",
-        "synonyms": ["chatter", "crowd", "babble", "noise", "嘈杂", "人群", "喧哗"],
+        "synonyms": ["chatter", "crowd", "babble", "hubbub", "crowd noise", "嘈杂", "人群", "喧哗", "人声鼎沸"],
     },
 }
+
+
+def validate_ced_ontology(id2label: dict[int, str]) -> list[str]:
+    """Returns any configured AUDIO_EVENT_GROUPS label missing from `id2label` (must be empty)."""
+    valid_labels = set(id2label.values())
+    missing: list[str] = []
+    for gname, gcfg in AUDIO_EVENT_GROUPS.items():
+        for lbl in sorted(gcfg["labels"]):
+            if lbl not in valid_labels:
+                missing.append(f"{gname}:{lbl}")
+    return missing
 
 
 @dataclass
@@ -106,6 +192,20 @@ class AcousticEvent:
         }
 
 
+def _cap_by_salience_then_sort_time(
+    items: list[dict[str, Any]],
+    *,
+    limit: int,
+    salience_key: str,
+    time_key: str,
+) -> list[dict[str, Any]]:
+    if len(items) <= limit:
+        return list(items)
+    top = sorted(items, key=lambda x: -float(x.get(salience_key, 0.0)))[:limit]
+    top.sort(key=lambda x: float(x.get(time_key, 0.0)))
+    return top
+
+
 @dataclass
 class AudioAnalysisResult:
     duration_sec: float
@@ -121,6 +221,20 @@ class AudioAnalysisResult:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_summary_dict(self) -> dict[str, Any]:
+        # Select top salient items FIRST, then re-sort chronologically so long videos never lose their tail!
+        ev_dicts = [e.to_dict() for e in self.events]
+        ev_capped = _cap_by_salience_then_sort_time(
+            ev_dicts, limit=120, salience_key="peak_prob", time_key="start_sec"
+        )
+        onsets_capped = _cap_by_salience_then_sort_time(
+            self.onset_peaks, limit=120, salience_key="flux_z", time_key="t"
+        )
+        non_sp_capped = _cap_by_salience_then_sort_time(
+            self.non_speech_active_spans, limit=40, salience_key="peak_db", time_key="start_sec"
+        )
+        prosody_capped = _cap_by_salience_then_sort_time(
+            self.prosody_emphasis, limit=40, salience_key="loudness_z", time_key="t"
+        )
         return {
             "duration_sec": round(self.duration_sec, 3),
             "event_count": len(self.events),
@@ -128,10 +242,10 @@ class AudioAnalysisResult:
             "non_speech_active_count": len(self.non_speech_active_spans),
             "prosody_emphasis_count": len(self.prosody_emphasis),
             "elapsed_sec": round(self.elapsed_sec, 3),
-            "events": [e.to_dict() for e in self.events],
-            "onset_peaks": self.onset_peaks[:120],
-            "non_speech_active_spans": self.non_speech_active_spans[:40],
-            "prosody_emphasis": self.prosody_emphasis[:40],
+            "events": ev_capped,
+            "onset_peaks": onsets_capped,
+            "non_speech_active_spans": non_sp_capped,
+            "prosody_emphasis": prosody_capped,
             **self.extra,
         }
 
@@ -146,6 +260,52 @@ class AudioAnalysisResult:
             flux_z=self.flux_z.astype(np.float32),
         )
         return p
+
+
+def _sanitize_mono_wav(wav_in: np.ndarray) -> tuple[np.ndarray, int]:
+    """Normalizes 1D/2D audio arrays to contiguous finite float32 mono PCM."""
+    arr = np.asarray(wav_in, dtype=np.float32)
+    if arr.ndim == 0:
+        return np.zeros((0,), dtype=np.float32), 0
+    if arr.ndim == 2:
+        # Handle both (samples, channels) and (channels, samples)
+        if arr.shape[1] <= 8 and arr.shape[0] > arr.shape[1]:
+            arr = arr.mean(axis=1)
+        else:
+            arr = arr.mean(axis=0)
+    elif arr.ndim > 2:
+        raise ValueError(f"Expected 1D or 2D audio array, got shape {arr.shape}")
+
+    nonfinite = int(np.count_nonzero(~np.isfinite(arr)))
+    if nonfinite > 0:
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    return np.ascontiguousarray(arr, dtype=np.float32), nonfinite
+
+
+def _parse_cue_time(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return fv if np.isfinite(fv) else None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        fv = float(s)
+        return fv if np.isfinite(fv) else None
+    except ValueError:
+        pass
+    parts = s.split(":")
+    if 2 <= len(parts) <= 3:
+        try:
+            nums = [float(p) for p in parts]
+            if len(nums) == 2:
+                return nums[0] * 60.0 + nums[1]
+            return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        except ValueError:
+            return None
+    return None
 
 
 def _compute_mel_fbank_64(wav_16k: np.ndarray, *, sr: int = 16000) -> np.ndarray:
@@ -181,8 +341,9 @@ def extract_physical_transients_and_prosody(
     sr: int = 16000,
     speech_cues: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Layer-2 millisecond-precision RMS envelope, spectral-flux onsets (+-50ms) & non-speech activity."""
-    n = len(wav_16k)
+    """Layer-2 millisecond-precision RMS envelope, spectral-flux onsets (+-50ms) & voiced prosody."""
+    wav, nonfinite = _sanitize_mono_wav(wav_16k)
+    n = len(wav)
     if n < 512:
         empty = np.zeros((0,), dtype=np.float32)
         return {
@@ -193,10 +354,11 @@ def extract_physical_transients_and_prosody(
             "onset_peaks": [],
             "non_speech_active_spans": [],
             "prosody_emphasis": [],
+            "sanitized_nonfinite_samples": nonfinite,
         }
 
     # 1. STFT (32ms window, 10ms hop -> 100 Hz temporal precision)
-    _, times, Zxx = stft(wav_16k, fs=sr, window="hann", nperseg=512, noverlap=352, boundary=None)
+    _, times, Zxx = stft(wav, fs=sr, window="hann", nperseg=512, noverlap=352, boundary=None)
     mag = np.abs(Zxx).astype(np.float32)
     log_mag = np.log1p(10.0 * mag)
 
@@ -207,28 +369,34 @@ def extract_physical_transients_and_prosody(
     f_mad = max(1.4826 * float(np.median(np.abs(flux - f_med))), 1e-5)
     flux_z = ((flux - f_med) / f_mad).astype(np.float32)
 
-    # RMS in 50ms hops (5x downsample of 10ms hop)
+    # RMS in 50ms hops (vectorized)
     hop_rms = int(0.05 * sr)
     win_rms = int(0.10 * sr)
     n_rms = max(1, (n - win_rms) // hop_rms + 1)
     rms_vals = np.empty((n_rms,), dtype=np.float32)
     for i in range(n_rms):
-        seg = wav_16k[i * hop_rms : i * hop_rms + win_rms]
+        seg = wav[i * hop_rms : i * hop_rms + win_rms]
         rms_vals[i] = float(np.sqrt(np.mean(seg * seg) + 1e-12))
     rms_db = (20.0 * np.log10(np.maximum(rms_vals, 1e-6))).astype(np.float32)
-    rms_times = (np.arange(n_rms, dtype=np.float32) * 0.05 + 0.05)
+    rms_times = np.arange(n_rms, dtype=np.float32) * 0.05 + 0.05
 
-    # Build speech mask on 10ms grid (if cues provided)
+    # Build speech mask safely (tolerating None / string timestamps in malformed cues)
     in_speech_flux = np.zeros((len(times),), dtype=bool)
     in_speech_rms = np.zeros((len(rms_times),), dtype=bool)
     if speech_cues:
         for cue in speech_cues:
-            cs = float(cue.get("start", 0.0))
-            ce = float(cue.get("end", cs))
+            if not isinstance(cue, dict):
+                continue
+            cs = _parse_cue_time(cue.get("start"))
+            ce = _parse_cue_time(cue.get("end"))
+            if cs is None:
+                continue
+            if ce is None or ce < cs:
+                ce = cs
             in_speech_flux |= (times >= cs) & (times <= ce)
             in_speech_rms |= (rms_times >= cs) & (rms_times <= ce)
 
-    # Sharp onset peaks (>= 0.18s apart, z >= 4.5, higher bar during speech to reject plosives)
+    # Sharp onset peaks (>= 0.18s apart, z >= 4.0, higher bar during speech to reject plosives)
     peaks, _ = find_peaks(flux_z, height=4.0, distance=18, prominence=2.5)
     onset_peaks: list[dict[str, float]] = []
     for pk in peaks:
@@ -281,22 +449,28 @@ def extract_physical_transients_and_prosody(
                 }
             )
 
-    # Prosody loudness emphasis spikes inside speech
+    # Voiced-frame prosody loudness emphasis spikes inside speech:
+    # Exclude silent inter-word pauses inside speech cues so sp_mad reflects true speaking dynamics
+    # rather than exploding to 10-13 dB and pushing the threshold above 0 dBFS!
     prosody_emphasis: list[dict[str, float]] = []
     if speech_cues and in_speech_rms.any():
-        sp_db = rms_db[in_speech_rms]
-        sp_med = float(np.median(sp_db))
-        sp_mad = max(1.4826 * float(np.median(np.abs(sp_db - sp_med))), 1.5)
-        sp_z = np.where(in_speech_rms, (rms_db - sp_med) / sp_mad, 0.0)
-        epks, _ = find_peaks(sp_z, height=2.6, distance=40, prominence=1.5)  # >=2s apart
-        for pk in epks:
-            prosody_emphasis.append(
-                {
-                    "t": round(float(rms_times[pk]), 3),
-                    "loudness_z": round(float(sp_z[pk]), 2),
-                    "db": round(float(rms_db[pk]), 1),
-                }
-            )
+        voiced_floor = max(floor_db + 6.0, -45.0)
+        voiced_speech = in_speech_rms & (rms_db > voiced_floor)
+        if int(np.count_nonzero(voiced_speech)) >= 10:
+            sp_db = rms_db[voiced_speech]
+            sp_med = float(np.median(sp_db))
+            raw_mad = 1.4826 * float(np.median(np.abs(sp_db - sp_med)))
+            sp_mad = min(5.0, max(raw_mad, 1.2))
+            sp_z = np.where(voiced_speech, (rms_db - sp_med) / sp_mad, 0.0)
+            epks, _ = find_peaks(sp_z, height=2.0, distance=40, prominence=1.2)  # >=2s apart
+            for pk in epks:
+                prosody_emphasis.append(
+                    {
+                        "t": round(float(rms_times[pk]), 3),
+                        "loudness_z": round(float(sp_z[pk]), 2),
+                        "db": round(float(rms_db[pk]), 1),
+                    }
+                )
 
     return {
         "rms_times": rms_times,
@@ -306,26 +480,84 @@ def extract_physical_transients_and_prosody(
         "onset_peaks": onset_peaks,
         "non_speech_active_spans": non_speech_spans,
         "prosody_emphasis": prosody_emphasis,
+        "sanitized_nonfinite_samples": nonfinite,
     }
 
 
-def _load_ced_mini_onnx() -> tuple[Any, dict[int, str], str, list[Any]]:
-    import onnxruntime as ort
-    from huggingface_hub import hf_hub_download
+def match_onset_visual_clicks(
+    onset_peaks: list[dict[str, float]],
+    frame_timestamps: list[float] | np.ndarray,
+    frame_motion_energy: list[float] | np.ndarray,
+    *,
+    tolerance_sec: float = 0.25,
+    min_flux_z: float = 4.5,
+    min_visual_energy: float = 0.04,
+) -> list[dict[str, float]]:
+    """Intersects millisecond acoustic onsets with visual delta peaks to localize UI clicks / physical impacts."""
+    if not onset_peaks or len(frame_timestamps) == 0 or len(frame_motion_energy) == 0:
+        return []
+    ts = np.asarray(frame_timestamps, dtype=np.float32)
+    en = np.asarray(frame_motion_energy, dtype=np.float32)
+    n = min(len(ts), len(en))
+    ts, en = ts[:n], en[:n]
 
-    paths = apply_l3_cache_env()
-    cache_dir = str(paths.hf_cache / "hub")
-    try:
-        model_path = hf_hub_download("mispeech/ced-mini", "model.onnx", cache_dir=cache_dir, local_files_only=True)
-        cfg_path = hf_hub_download("mispeech/ced-mini", "config.json", cache_dir=cache_dir, local_files_only=True)
-    except Exception:
-        model_path = hf_hub_download("mispeech/ced-mini", "model.onnx", cache_dir=cache_dir)
-        cfg_path = hf_hub_download("mispeech/ced-mini", "config.json", cache_dir=cache_dir)
-    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    id2label = {int(k): str(v) for k, v in (cfg.get("id2label") or {}).items()}
-    sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-    inp = sess.get_inputs()[0]
-    return sess, id2label, inp.name, list(inp.shape)
+    matches: list[dict[str, float]] = []
+    for pk in onset_peaks:
+        t_pk = float(pk.get("t", 0.0))
+        z_pk = float(pk.get("flux_z", 0.0))
+        if z_pk < min_flux_z:
+            continue
+        diffs = np.abs(ts - t_pk)
+        in_win = np.where(diffs <= tolerance_sec)[0]
+        if in_win.size == 0:
+            continue
+        best_i = int(in_win[int(np.argmax(en[in_win]))])
+        v_en = float(en[best_i])
+        if v_en >= min_visual_energy:
+            matches.append(
+                {
+                    "t": round(t_pk, 3),
+                    "visual_t": round(float(ts[best_i]), 3),
+                    "dt_sec": round(float(ts[best_i] - t_pk), 3),
+                    "flux_z": round(z_pk, 2),
+                    "visual_energy": round(v_en, 4),
+                    "score": round(z_pk * (0.5 + v_en), 3),
+                }
+            )
+    matches.sort(key=lambda m: m["t"])
+    return matches
+
+
+_CED_CACHE_LOCK = threading.Lock()
+_CED_CACHE: tuple[Any, dict[int, str], str, list[Any]] | None = None
+
+
+def _load_ced_mini_onnx() -> tuple[Any, dict[int, str], str, list[Any]]:
+    global _CED_CACHE
+    with _CED_CACHE_LOCK:
+        if _CED_CACHE is not None:
+            return _CED_CACHE
+
+        import onnxruntime as ort
+        from huggingface_hub import hf_hub_download
+
+        paths = apply_l3_cache_env()
+        cache_dir = str(paths.hf_cache / "hub")
+        try:
+            model_path = hf_hub_download("mispeech/ced-mini", "model.onnx", cache_dir=cache_dir, local_files_only=True)
+            cfg_path = hf_hub_download("mispeech/ced-mini", "config.json", cache_dir=cache_dir, local_files_only=True)
+        except Exception:
+            model_path = hf_hub_download("mispeech/ced-mini", "model.onnx", cache_dir=cache_dir)
+            cfg_path = hf_hub_download("mispeech/ced-mini", "config.json", cache_dir=cache_dir)
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        id2label = {int(k): str(v) for k, v in (cfg.get("id2label") or {}).items()}
+        missing = validate_ced_ontology(id2label)
+        if missing:
+            logger.warning("CED-Mini ontology labels missing from config.json: %s", missing)
+        sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        inp = sess.get_inputs()[0]
+        _CED_CACHE = (sess, id2label, inp.name, list(inp.shape))
+        return _CED_CACHE
 
 
 def analyze_audio_events(
@@ -337,46 +569,66 @@ def analyze_audio_events(
     hop_sec: float = 1.0,
     merge_gap_sec: float = 1.5,
     run_neural_tagger: bool = True,
+    batch_size: int = 8,
 ) -> AudioAnalysisResult:
     """Runs Layer-1 CED-Mini CPU ONNX audio event tagging + Layer-2 physical transients/prosody."""
     t0 = time.perf_counter()
-    duration_sec = float(len(wav_16k)) / float(sr)
-    phys = extract_physical_transients_and_prosody(wav_16k, sr=sr, speech_cues=speech_cues)
+    wav, nonfinite = _sanitize_mono_wav(wav_16k)
+    duration_sec = float(len(wav)) / float(sr)
+    phys = extract_physical_transients_and_prosody(wav, sr=sr, speech_cues=speech_cues)
 
     events: list[AcousticEvent] = []
-    extra: dict[str, Any] = {"neural_tagger": "disabled"}
+    extra: dict[str, Any] = {
+        "neural_tagger": "disabled",
+        "sanitized_nonfinite_samples": nonfinite,
+    }
 
-    if run_neural_tagger and len(wav_16k) >= int(0.5 * sr):
+    if run_neural_tagger and len(wav) >= int(0.5 * sr):
         sess, id2label, in_name, in_shape = _load_ced_mini_onnx()
         win_n = int(round(window_sec * sr))
         hop_n = int(round(hop_sec * sr))
-        starts = list(range(0, max(1, len(wav_16k) - win_n + 1), hop_n))
-        if len(wav_16k) > win_n and (len(wav_16k) - starts[-1]) > int(0.5 * sr):
-            starts.append(len(wav_16k) - win_n)
+        starts = list(range(0, max(1, len(wav) - win_n + 1), hop_n))
+        # Only add a trailing tail window when >0.5s genuinely extends PAST the end of the last window
+        if len(wav) > win_n and (len(wav) - (starts[-1] + win_n)) > int(0.5 * sr):
+            starts.append(len(wav) - win_n)
 
         win_times: list[tuple[float, float]] = []
-        raw_probs_list: list[np.ndarray] = []
         expects_raw_wav = len(in_shape) == 2
-
+        feeds: list[np.ndarray] = []
         for st in starts:
-            chunk = wav_16k[st : st + win_n]
+            chunk = wav[st : st + win_n]
             if len(chunk) < win_n:
                 chunk = np.pad(chunk, (0, win_n - len(chunk)))
             if expects_raw_wav:
-                feed = chunk.astype(np.float32)[None, :]
+                feeds.append(chunk.astype(np.float32))
             else:
-                feed = _compute_mel_fbank_64(chunk, sr=sr)[None, :, :]
-            out = sess.run(None, {in_name: feed})[0][0].astype(np.float32)
-            # Multi-label safety: apply sigmoid if output appears to be raw logits
-            if float(out.min()) < -1e-4 or float(out.max()) > 1.0 + 1e-4:
-                out = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
-            raw_probs_list.append(out)
+                feeds.append(_compute_mel_fbank_64(chunk, sr=sr))
             win_times.append((st / float(sr), min(duration_sec, (st + win_n) / float(sr))))
 
-        probs_mat = np.stack(raw_probs_list, axis=0)  # (W, 527)
-        label_to_idx = {v: k for k, v in id2label.items()}
+        raw_probs_chunks: list[np.ndarray] = []
+        bs = max(1, int(batch_size))
+        # Dynamic batch execution with clean fallback to bs=1 if ONNX static batch dim=1
+        try:
+            for bi in range(0, len(feeds), bs):
+                batch_arr = np.stack(feeds[bi : bi + bs], axis=0)
+                out = sess.run(None, {in_name: batch_arr})[0].astype(np.float32)
+                if float(out.min()) < -1e-4 or float(out.max()) > 1.0 + 1e-4:
+                    out = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
+                raw_probs_chunks.append(out)
+        except Exception:
+            raw_probs_chunks.clear()
+            for item in feeds:
+                out = sess.run(None, {in_name: item[None, :]})[0].astype(np.float32)
+                if float(out.min()) < -1e-4 or float(out.max()) > 1.0 + 1e-4:
+                    out = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
+                raw_probs_chunks.append(out)
 
-        # Group-specific thresholding + per-video baseline MAD subtraction + interval merging
+        probs_mat = np.concatenate(raw_probs_chunks, axis=0)  # (W, 527)
+        probs_mat = np.nan_to_num(probs_mat, nan=0.0, posinf=1.0, neginf=0.0)
+        label_to_idx = {v: k for k, v in id2label.items()}
+        num_windows = probs_mat.shape[0]
+
+        # Group-specific thresholding + short-clip-safe p25 baseline + interval merging
         for gname, gcfg in AUDIO_EVENT_GROUPS.items():
             idxs = [label_to_idx[lbl] for lbl in gcfg["labels"] if lbl in label_to_idx]
             if not idxs:
@@ -384,13 +636,17 @@ def analyze_audio_events(
             sub = probs_mat[:, idxs]  # (W, |G|)
             g_max_idx = np.argmax(sub, axis=1)
             g_score = np.max(sub, axis=1)
-            med = float(np.median(g_score))
-            mad = max(1.4826 * float(np.median(np.abs(g_score - med))), 0.01)
-            # For continuous music, don't let high median suppress the entire track
-            if gname == "music":
-                eff_thresh = float(gcfg["threshold"])
+            base_thresh = float(gcfg["threshold"])
+
+            # Only subtract background noise floor on long multi-window clips (>=6 windows),
+            # and anchor baseline to the lower quartile (p25) rather than median so continuous
+            # events (or 1-5 window clips) NEVER suppress themselves!
+            if gname == "music" or num_windows < 6:
+                eff_thresh = base_thresh
             else:
-                eff_thresh = max(float(gcfg["threshold"]), min(0.55, med + 3.0 * mad))
+                p25 = float(np.percentile(g_score, 25))
+                mad_lo = max(1.4826 * float(np.median(np.abs(g_score - float(np.median(g_score))))), 0.01)
+                eff_thresh = max(base_thresh, min(0.45, p25 + 3.0 * min(mad_lo, 0.05)))
 
             active_wins: list[tuple[float, float, float, str]] = []
             for wi, sc in enumerate(g_score):
@@ -399,11 +655,12 @@ def analyze_audio_events(
                     best_lbl = id2label.get(idxs[int(g_max_idx[wi])], gname)
                     active_wins.append((ws, we, float(sc), best_lbl))
 
-            # Merge contiguous windows within merge_gap_sec
+            # Merge contiguous windows (wider gap for continuous BGM music to avoid 28 micro-fragments)
+            eff_gap = max(merge_gap_sec, 4.0) if gname == "music" else merge_gap_sec
             merged: list[AcousticEvent] = []
             for ws, we, sc, lbl in active_wins:
                 mid = 0.5 * (ws + we)
-                if merged and ws <= merged[-1].end_sec + merge_gap_sec:
+                if merged and ws <= merged[-1].end_sec + eff_gap:
                     prev = merged[-1]
                     prev.end_sec = max(prev.end_sec, we)
                     if sc > prev.peak_prob:
@@ -430,6 +687,7 @@ def analyze_audio_events(
             "neural_tagger": "mispeech/ced-mini/model.onnx",
             "windows_evaluated": len(starts),
             "input_mode": "raw_waveform" if expects_raw_wav else "mel64",
+            "sanitized_nonfinite_samples": nonfinite,
         }
 
     return AudioAnalysisResult(
@@ -447,24 +705,42 @@ def analyze_audio_events(
     )
 
 
+def _is_ascii_word(s: str) -> bool:
+    return all(ord(ch) < 128 for ch in s)
+
+
+def _synonym_matches(syn: str, query_lower: str) -> bool:
+    if _is_ascii_word(syn):
+        return bool(re.search(rf"\b{re.escape(syn)}\b", query_lower))
+    return syn in query_lower
+
+
 def search_audio_events(
     result: AudioAnalysisResult,
     query: str,
     *,
     top_k: int = 10,
 ) -> list[TimeWindowCandidate]:
-    """Bilingual CN/EN acoustic query matcher returning RRF-ready TimeWindowCandidates."""
+    """Word-boundary-safe bilingual CN/EN acoustic query matcher returning RRF-ready TimeWindowCandidates."""
     q = (query or "").strip().lower()
-    if not q:
+    if len(q) < 2:
         return []
     matched_groups: set[str] = set()
     for gname, gcfg in AUDIO_EVENT_GROUPS.items():
-        if any(syn in q for syn in gcfg["synonyms"]):
+        if any(_synonym_matches(syn, q) for syn in gcfg["synonyms"]):
             matched_groups.add(gname)
 
+    q_is_ascii = _is_ascii_word(q)
     matched: list[AcousticEvent] = []
     for ev in result.events:
-        if ev.group in matched_groups or q in ev.top_label.lower() or q in ev.label_zh.lower():
+        direct_lbl_hit = False
+        if q_is_ascii:
+            if len(q) >= 3 and re.search(rf"\b{re.escape(q)}\b", ev.top_label.lower()):
+                direct_lbl_hit = True
+        else:
+            if len(q) >= 2 and q in ev.label_zh.lower():
+                direct_lbl_hit = True
+        if ev.group in matched_groups or direct_lbl_hit:
             matched.append(ev)
 
     matched.sort(key=lambda e: -e.peak_prob)

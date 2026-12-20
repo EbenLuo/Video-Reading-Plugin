@@ -48,9 +48,16 @@ def _gate_1_blackwell_cuda(host: ModelHost) -> dict[str, Any]:
         x = torch.randn((2, 32, 128, 128), device="cuda", dtype=torch.bfloat16)
         conv = torch.nn.Conv2d(32, 64, kernel_size=3, padding=1).to("cuda", dtype=torch.bfloat16)
         y = conv(x)
+        # Verify torchvision CUDA NMS op directly (guards against accidental CPU-only torchvision wheel)
+        import torchvision
+
+        boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 11.0, 11.0]], device="cuda", dtype=torch.float32)
+        scores = torch.tensor([0.9, 0.7], device="cuda", dtype=torch.float32)
+        keep = torchvision.ops.nms(boxes, scores, 0.5)
+        assert keep.is_cuda and len(keep) == 1, f"Unexpected CUDA NMS output: {keep}"
         torch.cuda.synchronize()
         assert torch.isfinite(c).all() and torch.isfinite(y).all(), "Non-finite BF16 output"
-        del a, b, c, x, conv, y
+        del a, b, c, x, conv, y, boxes, scores, keep
     elapsed = time.perf_counter() - t0
     snap = host.snapshot_memory()
     host.unload()

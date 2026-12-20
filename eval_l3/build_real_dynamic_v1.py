@@ -221,14 +221,14 @@ def main() -> int:
                 "seq": sname,
                 "query": query,
                 "gold_windows": [[win["start_sec"], win["end_sec"]]],
-                "review_status": "human-verified",  # derived directly from official DAVIS-2017 human sequence labels
+                "review_status": "ai-draft",  # derived from DAVIS-2017 sequence names, awaiting human audit
             }
             vqs.append(rec)
             all_visual_queries.append(rec)
 
         ann_obj = {
             "video_id": vid,
-            "review_status": "human-verified",
+            "review_status": "ai-draft",
             "visual_queries": vqs,
             "blind_questions": [],
         }
