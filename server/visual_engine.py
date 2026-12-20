@@ -68,17 +68,22 @@ def resolve_direct_video_stream_urls(
     max_height: int = 1080,
     cookies_from_browser: str = "",
     cookie_file: str = "",
+    *,
+    fast_fail: bool = False,
 ) -> tuple[list[str], dict[str, str], str]:
     """Resolves seekable direct HTTPS video stream URL(s) + HTTP headers WITHOUT downloading the file.
 
     Used by `extract_precision_frames` for PyAV HTTP-Range seeking so zooming 3 seconds of a
     2-hour video transfers ~1-3 MB instead of downloading a multi-GB full 1080p file.
+    Caches both positive resolutions (10 min) and offline/blocked failures (3 min) to avoid repeat waits.
     """
     cache_key = (target.video_key, int(max_height), cookies_from_browser.strip(), cookie_file.strip())
     cached = _REMOTE_STREAM_URL_CACHE.get(cache_key)
     now = time.monotonic()
-    if cached and (now - cached[0]) < _REMOTE_STREAM_TTL_SEC and cached[1]:
-        return list(cached[1]), dict(cached[2]), ""
+    if cached:
+        ttl = _REMOTE_STREAM_TTL_SEC if cached[1] else 180.0
+        if (now - cached[0]) < ttl:
+            return list(cached[1]), dict(cached[2]), "" if cached[1] else "cached_remote_unavailable"
 
     has_auth = bool(cookies_from_browser.strip() or cookie_file.strip())
     # Anonymous Bilibili: fast public DASH playurl API avoids yt-dlp HTTP 412 cleanly
@@ -92,12 +97,13 @@ def resolve_direct_video_stream_urls(
 
     fmt = _direct_https_format_selector(max_height)
     attempt_profiles: list[tuple[str, dict[str, Any]]] = [("default", {})]
-    if target.platform == "youtube":
+    if target.platform == "youtube" and not fast_fail:
         attempt_profiles.append(
             ("youtube_android_ios", {"extractor_args": {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}}})
         )
 
     last_error = ""
+    sock_timeout = 3 if fast_fail else 10
     for profile_name, extra_opts in attempt_profiles:
         base_opts: dict[str, Any] = {
             "quiet": True,
@@ -106,8 +112,9 @@ def resolve_direct_video_stream_urls(
             "skip_download": True,
             "format": fmt,
             "noplaylist": True,
-            "socket_timeout": 12,
-            "retries": 1,
+            "socket_timeout": sock_timeout,
+            "retries": 0,
+            "extractor_retries": 0,
             "logger": StderrYtdlpLogger(),
             **extra_opts,
         }
@@ -150,6 +157,7 @@ def resolve_direct_video_stream_urls(
             _REMOTE_STREAM_URL_CACHE[cache_key] = (now, list(b_urls), dict(b_hdrs))
             return b_urls, b_hdrs, ""
 
+    _REMOTE_STREAM_URL_CACHE[cache_key] = (now, [], {})
     return [], {}, last_error or "Unable to resolve seekable direct stream URL."
 
 
@@ -2171,12 +2179,14 @@ def extract_precision_frames(
             source_tier = "local_1080p"
 
     # Tier 2: On-demand 1080p HTTP-Range direct seek (never downloads full GB-sized 1080p file!)
+    local_720 = _find_cached_video_stream(media_cache_dir, max_height=720)
     if not decoded:
         remote_urls, remote_hdrs, r_err = resolve_direct_video_stream_urls(
             target,
             max_height=1080,
             cookies_from_browser=cookies_from_browser,
             cookie_file=cookie_file,
+            fast_fail=(local_720 is not None),
         )
         for r_url in remote_urls:
             decoded = _decode_frames_at_timestamps(r_url, clamped, http_headers=remote_hdrs)
@@ -2187,12 +2197,10 @@ def extract_precision_frames(
             err = r_err
 
     # Tier 3: Instant fallback to already cached local 720p stream (no full-file re-download!)
-    if not decoded:
-        local_720 = _find_cached_video_stream(media_cache_dir, max_height=720)
-        if local_720 is not None:
-            decoded = _decode_frames_at_timestamps(local_720, clamped)
-            if decoded:
-                source_tier = "local_720p"
+    if not decoded and local_720 is not None:
+        decoded = _decode_frames_at_timestamps(local_720, clamped)
+        if decoded:
+            source_tier = "local_720p"
 
     # Tier 4: Last resort when no local video exists at all — download 720p tier (never multi-GB 1080p)
     if not decoded:

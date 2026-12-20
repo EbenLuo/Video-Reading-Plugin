@@ -33,6 +33,11 @@ from motion_synthesis import build_motion_composite, stitch_scroll_panorama
 from ocr_index import build_clean_deck_ocr_index, query_screen_state, query_visual_events, search_ocr_index
 from world_model import format_world_model_markdown
 from providers import fetch_video_metadata, search_bilibili, search_youtube
+from region_diff import (
+    compute_structured_region_diff,
+    format_region_diff_markdown,
+    track_cursor_in_burst,
+)
 from transcript_engine import build_video_segments, detect_audio_anchors, extract_full_transcript
 from utils import (
     build_timestamp_url,
@@ -609,7 +614,7 @@ def read_video_segment(
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
-        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（自动识别滚动并拼接全景图，或对 >=3 帧连续动作合成蓝→青→黄→红时间色带运动残影轨迹图）；可选 `"motion"`（强制合成运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
+        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`（强制前后结构化区域代码/UI 文本 Diff）、`"motion"`（强制运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
@@ -637,7 +642,7 @@ def read_video_segment(
         ts_list = _parse_timestamp_spec(zoom_timestamps)
         if ts_list:
             z_mode = (zoom_mode or "auto").strip().lower()
-            need_synth = z_mode in ("auto", "motion", "panorama") and len(ts_list) >= 2
+            need_synth = z_mode in ("auto", "motion", "panorama", "diff") and len(ts_list) >= 2
             z_frames, z_err = extract_precision_frames(
                 target,
                 media_cache_dir=sdir / "media",
@@ -666,6 +671,23 @@ def read_video_segment(
                         )
                     elif z_mode == "panorama":
                         out.append("\n> 滚动全景拼接提示：该区间未检测到稳定一致的垂直滚动位移，请检查区间或改用 `zoom_mode=\"motion\"`。")
+
+                # Structured Region Code/Formula/UI Text Diff (`zoom_mode="diff"` OR automatic for 2-frame non-scroll compares)
+                if len(z_frames) >= 2 and (z_mode == "diff" or (z_mode == "auto" and len(z_frames) == 2 and pano is None)):
+                    fa, fb = z_frames[0], z_frames[-1]
+                    if fa.get("rgb") is not None and fb.get("rgb") is not None:
+                        rdiff = compute_structured_region_diff(
+                            fa["rgb"],
+                            fb["rgb"],
+                            ts_a=float(fa["timestamp"]),
+                            ts_b=float(fb["timestamp"]),
+                            ts_a_lbl=str(fa["timestamp_label"]),
+                            ts_b_lbl=str(fb["timestamp_label"]),
+                            out_dir=inspected_dir,
+                            run_ocr=True,
+                        )
+                        if z_mode == "diff" or (rdiff.get("has_changes") and not rdiff.get("is_full_cut")):
+                            out.append(format_region_diff_markdown(rdiff, str(fa["timestamp_label"]), str(fb["timestamp_label"])))
 
                 # In auto mode, synthesize Motion Composite unless a high-confidence scroll panorama already captured pure scrolling
                 mc: dict[str, Any] | None = None
@@ -710,6 +732,20 @@ def read_video_segment(
                         out.append(
                             f"\n> 运动残影图已自动省略：{'；'.join(mc['unreliable_reasons'])}，残影叠加会产生误导。请直接审看下方连拍拼图（如确需查看可传 `zoom_mode=\"motion\"`）。"
                         )
+                        # On static-screen UI bursts where onion-skin is omitted, check for compact cursor/click trajectory
+                        cursor_info = track_cursor_in_burst(z_frames)
+                        if cursor_info:
+                            c_line = (
+                                f"- **光标/指针轨迹**: `{cursor_info['start_loc']} {cursor_info['start_pos']}` → "
+                                f"`{cursor_info['end_loc']} {cursor_info['end_pos']}`（追踪 {cursor_info['tracked_frames']} 帧）"
+                            )
+                            if cursor_info.get("click_hotspot"):
+                                hs = cursor_info["click_hotspot"]
+                                c_line += (
+                                    f" | **疑似点击热点**: `{hs['loc']} {hs['pos']}` @ `{format_timestamp(hs['t'])}`"
+                                    f"（随后触发 `{hs['triggered_ui_loc']}` 变化）→ `zoom_region=\"{hs['zoom_region']}\"`"
+                                )
+                            out.append(c_line)
 
                 has_reliable_synth = bool(pano) or bool(mc and mc.get("reliable"))
                 burst_sheets = build_motion_burst_sheets(z_frames, inspected_dir)
