@@ -53,7 +53,7 @@ description: >-
    - **逐条处理 `Attention Hints`（建议重点审看清单）**：`prepare_full_video` 返回的 `Attention Hints` 已按意外度排序并附带现成 `zoom_timestamps` 参数。精读时必须逐条决策——要么调用 `read_video_segment(..., zoom_timestamps=...)` 放大/连拍查看并吸收结论，要么明确说明跳过的理由，绝不能默默忽略。
    - 当故事板中某张幻灯片字号较小、逐字稿讲到“看这里的代码/公式/曲线”、或核心教学步骤存在 **`> 20 秒` 视觉空窗**（如白底细线手绘、缓慢画完定稿动作）时，必须调用 `read_video_segment(video_key, start_segment=..., zoom_timestamps="MM:SS, MM:SS")`（若只需看清局部代码/终端/公式区域，可同时传入 `zoom_region="右下"` / `"中央"` 或归一化 `"x0,y0,x1,y1"` 进行空间裁剪放大），随后用 `read_file` 查看 1080p 原画帧。
    - **善用音画交织稿与差异框故事板**：`read_video_segment` 默认以 `layout="interleaved"` 交织展示视觉事件（`滚动`、`连续动作`、`无讲解连续操作`、`回到旧画面`）与口语锚点（`〔指示〕`、`〔纠正〕`、`〔重点〕`），且故事板默认使用带琥珀色变化框的 `_delta.jpg` 帧，帮你一眼定位每一帧相对上一帧改了什么。
-   - **动态动作亚秒级连拍、运动残影图与滚动全景拼接（Motion Composite & Scroll Panorama）**：面对动画审片、软件交互、物理演示等依赖连续时间过程的片段，必须使用亚秒级区间语法 `zoom_timestamps="MM:SS-MM:SS@0.25"`（步长最低 `0.1s`、单次最多 `36` 帧）；默认 `zoom_mode="auto"` 对单一清晰运动主体自动合成**蓝→青→黄→红运动残影轨迹图（Motion Composite）**及方向/节奏/平直度遥测，对板书/手绘累积线条自动切换为**绘制顺序图（Drawing Order）**，遇全局镜头运动或碎片化文字编辑则自动省略误导性残影并提示直看 `Motion Burst` 连拍拼图；遇到滚动长代码、终端输出或文档段时，自动剔除固定栏/硬字幕并拼接为单张**滚动全景长图（Scroll Panorama）**，一图读全滚动内容（全景图已清晰可读时无需重复逐张读原帧）。严禁凭 2~3 张离散截图武断臆测“穿模”或“跳帧”。
+   - **动态动作、区域 Diff 与原生短片切片**：面对两帧细微代码/参数/色彩高亮变化时，使用 `zoom_timestamps="t1, t2"` + `zoom_mode="diff"`（或 `auto` 模式自动触发）输出全分辨率 RGB/HSV 差异与局部 OCR 行级 `unified diff`；面对复杂连续动画、3D 运镜或高速交互，可使用 `zoom_mode="clip"` 导出 `1–20s` 原生 MP4 动态短视频切片供原生视频模型直看，或使用亚秒级区间语法 `zoom_timestamps="MM:SS-MM:SS@0.25"`（步长最低 `0.1s`、单次最多 `36` 帧）生成运动残影轨迹图（Motion Composite）/ 绘制顺序图（Drawing Order）/ 光标点击追踪 / `Motion Burst` 连拍拼图；遇长代码或文档滚动时使用 `zoom_mode="panorama"` 拼接单张滚动全景长图。严禁凭 2~3 张离散截图武断臆测“穿模”或“跳帧”。
    - **反例必标注原则**：若某张关键帧截取的是讲师演示的错误对比（如反面透视、对称双胞胎姿势、机械线性曲线），笔记中必须显式标注 `（反例）`，并补拍对应的正例时间点作对照，绝不能把反例画面误述为正例。
 
 ---
@@ -89,7 +89,7 @@ description: >-
 
 1. 完成复盘后，调用 `save_study_note(title=..., video_url=..., markdown_content=..., topic_tags=..., summary=..., video_key=...)` 将结构化笔记存入本地知识库，并检查其自动运行的 **规范门禁（Linter）** 结果：
    - 确认所有 `[MM:SS](...t=SEC)` 秒数严格一致、包含 Mermaid 架构图、含 **3~5 道带「参考要点」与回看时间戳的费曼自测题**、含「实践行动项（Action Items）」；若触发任何门禁警告，必须修订后重新保存至零警告，并向用户提供本地文件链接。
-2. 告知用户随时可以针对视频任意细节继续追问（可用跨模态 `search_in_video` 同时检索逐字稿与洁净终态画面 OCR 文字、或按 `event_type`/`state_id` 定向定位视觉事件与屏幕状态，再用 `read_video_segment(..., zoom_timestamps="MM:SS")` 回看任意秒数高清画面）。
+2. 告知用户随时可以针对视频任意细节继续追问（可用跨模态 `search_in_video` 同时检索逐字稿、全关键帧布局 OCR 文字与本地多语种 SigLIP2 视觉语义 `visual_query`，或按 `event_type`/`state_id` 定向定位视觉事件与屏幕状态，再用 `read_video_segment(..., zoom_timestamps="MM:SS", zoom_mode="auto|diff|clip")` 回看任意秒数高清画面、区域 Diff 或原生短片）。
 
 ---
 

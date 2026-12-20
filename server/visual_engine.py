@@ -1850,7 +1850,8 @@ def extract_smart_keyframes(
             _, world_ctx = refine_progressive_keyframes([], scan_result=scan)
         screen_world_model = build_screen_world_model(scan, keyframes=kfs, picks=picks, world_ctx=world_ctx)
         if use_events and picks and world_ctx is not None:
-            uncovered = detect_uncovered_screens(scan, picks=picks, world_ctx=world_ctx, max_spots=4)
+            dyn_spots = max(4, min(10, int(max(total_duration, 60.0) // 300) + 2))
+            uncovered = detect_uncovered_screens(scan, picks=picks, world_ctx=world_ctx, max_spots=dyn_spots)
             if uncovered:
                 visual_events = sorted(
                     list(visual_events) + uncovered,
@@ -2256,3 +2257,227 @@ def extract_precision_frames(
             rec["rgb"] = work_rgb
         results.append(rec)
     return results, ""
+
+
+def _cut_clip_pyav(
+    source: Path | str,
+    out_path: Path,
+    start_sec: float,
+    end_sec: float,
+    *,
+    http_headers: dict[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Extracts a compact native MP4 video clip `[start_sec, end_sec]` via bundled PyAV (zero external ffmpeg).
+
+    Decodes the exact `[start_sec, end_sec]` interval (seeking via HTTP Range when remote) and encodes
+    to a clean, universally playable MP4 (trying H.264 `libx264` first, then `mpeg4`).
+    """
+    import av
+
+    src_str = str(source)
+    is_remote = src_str.startswith(("http://", "https://"))
+    av_opts: dict[str, str] = {}
+    if is_remote:
+        av_opts = {
+            "seekable": "1",
+            "reconnect": "1",
+            "reconnect_streamed": "1",
+            "reconnect_delay_max": "2",
+            "rw_timeout": "15000000",
+        }
+        if http_headers:
+            hdr_lines = "".join(
+                f"{k}: {v}\r\n"
+                for k, v in http_headers.items()
+                if str(k).lower() not in ("range", "accept-encoding")
+            )
+            if hdr_lines:
+                av_opts["headers"] = hdr_lines
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_suffix(".tmp.mp4")
+
+    try:
+        with av.open(src_str, options=av_opts or None) as in_c:
+            if not in_c.streams.video:
+                return None, "No video stream in source"
+            in_v = in_c.streams.video[0]
+            in_v.thread_type = "AUTO"
+            tb = float(in_v.time_base) if in_v.time_base else (1.0 / 1000.0)
+            src_fps = float(in_v.average_rate) if in_v.average_rate else 24.0
+            out_fps = max(12, min(30, int(round(src_fps))))
+
+            # Seek cleanly to keyframe at or before start_sec
+            in_c.seek(int(max(0.0, start_sec) / tb), stream=in_v, any_frame=False, backward=True)
+
+            frames_rgb: list[np.ndarray] = []
+            first_ts: float | None = None
+            last_ts: float = start_sec
+            for frame in in_c.decode(in_v):
+                f_sec = float(frame.pts * tb) if frame.pts is not None else last_ts
+                if f_sec < start_sec - 0.05:
+                    continue
+                if f_sec > end_sec + 0.05:
+                    break
+                if first_ts is None:
+                    first_ts = f_sec
+                last_ts = f_sec
+                arr = frame.to_ndarray(format="rgb24")
+                # Cap width at 1280 for compact, fast VLM ingestion while keeping code/UI razor-sharp
+                if arr.shape[1] > 1280:
+                    nh = int(round(arr.shape[0] * (1280.0 / arr.shape[1])))
+                    nh = max(2, nh - (nh % 2))
+                    arr = cv2.resize(arr, (1280, nh), interpolation=cv2.INTER_AREA)
+                frames_rgb.append(arr)
+                if len(frames_rgb) >= int(out_fps * 22):
+                    break
+
+        if not frames_rgb:
+            return None, "No video frames decoded in requested clip interval"
+
+        h, w = frames_rgb[0].shape[:2]
+        # Ensure even dimensions required by yuv420p encoders
+        ew, eh = w - (w % 2), h - (h % 2)
+        if ew != w or eh != h:
+            frames_rgb = [fr[:eh, :ew] for fr in frames_rgb]
+            w, h = ew, eh
+
+        # Prefer universally playable H.264 (`libx264`) with fallback to `mpeg4`
+        codec_used = ""
+        last_enc_err = ""
+        for codec_name, codec_opts in (
+            ("libx264", {"crf": "23", "preset": "veryfast", "movflags": "+faststart"}),
+            ("mpeg4", {"qscale:v": "4"}),
+        ):
+            try:
+                with av.open(str(tmp_out), mode="w", format="mp4") as out_c:
+                    out_s = out_c.add_stream(codec_name, rate=out_fps)
+                    out_s.width = w
+                    out_s.height = h
+                    out_s.pix_fmt = "yuv420p"
+                    if codec_opts:
+                        out_s.options = codec_opts
+                    for idx_f, rgb in enumerate(frames_rgb):
+                        vf = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+                        vf.pts = idx_f
+                        for pkt in out_s.encode(vf):
+                            out_c.mux(pkt)
+                    for pkt in out_s.encode(None):
+                        out_c.mux(pkt)
+                if tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                    codec_used = codec_name
+                    break
+            except Exception as enc_exc:
+                last_enc_err = str(enc_exc)
+                tmp_out.unlink(missing_ok=True)
+
+        if not codec_used or not tmp_out.is_file():
+            return None, f"PyAV MP4 clip encode failed: {last_enc_err}"
+
+        tmp_out.replace(out_path)
+        size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
+        actual_st = round(first_ts if first_ts is not None else start_sec, 2)
+        actual_en = round(max(actual_st + 0.1, last_ts), 2)
+        return {
+            "path": str(out_path.resolve()),
+            "start": actual_st,
+            "end": actual_en,
+            "duration_sec": round(actual_en - actual_st, 2),
+            "frame_count": len(frames_rgb),
+            "fps": out_fps,
+            "width": w,
+            "height": h,
+            "size_mb": size_mb,
+            "codec": codec_used,
+        }, ""
+    except Exception as exc:
+        tmp_out.unlink(missing_ok=True)
+        return None, str(exc)
+
+
+def extract_video_clip(
+    target: ResolvedVideoTarget,
+    media_cache_dir: Path,
+    visual_dir: Path,
+    start_sec: float,
+    end_sec: float,
+    *,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+    max_duration: float = 20.0,
+) -> tuple[dict[str, Any] | None, str]:
+    """Exports a compact native `.mp4` clip `[start_sec, end_sec]` (clamped to 1..20s) for native VLM playback.
+
+    Reuses the exact 4-tier zero-full-download resolution chain (`local_1080p` -> `ranged_1080p` ->
+    `local_720p` -> fallback `downloaded_720p`) and requires zero external `ffmpeg` binary.
+    """
+    st = max(0.0, float(start_sec))
+    en = float(end_sec)
+    if en <= st + 0.5:
+        st = max(0.0, st - 2.5)
+        en = st + 6.0
+    if en - st > max_duration:
+        en = st + max_duration
+
+    clips_dir = visual_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    out_path = clips_dir / f"clip_{int(round(st)):05d}s_{int(round(en)):05d}s.mp4"
+
+    meta: dict[str, Any] | None = None
+    source_tier = ""
+    err = ""
+
+    # Tier 1: Local cached 1080p
+    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080)
+    if local_1080 is not None:
+        meta, err = _cut_clip_pyav(local_1080, out_path, st, en)
+        if meta:
+            source_tier = "local_1080p"
+
+    # Tier 2: On-demand 1080p HTTP-Range direct seek
+    local_720 = _find_cached_video_stream(media_cache_dir, max_height=720)
+    if meta is None:
+        remote_urls, remote_hdrs, r_err = resolve_direct_video_stream_urls(
+            target,
+            max_height=1080,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+            fast_fail=(local_720 is not None),
+        )
+        for r_url in remote_urls:
+            meta, err = _cut_clip_pyav(r_url, out_path, st, en, http_headers=remote_hdrs)
+            if meta:
+                source_tier = "ranged_1080p"
+                break
+        if meta is None and r_err and not err:
+            err = r_err
+
+    # Tier 3: Instant local cached 720p
+    if meta is None and local_720 is not None:
+        meta, err = _cut_clip_pyav(local_720, out_path, st, en)
+        if meta:
+            source_tier = "local_720p"
+
+    # Tier 4: Last resort download 720p
+    if meta is None:
+        video_path, err720 = ensure_video_stream(
+            target,
+            media_cache_dir=media_cache_dir,
+            max_height=720,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
+        if video_path is None:
+            return None, err720 or err or "Unable to export video clip."
+        meta, err = _cut_clip_pyav(video_path, out_path, st, en)
+        if meta:
+            source_tier = "downloaded_720p"
+
+    if meta is None:
+        return None, err or "Failed to export MP4 clip."
+
+    meta["source_tier"] = source_tier
+    meta["start_label"] = format_timestamp(meta["start"])
+    meta["end_label"] = format_timestamp(meta["end"])
+    meta["deep_link"] = build_timestamp_url(target, meta["start"])
+    return meta, ""

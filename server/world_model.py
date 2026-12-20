@@ -631,7 +631,7 @@ def build_screen_world_model(
             "total_sec": total_sec,
             "time_share_pct": share_pct,
             "visit_count": v_cnt,
-            "visits": st_visits[:8],
+            "visits": st_visits[:20],
         }
         if prog_start is not None:
             st_entry["progressive_span"] = [round(prog_start, 1), round(final_ts, 1)]
@@ -641,7 +641,7 @@ def build_screen_world_model(
     clean_deck_indices.sort()
     return {
         "states": states_out,
-        "transitions": transitions[:28],
+        "transitions": transitions[:96],
         "clean_deck_indices": clean_deck_indices,
         "summary": {
             "state_count": len(states_out),
@@ -719,6 +719,99 @@ def format_world_model_markdown(
             deck_tags.append(f"…共{len(deck)}张")
         lines.append(f"- **洁净终态页集（优先精读）**: " + ", ".join(deck_tags))
 
+    return "\n".join(lines)
+
+
+def build_hierarchical_chapter_index(
+    segments: list[dict[str, Any]],
+    world_model: dict[str, Any] | None = None,
+    visual_events: list[dict[str, Any]] | None = None,
+    attention_hints: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Builds a 3-level spatiotemporal hierarchy (Chapter/Segment -> Screen States -> Events & Local Hints)
+    so 30-120 minute videos preserve full late-video structural awareness without truncation amnesia."""
+    wm = world_model or {}
+    deck_set = set(wm.get("clean_deck_indices") or [])
+    events = visual_events or []
+    hints = attention_hints or []
+
+    hierarchy: list[dict[str, Any]] = []
+    for seg in segments:
+        st = float(seg.get("start_time") or 0.0)
+        en = float(seg.get("end_time") or st)
+        kfs = seg.get("keyframes") or []
+
+        state_order: list[str] = []
+        clean_cnt = 0
+        for kf in kfs:
+            sid = str(kf.get("state_id") or "")
+            if sid and sid not in state_order:
+                state_order.append(sid)
+            if (not deck_set) or (int(kf.get("index") or 0) in deck_set):
+                clean_cnt += 1
+
+        ev_counts: dict[str, int] = {}
+        for ev in events:
+            et_s = float(ev.get("start", ev.get("t", 0.0)))
+            et_e = float(ev.get("end", et_s))
+            if et_e >= st and et_s < en:
+                kind = str(ev.get("type") or "")
+                if kind in ("continuous_motion", "scroll", "silent_active", "uncovered_screen", "revisit"):
+                    ev_counts[kind] = ev_counts.get(kind, 0) + 1
+
+        seg_hints: list[dict[str, Any]] = []
+        for h in hints:
+            ht = float(h.get("start", 0.0))
+            if st <= ht < en or (ht == en and seg is segments[-1]):
+                seg_hints.append(
+                    {
+                        "start": ht,
+                        "end": float(h.get("end", ht)),
+                        "kind": str(h.get("kind") or ""),
+                        "score": float(h.get("score") or 0.0),
+                        "why": str(h.get("why") or ""),
+                        "zoom": str(h.get("zoom") or ""),
+                    }
+                )
+
+        hierarchy.append(
+            {
+                "segment_index": int(seg.get("segment_index") or 0),
+                "title": str(seg.get("title") or ""),
+                "start_label": str(seg.get("start_label") or format_timestamp(st)),
+                "end_label": str(seg.get("end_label") or format_timestamp(en)),
+                "char_count": int(seg.get("char_count") or 0),
+                "keyframe_count": len(kfs),
+                "clean_deck_count": clean_cnt,
+                "state_ids": state_order,
+                "event_counts": ev_counts,
+                "local_hints": seg_hints,
+            }
+        )
+    return hierarchy
+
+
+def format_hierarchical_index_markdown(hierarchy: list[dict[str, Any]]) -> str:
+    """Formats the hierarchical spatiotemporal index cleanly for `prepare_full_video` navigation."""
+    if not hierarchy:
+        return ""
+    total = len(hierarchy)
+    lines = [
+        f"## 分层时空导航（Chapter → States → Events，共 {total} 段 —— 请完整阅读 1..{total} 段，切勿跳读）"
+    ]
+    for node in hierarchy:
+        st_str = f"状态 `{'/'.join(node['state_ids'][:6])}`" if node.get("state_ids") else "无状态"
+        if len(node.get("state_ids") or []) > 6:
+            st_str += f"+{len(node['state_ids']) - 6}"
+        ev_map = node.get("event_counts") or {}
+        ev_bits = ", ".join(f"{k}:{v}" for k, v in ev_map.items())
+        ev_note = f" | 动态({ev_bits})" if ev_bits else ""
+        h_cnt = len(node.get("local_hints") or [])
+        h_note = f" | 重点审看 `{h_cnt}` 处" if h_cnt > 0 else ""
+        lines.append(
+            f"- **Segment {node['segment_index']}/{total}** [`{node['start_label']} - {node['end_label']}`] "
+            f"**{node['title']}** — {node['char_count']} 字, {node['keyframe_count']} 帧, {st_str}{ev_note}{h_note}"
+        )
     return "\n".join(lines)
 
 

@@ -25,13 +25,18 @@ from attention import (
     build_activity_sparkline,
     build_attention_hints,
     format_attention_hints_markdown,
+    recommended_attention_budget,
     render_interleaved_segment,
 )
 from code_verifier import format_verification_markdown, verify_code_snippet
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama
 from ocr_index import build_clean_deck_ocr_index, query_screen_state, query_visual_events, search_ocr_index
-from world_model import format_world_model_markdown
+from world_model import (
+    build_hierarchical_chapter_index,
+    format_hierarchical_index_markdown,
+    format_world_model_markdown,
+)
 from providers import fetch_video_metadata, search_bilibili, search_youtube
 from region_diff import (
     compute_structured_region_diff,
@@ -49,6 +54,7 @@ from utils import (
 from visual_engine import (
     build_motion_burst_sheets,
     extract_precision_frames,
+    extract_video_clip,
     extract_visuals_for_video,
 )
 from visual_search import search_visual_semantic
@@ -306,12 +312,27 @@ def get_video_overview(
     return "\n".join(lines)
 
 
+def _recommended_keyframe_budget(total_duration: float, requested: int) -> int:
+    """Auto-scales keyframe budget by video duration when `requested <= 0`; honors explicit positive overrides."""
+    req = int(requested or 0)
+    if req > 0:
+        return max(6, min(req, 90))
+    dur = max(0.0, float(total_duration or 0.0))
+    if dur <= 900.0:
+        return 30
+    if dur <= 2100.0:
+        return 42
+    if dur <= 4500.0:
+        return 54
+    return 66
+
+
 @mcp.tool()
 def prepare_full_video(
     url_or_id: str,
     part: int = 1,
     include_visuals: bool = True,
-    max_keyframes: int = 30,
+    max_keyframes: int = 0,
     preferred_langs: str = "zh,en",
     enable_asr_fallback: bool = True,
     whisper_model: str = "auto",
@@ -319,18 +340,18 @@ def prepare_full_video(
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> str:
-    """一键完整预处理整个视频：提取 00:00 至片尾全量逐字稿（无字幕自动离线语音转写）+ 场景变化关键帧与 3x3 故事板拼图。
+    """一键完整预处理整个视频：提取 00:00 至片尾全量逐字稿（无字幕自动离线语音转写）+ 场景变化关键帧、分层时空索引与 3x3 故事板拼图。
 
     完成此步骤后：
     1. 请使用 `read_file` 查看返回的 `storyboards` 故事板图片，直观掌握视频 PPT、代码、架构图和板书；
-    2. 按分段表依次调用 `read_video_segment` 完整阅读全部段落（1..N），确保不遗漏视频任何章节；
-    3. 如需放大任意秒数的清晰代码/公式/手绘定稿帧，使用 `read_video_segment(..., zoom_timestamps="MM:SS, MM:SS")`。
+    2. 按分层时空导航依次调用 `read_video_segment` 完整阅读全部段落（1..N），确保不遗漏视频任何章节；
+    3. 如需放大任意秒数的清晰代码/公式/手绘定稿帧、前后区域 Diff 或导出原生短视频切片，使用 `read_video_segment(..., zoom_timestamps=..., zoom_mode=...)`。
 
     Args:
         url_or_id: 视频链接、短链、BV 号或 YouTube 视频 ID
         part: Bilibili 分P序号（默认 1）
         include_visuals: 是否同时抽取全片视觉关键帧与 3x3 故事板拼图（默认 True，强烈建议开启以阅读画面 PPT/代码）
-        max_keyframes: 全片抽取的最大关键帧数量（默认 30，长视频可调至 45~60）
+        max_keyframes: 全片抽取的最大关键帧数量（默认 0 表示按时长自适应分配：<=15分钟30帧、15~35分钟42帧、35~75分钟54帧、>75分钟66帧；亦可显式传入 6~90）
         preferred_langs: 字幕语言优先级，逗号分隔（默认 "zh,en"）
         enable_asr_fallback: 无公开字幕时是否自动下载轻量音频并用本地 faster-whisper 全片转写（默认 True）
         whisper_model: 离线语音转写模型大小（默认 "auto"：英文自动选 base.en、<=10 分钟中文选 small、更长视频选 base；亦可手动指定 "tiny", "base", "small", "medium"）
@@ -347,11 +368,13 @@ def prepare_full_video(
     existing_cached = _load_cached_session(target.video_key) if session_file.exists() else None
     session: dict[str, Any] | None = None
     if not force_refresh and existing_cached and existing_cached.get("segments"):
-        has_v18_visuals = (not include_visuals) or (
-            bool(existing_cached.get("storyboards")) and existing_cached.get("schema_version") == "1.8"
+        has_v20_visuals = (not include_visuals) or (
+            bool(existing_cached.get("storyboards"))
+            and existing_cached.get("schema_version") in ("1.8", "2.0")
         )
-        if has_v18_visuals:
+        if has_v20_visuals:
             session = existing_cached
+            dirty_cache = False
             if "audio_anchors" not in session or "attention_hints" not in session:
                 dur_cached = float((session.get("metadata") or {}).get("duration_sec") or 0)
                 anchors_cached = detect_audio_anchors(session.get("cues") or [], total_duration=dur_cached)
@@ -360,9 +383,20 @@ def prepare_full_video(
                     visual_events=session.get("visual_events") or [],
                     keyframes=session.get("keyframes") or [],
                     total_duration=dur_cached,
+                    max_hints=recommended_attention_budget(dur_cached),
                 )
                 session["audio_anchors"] = anchors_cached
                 session["attention_hints"] = hints_cached
+                dirty_cache = True
+            if "chapter_hierarchy" not in session:
+                session["chapter_hierarchy"] = build_hierarchical_chapter_index(
+                    session.get("segments") or [],
+                    world_model=session.get("screen_world_model"),
+                    visual_events=session.get("visual_events"),
+                    attention_hints=session.get("attention_hints"),
+                )
+                dirty_cache = True
+            if dirty_cache:
                 try:
                     session_file.write_text(json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8")
                 except OSError:
@@ -435,7 +469,7 @@ def prepare_full_video(
                 visual_dir=visual_dir,
                 total_duration=total_dur_sec,
                 chapters=meta.get("chapters") or [],
-                max_keyframes=max(6, min(int(max_keyframes), 90)),
+                max_keyframes=_recommended_keyframe_budget(total_dur_sec, max_keyframes),
                 cookies_from_browser=effective_browser,
                 cookie_file=effective_cookie_file,
                 audio_anchors=audio_anchors,
@@ -478,12 +512,19 @@ def prepare_full_video(
             visual_events=visual_events,
             keyframes=keyframes,
             total_duration=total_dur_sec,
+            max_hints=recommended_attention_budget(total_dur_sec),
+        )
+        chapter_hierarchy = build_hierarchical_chapter_index(
+            segments,
+            world_model=screen_world_model,
+            visual_events=visual_events,
+            attention_hints=attention_hints,
         )
 
         # Remove internal raw subtitle URLs before persisting
         clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
         session = {
-            "schema_version": "1.8",
+            "schema_version": "2.0",
             "video_key": target.video_key,
             "target": {
                 "platform": target.platform,
@@ -505,6 +546,7 @@ def prepare_full_video(
             "visual_timeline": visual_timeline,
             "visual_events": visual_events,
             "screen_world_model": screen_world_model,
+            "chapter_hierarchy": chapter_hierarchy,
             "meta_warning": meta_warning,
             "keyframes": keyframes,
             "storyboards": storyboards,
@@ -554,12 +596,22 @@ def prepare_full_video(
     if hints_md:
         out.append("\n" + hints_md)
 
-    out.append(f"\n## 全片分段精读导航（共 {len(segments)} 段 —— 请完整阅读 1..{len(segments)} 段，切勿跳读）")
-    for seg in segments:
-        out.append(
-            f"- **Segment {seg['segment_index']}/{len(segments)}** [`{seg['start_label']} - {seg['end_label']}`] "
-            f"**{seg['title']}** — 文稿 {seg['char_count']} 字, 关键帧 {len(seg.get('keyframes') or [])} 张"
-        )
+    ch_hier = session.get("chapter_hierarchy") or build_hierarchical_chapter_index(
+        segments,
+        world_model=session.get("screen_world_model"),
+        visual_events=session.get("visual_events"),
+        attention_hints=session.get("attention_hints"),
+    )
+    hier_md = format_hierarchical_index_markdown(ch_hier)
+    if hier_md:
+        out.append("\n" + hier_md)
+    else:
+        out.append(f"\n## 全片分段精读导航（共 {len(segments)} 段 —— 请完整阅读 1..{len(segments)} 段，切勿跳读）")
+        for seg in segments:
+            out.append(
+                f"- **Segment {seg['segment_index']}/{len(segments)}** [`{seg['start_label']} - {seg['end_label']}`] "
+                f"**{seg['title']}** — 文稿 {seg['char_count']} 字, 关键帧 {len(seg.get('keyframes') or [])} 张"
+            )
 
     # Auto-inline complete transcript when short enough so short videos need zero extra tool calls
     if len(segments) <= 2 and session["total_chars"] <= 12000 and session["total_chars"] > 0:
@@ -614,7 +666,7 @@ def read_video_segment(
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
-        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`（强制前后结构化区域代码/UI 文本 Diff）、`"motion"`（强制运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
+        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`（强制前后结构化区域代码/UI 文本 Diff）、`"clip"`（导出 1~20s 原生 MP4 动态短视频切片供原生视频多模态模型直看）、`"motion"`（强制运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
@@ -642,17 +694,44 @@ def read_video_segment(
         ts_list = _parse_timestamp_spec(zoom_timestamps)
         if ts_list:
             z_mode = (zoom_mode or "auto").strip().lower()
-            need_synth = z_mode in ("auto", "motion", "panorama", "diff") and len(ts_list) >= 2
-            z_frames, z_err = extract_precision_frames(
-                target,
-                media_cache_dir=sdir / "media",
-                visual_dir=sdir / "visuals",
-                timestamps=ts_list,
-                cookies_from_browser=_resolve_cookies_from_browser(cookies_from_browser, session=session),
-                cookie_file=_resolve_cookie_file(cookie_file),
-                zoom_region=zoom_region,
-                include_raw=need_synth,
-            )
+            eff_browser = _resolve_cookies_from_browser(cookies_from_browser, session=session)
+            eff_cookie = _resolve_cookie_file(cookie_file)
+            z_frames: list[dict[str, Any]] = []
+            z_err = ""
+            if z_mode == "clip":
+                clip_st = min(ts_list)
+                clip_en = max(ts_list)
+                clip_meta, clip_err = extract_video_clip(
+                    target,
+                    media_cache_dir=sdir / "media",
+                    visual_dir=sdir / "visuals",
+                    start_sec=clip_st,
+                    end_sec=clip_en,
+                    cookies_from_browser=eff_browser,
+                    cookie_file=eff_cookie,
+                )
+                if clip_meta:
+                    out.append(
+                        "\n## 原生动态短视频切片（Native Video Clip，保留连续动作与原始帧率；如宿主支持原生视频输入可直接用 `read_file` 观看）\n"
+                        f"- **短视频切片路径**: `{clip_meta['path']}`\n"
+                        f"- **切片信息**: [`{clip_meta['start_label']} → {clip_meta['end_label']}`]({clip_meta['deep_link']}) "
+                        f"（时长 `{clip_meta['duration_sec']}s` | `{clip_meta['width']}x{clip_meta['height']}` @ `{clip_meta['fps']}fps` | "
+                        f"`{clip_meta['size_mb']} MB` | `{clip_meta['codec']}` / `{clip_meta['source_tier']}`）"
+                    )
+                else:
+                    out.append(f"\n> 原生短视频切片导出失败（{clip_err}），可改用 `zoom_mode=\"auto\"` 查看高清连拍帧。")
+            else:
+                need_synth = z_mode in ("auto", "motion", "panorama", "diff") and len(ts_list) >= 2
+                z_frames, z_err = extract_precision_frames(
+                    target,
+                    media_cache_dir=sdir / "media",
+                    visual_dir=sdir / "visuals",
+                    timestamps=ts_list,
+                    cookies_from_browser=eff_browser,
+                    cookie_file=eff_cookie,
+                    zoom_region=zoom_region,
+                    include_raw=need_synth,
+                )
             if z_frames:
                 inspected_dir = sdir / "visuals" / "inspected"
                 pano: dict[str, Any] | None = None
@@ -776,6 +855,13 @@ def read_video_segment(
     all_events: list[dict[str, Any]] = session.get("visual_events") or []
     all_anchors: list[dict[str, Any]] = session.get("audio_anchors") or []
     v_timeline: dict[str, Any] = session.get("visual_timeline") or {}
+    hier_nodes = session.get("chapter_hierarchy") or build_hierarchical_chapter_index(
+        segments,
+        world_model=session.get("screen_world_model"),
+        visual_events=all_events,
+        attention_hints=session.get("attention_hints"),
+    )
+    hier_by_idx = {int(n.get("segment_index") or 0): n for n in hier_nodes}
 
     for idx in range(st_idx - 1, et_idx):
         seg = segments[idx]
@@ -805,6 +891,16 @@ def read_video_segment(
             f"\n## Segment {seg['segment_index']}/{total}: {seg['title']}\n"
             f"- **时间范围**: `{seg['start_label']} - {seg['end_label']}`  |  **直达原视频**: {seg['deep_link']}"
         )
+        hnode = hier_by_idx.get(int(seg["segment_index"]))
+        if hnode:
+            if hnode.get("state_ids"):
+                out.append(f"- **本段屏幕状态**: `{' → '.join(hnode['state_ids'][:10])}`")
+            local_hints = hnode.get("local_hints") or []
+            if local_hints:
+                lh_str = "；".join(
+                    f"`{lh['kind']}` `{lh['zoom']}`（{lh['why']}）" for lh in local_hints[:3]
+                )
+                out.append(f"- **本段重点审看**: {lh_str}")
         spark = seg.get("activity_sparkline") or build_activity_sparkline(
             v_timeline, float(seg["start_time"]), float(seg["end_time"])
         )
@@ -910,7 +1006,8 @@ def search_in_video(
     if search_visuals and (session.get("keyframes") or []):
         ocr_idx = session.get("ocr_index")
         if not ocr_idx or not (ocr_idx.get("items") or []):
-            ocr_idx = build_clean_deck_ocr_index(session, max_frames=30)
+            ocr_cap = max(30, min(60, len(session.get("keyframes") or [])))
+            ocr_idx = build_clean_deck_ocr_index(session, max_frames=ocr_cap)
             if ocr_idx.get("items"):
                 session["ocr_index"] = ocr_idx
                 try:

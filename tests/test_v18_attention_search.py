@@ -206,7 +206,7 @@ def test_multimodal_search_in_video_ocr_events_and_states() -> None:
             )
             assert "屏幕世界模型" in prep
             saved = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
-            assert saved["schema_version"] == "1.8"
+            assert saved["schema_version"] in ("1.8", "2.0")
             assert "ocr_index" not in saved, "OCR index must stay lazy (zero overhead in prepare_full_video!)"
 
             # 1. Search a garbled-in-ASR error message -> MUST hit via lazy Clean-Deck OCR!
