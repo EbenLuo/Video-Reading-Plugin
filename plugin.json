@@ -1,8 +1,8 @@
 {
   "name": "video-reading-plugin",
   "displayName": "Video Reading & Knowledge Synthesis",
-  "description": "独立检索并深度研读 YouTube 与 Bilibili 完整视频：支持搜索发现、多P与章节解析、全量字幕与离线语音转写、1fps 动态视觉时间线与事件分类、意外度选帧与差异框故事板、时间色带运动残影轨迹图与滚动全景拼接、音画交织稿与空间区域放大，以及跨视频知识复盘整合。",
-  "version": "1.6.1",
+  "description": "独立检索并深度研读 YouTube 与 Bilibili 完整视频：支持搜索发现、多P与章节解析、全量字幕与离线语音转写、1fps 动态视觉时间线与事件分类、屏幕世界模型（状态聚类与 PPT/白板渐进终态去重）、意外度选帧与差异框故事板、时间色带运动残影轨迹图与滚动全景拼接、音画交织稿与空间区域放大，以及跨视频知识复盘整合。",
+  "version": "1.7.0",
   "author": {
     "name": "EbenLuo",
     "url": "https://github.com/EbenLuo"

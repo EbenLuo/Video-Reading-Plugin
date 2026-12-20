@@ -420,10 +420,14 @@ def render_interleaved_segment(
             kf_t = float(kf.get("timestamp", 0.0))
             idx_n = int(kf.get("index") or 0)
             reason = kf.get("reason") or "frame"
+            state_id = kf.get("state_id") or ""
+            prog_lbl = kf.get("progressive_from_label") or ""
+            state_tag = f" {state_id}" if state_id else ""
+            prog_tag = f" 渐进终态 {prog_lbl}→{_fmt_sec(kf_t)}" if prog_lbl else ""
             summary = kf.get("change_summary") or ""
             delta_part = f" Δ {summary}" if summary else ""
             path = kf.get("delta_path") or kf.get("path") or ""
-            items.append((kf_t, 2, f"[{_fmt_sec(kf_t)}] 〔帧 #{idx_n:02d} {reason}〕{delta_part} → `{path}`"))
+            items.append((kf_t, 2, f"[{_fmt_sec(kf_t)}] 〔帧 #{idx_n:02d}{state_tag} {reason}{prog_tag}〕{delta_part} → `{path}`"))
 
     if not items:
         return "（本段无语音对白与显著视觉事件）"

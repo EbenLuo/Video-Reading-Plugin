@@ -1576,8 +1576,13 @@ def extract_smart_keyframes(
     use_events: bool = True,
     use_anchors: bool = True,
     dedup_revisits: bool = True,
+    refine_progressive: bool = True,
 ) -> dict[str, Any]:
-    """Scans the full video stream at 1fps, classifies dynamic events, and picks surprise-ranked keyframes + deltas."""
+    """Scans the full video stream at 1fps, classifies dynamic events, picks surprise-ranked keyframes + deltas,
+    applies path-monotonic progressive final-state deduplication, and builds the persistent Screen World Model.
+    """
+    from world_model import build_screen_world_model, refine_progressive_keyframes
+
     if total_duration <= 0:
         cap = cv2.VideoCapture(str(video_path))
         if cap.isOpened():
@@ -1603,7 +1608,14 @@ def extract_smart_keyframes(
         use_anchors=use_anchors,
         dedup_revisits=dedup_revisits,
     )
+    world_ctx: dict[str, Any] | None = None
     if picks:
+        if refine_progressive and dedup_revisits:
+            picks, world_ctx = refine_progressive_keyframes(
+                picks,
+                scan_result=scan,
+                audio_anchors=audio_anchors if use_anchors else [],
+            )
         win_ts = [float(p["timestamp"]) for p in picks]
         decoded = _decode_frames_at_timestamps(video_path, win_ts)
         sub_band = bool((scan.get("timeline") or {}).get("subtitle_band_detected"))
@@ -1641,8 +1653,16 @@ def extract_smart_keyframes(
                 if abs(float(nearest["timestamp"]) - ref_t) <= 15.0:
                     ev["revisit_of_index"] = nearest["index"]
 
+    # Build Screen World Model (persistent screen states, transition path, clean final-state deck)
+    screen_world_model: dict[str, Any] = {}
+    if kfs and (scan.get("_internal") or {}).get("small_frames"):
+        if world_ctx is None:
+            _, world_ctx = refine_progressive_keyframes([], scan_result=scan)
+        screen_world_model = build_screen_world_model(scan, keyframes=kfs, picks=picks, world_ctx=world_ctx)
+
     out["visual_timeline"] = scan["timeline"]
     out["visual_events"] = visual_events
+    out["screen_world_model"] = screen_world_model
     return out
 
 

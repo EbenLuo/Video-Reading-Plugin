@@ -39,9 +39,9 @@ description: >-
 
 **铁律：绝不漏读任何一个分段，绝不忽略画面信息。**
 
-1. **第一步：全局视觉扫描**：
-   - 对 `prepare_full_video` 返回的所有 `storyboard_*.jpg` 路径调用 `read_file`。
-   - 快速标记哪些时间点出现了核心架构图、数学公式、对比表格或关键代码。
+1. **第一步：全局视觉扫描与屏幕世界模型总览**：
+   - 先浏览 `prepare_full_video` 返回的 **屏幕世界模型（Screen States & Clean Final-State Deck）**，掌握全片有哪些持久工作区/渐进演示页、状态如何来回切换以及哪些帧是**洁净终态页**（若某页标注了 `渐进终态 MM:SS→MM:SS` 且你需要核查元素先后出现顺序，可直接对该时间窗执行 `zoom_timestamps`）。
+   - 对 `prepare_full_video` 返回的所有 `storyboard_*.jpg` 路径调用 `read_file`，快速标记哪些时间点出现了核心架构图、数学公式、对比表格或关键代码。
 
 2. **第二步：从头到尾读完全部文本分段 (`1..N`)（融入「先猜后看」预测—验证协议）**：
    - 若 `prepare_full_video` 已内联全部逐字稿（短片），直接精读；

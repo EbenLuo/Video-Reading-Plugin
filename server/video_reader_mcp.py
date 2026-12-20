@@ -29,6 +29,7 @@ from attention import (
 )
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama
+from world_model import format_world_model_markdown
 from providers import fetch_video_metadata, search_bilibili, search_youtube
 from transcript_engine import build_video_segments, detect_audio_anchors, extract_full_transcript
 from utils import (
@@ -313,10 +314,10 @@ def prepare_full_video(
     existing_cached = _load_cached_session(target.video_key) if session_file.exists() else None
     session: dict[str, Any] | None = None
     if not force_refresh and existing_cached and existing_cached.get("segments"):
-        has_v15_visuals = (not include_visuals) or (
-            bool(existing_cached.get("storyboards")) and existing_cached.get("schema_version") == "1.5"
+        has_v17_visuals = (not include_visuals) or (
+            bool(existing_cached.get("storyboards")) and existing_cached.get("schema_version") == "1.7"
         )
-        if has_v15_visuals:
+        if has_v17_visuals:
             session = existing_cached
             if "audio_anchors" not in session or "attention_hints" not in session:
                 dur_cached = float((session.get("metadata") or {}).get("duration_sec") or 0)
@@ -391,6 +392,7 @@ def prepare_full_video(
         storyboards: list[str] = []
         visual_timeline: dict[str, Any] = {}
         visual_events: list[dict[str, Any]] = []
+        screen_world_model: dict[str, Any] = {}
         visual_source = "disabled"
         visual_error = ""
         if include_visuals:
@@ -409,6 +411,7 @@ def prepare_full_video(
             storyboards = vis.get("storyboards") or []
             visual_timeline = vis.get("visual_timeline") or {}
             visual_events = vis.get("visual_events") or []
+            screen_world_model = vis.get("screen_world_model") or {}
             visual_source = vis.get("visual_source") or "unavailable"
             visual_error = vis.get("visual_error") or ""
             if not keyframes and existing_cached and existing_cached.get("keyframes"):
@@ -447,7 +450,7 @@ def prepare_full_video(
         # Remove internal raw subtitle URLs before persisting
         clean_meta = {k: v for k, v in meta.items() if not k.startswith("_")}
         session = {
-            "schema_version": "1.5",
+            "schema_version": "1.7",
             "video_key": target.video_key,
             "target": {
                 "platform": target.platform,
@@ -468,6 +471,7 @@ def prepare_full_video(
             "visual_error": visual_error,
             "visual_timeline": visual_timeline,
             "visual_events": visual_events,
+            "screen_world_model": screen_world_model,
             "meta_warning": meta_warning,
             "keyframes": keyframes,
             "storyboards": storyboards,
@@ -504,6 +508,10 @@ def prepare_full_video(
         out.append("\n## 视觉故事板拼图（请调用 `read_file` 直接看图浏览全片 PPT/板书/画面）")
         for idx, sb_path in enumerate(storyboards, start=1):
             out.append(f"- Storyboard {idx}: `{sb_path}`")
+
+    world_md = format_world_model_markdown(session.get("screen_world_model"), keyframes=keyframes)
+    if world_md:
+        out.append("\n" + world_md)
 
     hints_md = format_attention_hints_markdown(session.get("attention_hints") or [])
     if hints_md:
