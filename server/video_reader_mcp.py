@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -30,8 +33,15 @@ from attention import (
 )
 from code_verifier import format_verification_markdown, verify_code_snippet
 from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
+from l3_bridge import classify_video_routing, get_l3_client
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama
-from ocr_index import build_clean_deck_ocr_index, query_screen_state, query_visual_events, search_ocr_index
+from ocr_index import (
+    build_clean_deck_ocr_index,
+    query_screen_state,
+    query_visual_events,
+    search_ocr_index,
+    search_ocr_records,
+)
 from world_model import (
     build_hierarchical_chapter_index,
     format_hierarchical_index_markdown,
@@ -43,8 +53,14 @@ from region_diff import (
     format_region_diff_markdown,
     track_cursor_in_burst,
 )
-from transcript_engine import build_video_segments, detect_audio_anchors, extract_full_transcript
+from transcript_engine import (
+    build_video_segments,
+    detect_audio_anchors,
+    ensure_audio_file,
+    extract_full_transcript,
+)
 from utils import (
+    ResolvedVideoTarget,
     build_timestamp_url,
     format_timestamp,
     logger,
@@ -327,6 +343,285 @@ def _recommended_keyframe_budget(total_duration: float, requested: int) -> int:
     return 66
 
 
+_SESSION_IO_LOCK = threading.Lock()
+_L3_VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".m4v", ".ts"}
+_L3_AUDIO_EXTS = {".m4a", ".m4s", ".mp3", ".opus", ".ogg", ".wav", ".aac", ".flac", ".weba"}
+_PARTIAL_SUFFIXES = (".part", ".ytdl", ".tmp", ".temp")
+
+
+def _save_session_atomic(sdir: Path, session: dict[str, Any]) -> None:
+    """Atomically persists `session.json` via temp-file + os.replace under lock."""
+    target_path = sdir / "session.json"
+    payload = json.dumps(session, ensure_ascii=False, indent=2)
+    with _SESSION_IO_LOCK:
+        tmp_path = sdir / f"session.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, target_path)
+        except OSError:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _is_complete_media_file(p: Path, valid_exts: set[str]) -> bool:
+    name_low = p.name.lower()
+    if any(name_low.endswith(suf) for suf in _PARTIAL_SUFFIXES):
+        return False
+    if p.suffix.lower() not in valid_exts:
+        return False
+    try:
+        return p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _video_has_audio_stream(vpath: Path) -> bool | None:
+    """Fast (<30ms) ffmpeg probe checking whether a cached MP4/MKV already contains an audio track."""
+    try:
+        import imageio_ffmpeg
+
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        proc = subprocess.run(
+            [ff, "-hide_banner", "-i", str(vpath)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5.0,
+            check=False,
+        )
+        stderr_txt = proc.stderr.decode("utf-8", errors="ignore")
+        if "Stream #" in stderr_txt:
+            return "Audio:" in stderr_txt
+    except Exception:
+        pass
+    return None
+
+
+def _maybe_ensure_l3_audio(
+    target: ResolvedVideoTarget | None,
+    sdir: Path,
+    vpath: Path | None,
+    apath: Path | None,
+    *,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+) -> Path | None:
+    """Best-effort lightweight audio download when cached video is a silent DASH video-only stream."""
+    if apath is not None or vpath is None or target is None:
+        return apath
+    if target.platform not in ("youtube", "bilibili"):
+        return None
+    if not str(target.canonical_url or "").startswith(("http://", "https://")):
+        return None
+    if not vpath.name.lower().startswith("video_"):
+        return None
+    has_aud = _video_has_audio_stream(vpath)
+    if has_aud is not False:
+        return None
+    try:
+        return ensure_audio_file(
+            target,
+            sdir / "media",
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
+    except Exception as exc:
+        logger.debug("Best-effort L3 audio fetch skipped/failed for %s: %s", target.video_key, exc)
+        return None
+
+
+def _find_session_media_paths(sdir: Path) -> tuple[Path | None, Path | None]:
+    """Finds locally cached complete video/audio files under `<session>/media/` for optional L3 worker analysis."""
+    mdir = sdir / "media"
+    if not mdir.is_dir():
+        return None, None
+    vid: Path | None = None
+    aud: Path | None = None
+    for pat in ("video_720p.*", "video_1080p.*", "video.*", "*.mp4", "*.mov", "*.mkv", "*.webm"):
+        found = sorted(
+            p
+            for p in mdir.glob(pat)
+            if _is_complete_media_file(p, _L3_VIDEO_EXTS) and not p.name.lower().startswith("audio")
+        )
+        if found:
+            vid = found[0]
+            break
+    for pat in ("audio.*", "*_audio.*", "*.m4a", "*.m4s", "*.mp3", "*.opus", "*.wav"):
+        found = sorted(
+            p
+            for p in mdir.glob(pat)
+            if _is_complete_media_file(p, _L3_AUDIO_EXTS) and p != vid and "video" not in p.name.lower()
+        )
+        if found:
+            aud = found[0]
+            break
+    return vid, aud
+
+
+def _ensure_l3_tier1(
+    vk: str,
+    session: dict[str, Any],
+    sdir: Path,
+    *,
+    target: ResolvedVideoTarget | None = None,
+    cookies_from_browser: str = "",
+    cookie_file: str = "",
+    force_refresh: bool = False,
+) -> tuple[dict[str, Any] | None, str]:
+    """Loads or builds cached L3 Tier-1 index via the decoupled Python 3.12 GPU worker."""
+    l3_dir = sdir / "l3"
+    t1_path = l3_dir / "l3_tier1.json"
+    if (not force_refresh) and t1_path.is_file():
+        try:
+            return json.loads(t1_path.read_text(encoding="utf-8")), ""
+        except Exception:
+            pass
+
+    vpath, apath = _find_session_media_paths(sdir)
+    if vpath is None:
+        return None, "本地缓存目录暂无完整视频流文件（仅抽取了雪碧图或无本地媒体），已保持路线 A 轻量模式。"
+
+    client = get_l3_client(get_data_dir())
+    if not client.is_available():
+        return None, "未检测到已启用的 Python 3.12 L3 GPU Worker（可运行 `install.ps1 -EnableL3` 或设置 `L3_PYTHON_EXE`），已自动回退至路线 A。"
+
+    # For subtitled YouTube/Bilibili videos cached as video-only DASH, fetch lightweight audio best-effort
+    apath = _maybe_ensure_l3_audio(
+        target,
+        sdir,
+        vpath,
+        apath,
+        cookies_from_browser=cookies_from_browser,
+        cookie_file=cookie_file,
+    )
+
+    dur = float((session.get("metadata") or {}).get("duration_sec") or 0.0)
+    # Keep Tier-1 whole-video indexing fast on very long videos by adapting FPS cleanly
+    cam_fps = 2.0 if dur <= 1200.0 else 1.0
+    sem_fps = 1.0 if dur <= 1200.0 else 0.5
+    resp = client.call(
+        "tier1_index",
+        {
+            "video_path": str(vpath),
+            "audio_path": str(apath) if apath else None,
+            "out_dir": str(l3_dir),
+            "speech_cues": session.get("cues") or None,
+            "camera_fps": cam_fps,
+            "semantic_fps": sem_fps,
+            "run_siglip": True,
+            "run_audio": True,
+        },
+        timeout_sec=300.0,
+    )
+    if not resp.get("ok"):
+        return None, f"L3 Tier-1 索引调用失败（{resp.get('error', 'unknown')}），已回退路线 A。"
+
+    t1 = resp.get("result") or {}
+    session["l3_tier1_ref"] = {
+        "dir": str(l3_dir),
+        "tier1_json": str(t1_path),
+        "semantic_npz": (t1.get("semantic_summary") or {}).get("npz_path"),
+        "audio_npz": t1.get("audio_npz_path"),
+        "dominant_mode": (t1.get("camera_motion") or {}).get("dominant_mode"),
+        "audio_event_count": (t1.get("audio_summary") or {}).get("event_count", 0),
+    }
+    _save_session_atomic(sdir, session)
+    return t1, ""
+
+
+def _format_l3_tier1_markdown(t1: dict[str, Any], target: ResolvedVideoTarget, route_info: dict[str, Any]) -> str:
+    cam = t1.get("camera_motion") or {}
+    aud = t1.get("audio_summary") or {}
+    sem = t1.get("semantic_summary") or {}
+    tel = t1.get("telemetry") or {}
+    lines = [
+        "\n## L3 通用动态视觉与声学画像（Python 3.12 GPU Worker）",
+        f"- **智能路由**: `{route_info.get('route')}`（原因: `{route_info.get('reason')}`）",
+        f"- **相机运镜主模式**: `{cam.get('dominant_mode', 'unknown')}` | 镜头切分数: `{cam.get('shot_count', 0)}` | "
+        f"SigLIP2 语义帧: `{sem.get('indexed_frames', 0)}` | 非语音声学事件: `{aud.get('event_count', 0)}` 条",
+        f"- **L3 遥测**: 总耗时 `{tel.get('total_elapsed_sec', 0)}s` | 峰值显存 `{tel.get('effective_vram_peak_mb', 0)} MB`",
+    ]
+    events = aud.get("events") or []
+    if events:
+        top_ev = sorted(events, key=lambda e: -float(e.get("peak_prob", 0.0)))[:6]
+        ev_bits = []
+        for e in top_ev:
+            t_pk = float(e.get("peak_sec", e.get("start_sec", 0.0)))
+            lk = build_timestamp_url(target, t_pk)
+            ev_bits.append(f"[`{format_timestamp(t_pk)}`]({lk}) {e.get('label_zh', e.get('group'))} (`{e.get('top_label')}`, p={e.get('peak_prob')})")
+        lines.append("- **高置信声学事件**: " + "；".join(ev_bits))
+    clicks = aud.get("onset_visual_clicks") or []
+    if clicks:
+        c_bits = [f"[`{format_timestamp(float(c['t']))}`]({build_timestamp_url(target, float(c['t']))})" for c in clicks[:6]]
+        lines.append(f"- **声画同步瞬态/点击事件（{len(clicks)} 处）**: " + ", ".join(c_bits))
+    lines.append(
+        "> 提示：可用 `search_in_video(..., audio_query=\"爆炸/笑声/掌声/键盘\", use_l3=\"on\")` 搜声学/跨模态事件，"
+        "或用 `read_video_segment(..., zoom_timestamps=\"MM:SS-MM:SS\", zoom_mode=\"l3_track\", track_entities=\"person, ball\")` 启动 Tier-2 实体与长程点追踪。"
+    )
+    return "\n".join(lines)
+
+
+def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -> str:
+    win = t2.get("window") or {}
+    st = float(win.get("start_sec", 0.0))
+    en = float(win.get("end_sec", st))
+    cam = t2.get("camera_motion") or {}
+    flow = t2.get("dense_flow") or {}
+    ents = t2.get("entities_tracking") or {}
+    pts = t2.get("point_tracking") or {}
+    bundle = t2.get("clip_bundle") or {}
+    tel = t2.get("telemetry") or {}
+
+    lines = [
+        f"\n## L3 Tier-2 深度动态追踪与原生切片包（[`{format_timestamp(st)} → {format_timestamp(en)}`]({build_timestamp_url(target, st)})）",
+        f"- **相机模式**: `{cam.get('dominant_mode', 'unknown')}` | **耗时**: `{tel.get('total_elapsed_sec', 0)}s` | **峰值显存**: `{tel.get('max_stage_vram_mb', 0)} MB`",
+    ]
+    if bundle:
+        if bundle.get("clip_path"):
+            lines.append(f"- **原生 MP4 切片（带音轨）**: `{bundle['clip_path']}`")
+        if bundle.get("slowmo_path"):
+            lines.append(f"- **0.25x 慢放伴随切片（突破 VLM 1fps 盲区）**: `{bundle['slowmo_path']}`")
+        if bundle.get("contact_sheet_path"):
+            lines.append(f"- **全跨度联系表（Contact Sheet，请用 `read_file` 查看）**: `{bundle['contact_sheet_path']}`")
+        if bundle.get("sidecar_path"):
+            lines.append(f"- **结构化 Sidecar JSON**: `{bundle['sidecar_path']}`")
+    if flow and flow.get("pair_count"):
+        lines.append(
+            f"- **相机解耦密集光流（`{flow.get('backend')}`）**: 相机位移均值 `{flow.get('mean_camera_flow_px')}px` → "
+            f"前景残差均值 `{flow.get('mean_residual_flow_px')}px`（峰值 `{flow.get('peak_residual_flow_px')}px` @ `{format_timestamp(float(flow.get('peak_residual_t', st)))}`）"
+        )
+        if flow.get("overlay_path"):
+            lines.append(f"  - 光流热力叠加图: `{flow['overlay_path']}`")
+    if ents and ents.get("entities"):
+        lines.append(
+            f"- **开放词表跨遮挡实体追踪（`{ents.get('backend')}`，共 {ents.get('entity_count', 0)} 个实体，跨遮挡重现 `{ents.get('total_occlusion_reentries', 0)}` 次）**:"
+        )
+        for e in ents["entities"][:6]:
+            occ = e.get("occlusion_events") or []
+            occ_note = (
+                f" | **跨遮挡重现 {len(occ)} 次**（如 `{format_timestamp(occ[0]['disappeared_t'])}→{format_timestamp(occ[0]['reappeared_t'])}`）"
+                if occ
+                else ""
+            )
+            lines.append(
+                f"  - **#{e['obj_id']} `{e['label']}`**: 可见率 `{int(round(float(e['visible_ratio']) * 100))}%` | "
+                f"方向 `{e['direction']}` | 平均面积 `{e['mean_area_pct']}%`{occ_note}"
+            )
+        if ents.get("overlay_path"):
+            lines.append(f"  - 实体掩码核验拼图: `{ents['overlay_path']}`")
+    if pts and pts.get("track_count"):
+        lines.append(
+            f"- **CoTracker3 长程点追踪（`{pts.get('backend')}`）**: 活跃轨迹 `{pts.get('active_track_count')}/{pts.get('track_count')}` | "
+            f"遮挡重现 `{pts.get('occlusion_reentry_tracks')}` 条 | 相机补偿主方向 `{pts.get('dominant_direction')}` | "
+            f"平直度 `{pts.get('mean_straightness')}` | 峰值速度 `{pts.get('peak_speed_px_per_sec')} px/s`"
+        )
+        if pts.get("overlay_path"):
+            lines.append(f"  - 长程点轨迹叠加图: `{pts['overlay_path']}`")
+    return "\n".join(lines)
+
+
 @mcp.tool()
 def prepare_full_video(
     url_or_id: str,
@@ -339,6 +634,7 @@ def prepare_full_video(
     force_refresh: bool = False,
     cookies_from_browser: str = "",
     cookie_file: str = "",
+    l3_mode: str = "auto",
 ) -> str:
     """一键完整预处理整个视频：提取 00:00 至片尾全量逐字稿（无字幕自动离线语音转写）+ 场景变化关键帧、分层时空索引与 3x3 故事板拼图。
 
@@ -358,6 +654,7 @@ def prepare_full_video(
         force_refresh: 是否忽略已有本地缓存重新提取（默认 False）
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（如 "edge", "chrome"）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json` 中的 `cookie_file`）
+        l3_mode: L3 通用动态视觉路由模式（默认 "auto"：屏幕/PPT/代码课保持纯 CPU 路线 A，实拍/3D/高动态视频自动调用独立 Python 3.12 GPU Worker；可选 "on" 强制开启或 "off" 禁用）
     """
     target = resolve_video_target(url_or_id, part=part)
     effective_cookie_file = _resolve_cookie_file(cookie_file)
@@ -604,6 +901,24 @@ def prepare_full_video(
     if world_md:
         out.append("\n" + world_md)
 
+    # Smart Route A vs Route B (L3) routing: screen tutorials stay 100% lightweight CPU Route A;
+    # live-action / 3D / high-motion videos (or explicit l3_mode="on") invoke decoupled Python 3.12 L3 GPU worker.
+    route_info = classify_video_routing(session, requested_mode=l3_mode)
+    if route_info["route"] == "route_b_l3":
+        t1_data, l3_note = _ensure_l3_tier1(
+            target.video_key,
+            session,
+            sdir,
+            target=target,
+            cookies_from_browser=effective_browser,
+            cookie_file=effective_cookie_file,
+            force_refresh=force_refresh,
+        )
+        if t1_data:
+            out.append(_format_l3_tier1_markdown(t1_data, target, route_info))
+        elif l3_note and (l3_mode or "").strip().lower() in ("on", "l3", "route_b", "b", "true", "1"):
+            out.append(f"\n> L3 动态视觉提示：{l3_note}")
+
     hints_md = format_attention_hints_markdown(session.get("attention_hints") or [])
     if hints_md:
         out.append("\n" + hints_md)
@@ -665,8 +980,9 @@ def read_video_segment(
     layout: str = "interleaved",
     cookies_from_browser: str = "",
     cookie_file: str = "",
+    track_entities: str = "",
 ) -> str:
-    """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧、运动残影图与滚动全景拼接图。
+    """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧、运动残影图、滚动全景拼接图及可选 L3 深度实体/长程点追踪与切片包。
 
     支持单段读取（仅传 `start_segment`）或连续多段批量读取（如 `start_segment=1, end_segment=3`），
     用于从头到尾 100% 读完中长视频。
@@ -678,10 +994,11 @@ def read_video_segment(
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
-        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`（强制前后结构化区域代码/UI 文本 Diff）、`"clip"`（导出 1~20s 无声纯画面原生 MP4 短视频切片供原生视频多模态模型直看，支持 `zoom_region` 裁剪）、`"motion"`（强制运动残影图）、`"panorama"`（强制滚动全景拼接）或 `"frames"`（仅输出单帧与连拍拼图）
+        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`、`"clip"`、`"motion"`、`"panorama"`、`"frames"`，以及可选 L3 GPU 模式 `"l3_track"`（开放词表 YOLOE + SAM 2.1 跨遮挡追踪 + CoTracker3 长程点追踪 + 相机解耦光流 + 原生切片包）与 `"l3_bundle"`（快速导出带音轨 H.264/AAC + 0.25x 慢放 + 全跨度联系表 + Sidecar）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
+        track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"hand, wrench"`），传入时配合 `zoom_timestamps` 自动拉起 L3 Tier-2 跨遮挡实体追踪（无 GPU Worker 时自动优雅回退至路线 A）
     """
     session = _load_cached_session(video_key.strip())
     if not session:
@@ -708,8 +1025,97 @@ def read_video_segment(
         eff_cookie = _resolve_cookie_file(cookie_file)
         z_frames: list[dict[str, Any]] = []
         z_err = ""
+        want_l3_tier2 = (z_mode in ("l3_track", "l3_bundle")) or bool((track_entities or "").strip())
+        handled_by_l3 = False
 
-        if z_mode == "clip":
+        if want_l3_tier2:
+            clip_span = _parse_clip_interval(zoom_timestamps)
+            vpath_l3, apath_l3 = _find_session_media_paths(sdir)
+            l3_client = get_l3_client(get_data_dir())
+            if clip_span is not None and vpath_l3 is not None and l3_client.is_available():
+                apath_l3 = _maybe_ensure_l3_audio(
+                    target,
+                    sdir,
+                    vpath_l3,
+                    apath_l3,
+                    cookies_from_browser=eff_browser,
+                    cookie_file=eff_cookie,
+                )
+                c_st, c_en = clip_span
+                dur_meta = float((session.get("metadata") or {}).get("duration_sec") or 0.0)
+                c_st = max(0.0, c_st)
+                if dur_meta > 0.0:
+                    c_st = min(c_st, max(0.0, dur_meta - 0.5))
+                if c_en <= c_st + 0.25:
+                    c_en = c_st + 5.0
+                c_en = min(c_st + 15.0, c_en)
+                if dur_meta > 0.0:
+                    c_en = min(dur_meta, c_en)
+                if c_en <= c_st + 0.1:
+                    c_st = max(0.0, c_en - 1.0)
+                key_sig = hashlib.sha1(f"{z_mode}|{track_entities.strip().lower()}".encode("utf-8")).hexdigest()[:8]
+                t2_dir = sdir / "l3" / f"tier2_{int(round(c_st * 10))}_{int(round(c_en * 10))}_{key_sig}"
+                if z_mode == "l3_bundle" and not (track_entities or "").strip():
+                    resp_b = l3_client.call(
+                        "export_clip_bundle",
+                        {
+                            "video_path": str(vpath_l3),
+                            "audio_path": str(apath_l3) if apath_l3 else None,
+                            "bundle_dir": str(t2_dir / "bundle"),
+                            "start_sec": c_st,
+                            "end_sec": c_en,
+                            "include_slowmo": (c_en - c_st) <= 6.0,
+                        },
+                        timeout_sec=120.0,
+                    )
+                    if resp_b.get("ok"):
+                        bd = resp_b.get("result") or {}
+                        out.append(
+                            _format_l3_tier2_markdown(
+                                {
+                                    "window": {"start_sec": c_st, "end_sec": c_en},
+                                    "clip_bundle": bd,
+                                    "telemetry": {"total_elapsed_sec": resp_b.get("worker_elapsed_sec", 0), "max_stage_vram_mb": 0},
+                                },
+                                target,
+                            )
+                        )
+                        handled_by_l3 = True
+                    else:
+                        out.append(f"\n> L3 ClipBundle 导出失败（{resp_b.get('error')}），已自动回退至路线 A。")
+                else:
+                    resp_t2 = l3_client.call(
+                        "tier2_analyze",
+                        {
+                            "video_path": str(vpath_l3),
+                            "audio_path": str(apath_l3) if apath_l3 else None,
+                            "out_dir": str(t2_dir),
+                            "start_sec": c_st,
+                            "end_sec": c_en,
+                            "entity_prompts": track_entities.strip() or None,
+                            "analysis_fps": 4.0,
+                            "include_slowmo": (c_en - c_st) <= 6.0,
+                        },
+                        timeout_sec=180.0,
+                    )
+                    if resp_t2.get("ok"):
+                        out.append(_format_l3_tier2_markdown(resp_t2.get("result") or {}, target))
+                        handled_by_l3 = True
+                    else:
+                        out.append(f"\n> L3 Tier-2 深度追踪调用失败（{resp_t2.get('error')}），已自动回退至路线 A。")
+            else:
+                reason = (
+                    "无法解析时间区间"
+                    if clip_span is None
+                    else ("本地缓存无完整视频流" if vpath_l3 is None else "未检测到 Python 3.12 L3 GPU Worker")
+                )
+                out.append(f"\n> L3 深度追踪/切片包未触发（{reason}），已自动回退至路线 A 轻量视觉工具。")
+            if (not handled_by_l3) and z_mode in ("l3_track", "l3_bundle"):
+                z_mode = "clip"
+
+        if handled_by_l3:
+            pass
+        elif z_mode == "clip":
             clip_span = _parse_clip_interval(zoom_timestamps)
             if clip_span is not None:
                 clip_st, clip_en = clip_span
@@ -953,19 +1359,23 @@ def search_in_video(
     event_type: str = "",
     state_id: str = "",
     visual_query: str = "",
+    audio_query: str = "",
+    use_l3: str = "auto",
 ) -> str:
-    """在已预处理的完整视频中进行跨模态检索：同时搜索语音逐字稿、全关键帧布局感知 OCR 画面文字、本地 SigLIP2 多语种视觉语义搜图（搜无文字图表/3D模型/红框/UI布局）、动态视觉事件与屏幕状态。
+    """在已预处理的完整视频中进行跨模态检索：同时搜索语音逐字稿、全关键帧布局感知 OCR 画面文字、本地 SigLIP2 多语种视觉语义搜图、动态视觉事件、屏幕状态，以及可选 L3 非语音声学事件（CED-Mini）与多模态 RRF 融合检索。
 
-    当 ASR 语音转写错听专有名词、代码标识符、报错信息、公式或医学/工程术语时，画面文字 OCR 可直接精准定位对应幻灯片/代码帧；当要寻找无文字图形、图表、3D 视图或界面状态时，使用 `visual_query` 直接做本地中英多语种语义搜图。
+    当 ASR 语音转写错听专有名词、代码标识符、报错信息、公式或医学/工程术语时，画面文字 OCR 可直接精准定位对应幻灯片/代码帧；当要寻找无文字图形、图表、3D 视图或界面状态时，使用 `visual_query` 直接做本地中英多语种语义搜图；当要搜掌声、笑声、爆炸、键盘敲击或提示音等非语音声学事件时，使用 `audio_query` 调用可选 L3 Worker（无 GPU Worker 时自动优雅回退）。
 
     Args:
         video_key: `prepare_full_video` 返回的视频缓存标识
-        keyword: 要检索的关键词（支持空格分隔多词匹配与 OCR 形近/模糊容错；当指定 `visual_query`、`event_type` 或 `state_id` 时可留空）
+        keyword: 要检索的关键词（支持空格分隔多词匹配与 OCR 形近/模糊容错；当指定 `visual_query`、`audio_query`、`event_type` 或 `state_id` 时可留空）
         max_hits: 最大返回命中处数（默认 20）
         search_visuals: 是否同时检索关键帧画面文字与视觉语义（首次自动建立并缓存本地索引，默认 True）
         event_type: 可选，按事件类型直接筛查全片视觉事件/锚点（如 "silent_active", "correction", "scroll", "revisit", "uncovered_screen", "continuous_motion", "deictic", "all"）
         state_id: 可选，直接查询屏幕世界模型中某个持久状态的完整时段、关键帧与画面文字（如 "S1", "S5"）
         visual_query: 可选，本地 SigLIP2 视觉概念语义检索词（中英文皆可，如 "棋盘格 UV 贴图"、"红色报错弹窗"、"3D wireframe cube"、"architecture flowchart"）
+        audio_query: 可选，L3 非语音声学事件检索词（中英文皆可，如 "掌声"、"笑声"、"爆炸"、"键盘敲击"、"提示音"、"applause"、"explosion"、"beep"）
+        use_l3: 是否启用可选 Python 3.12 L3 Worker 跨模态检索，默认 `"auto"`（若已存在 L3 索引或传入 `audio_query` 时自动启用；`"on"` 强制按需建立 L3 索引；`"off"` 严格走路线 A）
     """
     vk = video_key.strip()
     session = _load_cached_session(vk)
@@ -975,22 +1385,29 @@ def search_in_video(
     t_info = session["target"]
     target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
     limit = max(1, int(max_hits))
-    visual_dir = _session_dir(vk) / "visuals"
+    sdir = _session_dir(vk)
+    visual_dir = sdir / "visuals"
+    aq = (audio_query or "").strip()
+    l3_flag = (use_l3 or "auto").strip().lower()
 
     # 1. Direct Screen State lookup (`state_id="S5"`)
     if (state_id or "").strip():
         return query_screen_state(session, target, state_id=state_id)
 
     # 2. Direct Visual Event / Audio Anchor filter (`event_type="correction"` / `"uncovered_screen"` / `"silent_active"` ...)
-    if (event_type or "").strip() and not (keyword or "").strip() and not (visual_query or "").strip():
+    if (event_type or "").strip() and not (keyword or "").strip() and not (visual_query or "").strip() and not aq:
         ev_hits = query_visual_events(session, target, event_type=event_type, max_hits=limit)
         if not ev_hits:
             return f"在 `{vk}` 中未找到类型为 `{event_type}` 的视觉事件或语音锚点。"
         return f"# 视频事件检索：`{event_type}`（命中 {len(ev_hits)} 处）\n\n" + "\n".join(ev_hits)
 
-    # 3. Direct Visual Semantic Search (`visual_query="棋盘格贴图"` / `"3D wireframe"`) when neither keyword nor event_type is set
+    # 3. Direct Visual Semantic Search (`visual_query=...`) when neither keyword, audio_query, event_type, nor L3 visual search is active
     vq = (visual_query or "").strip()
-    if vq and not (keyword or "").strip() and not (event_type or "").strip():
+    l3_t1_file = sdir / "l3" / "l3_tier1.json"
+    l3_explicit = l3_flag in ("on", "l3", "true", "1")
+    l3_disabled = l3_flag in ("off", "route_a", "a", "false", "0")
+    l3_can_handle_vq = (not l3_disabled) and search_visuals and (l3_explicit or l3_t1_file.is_file())
+    if vq and not (keyword or "").strip() and not (event_type or "").strip() and not aq and not l3_can_handle_vq:
         sem_hits, sem_note, _ = search_visual_semantic(
             session, visual_dir, vq, target, top_k=min(limit, 8), min_sim=0.068, allow_download=True
         )
@@ -999,14 +1416,14 @@ def search_in_video(
         return f"# 视频视觉语义检索 `{vq}`（命中 {len(sem_hits)} 帧）{sem_note}\n\n" + "\n".join(sem_hits)
 
     terms = [t.lower() for t in (keyword or "").strip().split() if t.strip()]
-    if not terms and not vq:
-        return "请输入有效的搜索关键词 `keyword`、视觉概念 `visual_query`，或指定 `event_type` / `state_id`。"
+    if not terms and not vq and not aq:
+        return "请输入有效的搜索关键词 `keyword`、视觉概念 `visual_query`、声学事件 `audio_query`，或指定 `event_type` / `state_id`。"
 
     sections: list[str] = []
 
-    # Layer A: Transcript cues search
+    # Layer A: Transcript cues search (multi-term ranked)
     cues: list[dict[str, Any]] = session.get("cues") or []
-    scored_hits: list[tuple[int, str]] = []
+    scored_hits: list[tuple[int, str, dict[str, Any]]] = []
     if terms:
         for i, cue in enumerate(cues):
             txt_low = cue["text"].lower()
@@ -1017,9 +1434,9 @@ def search_in_video(
                 ts_lbl = format_timestamp(cue["start"])
                 link = build_timestamp_url(target, cue["start"])
                 context = " / ".join(x for x in (prev_txt, f"**{cue['text']}**", next_txt) if x)
-                scored_hits.append((matched_count, f"- [`{ts_lbl}`]({link}) {context}"))
+                scored_hits.append((matched_count, f"- [`{ts_lbl}`]({link}) {context}", cue))
     scored_hits.sort(key=lambda x: x[0], reverse=True)
-    text_hits = [line for _, line in scored_hits[:limit]]
+    text_hits = [line for _, line, _ in scored_hits[:limit]]
     if text_hits:
         sections.append(f"## 逐字稿命中（{len(text_hits)} 处）\n" + "\n".join(text_hits))
 
@@ -1049,12 +1466,7 @@ def search_in_video(
             if new_ocr_idx.get("items"):
                 ocr_idx = new_ocr_idx
                 session["ocr_index"] = ocr_idx
-                try:
-                    (_session_dir(vk) / "session.json").write_text(
-                        json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
-                except OSError:
-                    pass
+                _save_session_atomic(_session_dir(vk), session)
                 reuse_note = (
                     f"，跨帧复用 {ocr_idx['reused_boxes']} 个静态文本框"
                     if int(ocr_idx.get("reused_boxes") or 0) > 0
@@ -1065,11 +1477,113 @@ def search_in_video(
         if ocr_hits:
             sections.append(f"## 画面文字命中（全关键帧 OCR，{len(ocr_hits)} 处）{ocr_note}\n" + "\n".join(ocr_hits))
 
-    # Layer C: Local SigLIP 2 Visual Semantic Search (explicit `visual_query` OR high-precision automatic offline fallback!)
+    # Layer E (run before Route A Layer C when L3 is active so we avoid duplicate visual queries & surprise ONNX downloads):
+    # Gate strictly so plain keyword searches with existing text/OCR hits or search_visuals=False NEVER trigger a GPU storm!
+    want_l3_search = (not l3_disabled) and (
+        bool(aq)
+        or l3_explicit
+        or (
+            l3_flag == "auto"
+            and l3_t1_file.is_file()
+            and search_visuals
+            and (bool(vq) or (not text_hits and not ocr_hits))
+        )
+    )
+    l3_hits_count = 0
+    l3_handled_visual = False
+    if want_l3_search:
+        t1_data, l3_err = _ensure_l3_tier1(vk, session, sdir, target=target, force_refresh=False)
+        if t1_data:
+            l3_client = get_l3_client(get_data_dir())
+            ocr_cands = search_ocr_records(session.get("ocr_index"), keyword, max_hits=10) if terms else []
+            # Reuse Layer A's multi-term ranked cues (not chronological first-10)
+            tr_cands = [
+                {
+                    "start_sec": float(cue.get("start") or 0.0),
+                    "end_sec": float(cue.get("end") or cue.get("start") or 0.0),
+                    "anchor_t": float(cue.get("start") or 0.0),
+                    "rank": rank_idx,
+                    "raw_score": float(mc),
+                    "calibrated_conf": min(0.95, 0.70 + 0.10 * mc),
+                    "evidence": f"Transcript: {str(cue.get('text') or '')[:80]}",
+                }
+                for rank_idx, (mc, _, cue) in enumerate(scored_hits[:10], start=1)
+            ]
+            # Only encode visual_query in L3 if search_visuals is True and either explicit vq or semantic fallback/explicit L3
+            l3_vq = ""
+            if search_visuals:
+                if vq:
+                    l3_vq = vq
+                elif (not aq) and (l3_explicit or (not text_hits and not ocr_hits)):
+                    l3_vq = keyword.strip()
+            resp_s = l3_client.call(
+                "semantic_search",
+                {
+                    "semantic_npz_path": (t1_data.get("semantic_summary") or {}).get("npz_path"),
+                    "tier1_json_path": str(l3_t1_file),
+                    "visual_query": l3_vq,
+                    "audio_query": aq,
+                    "ocr_candidates": ocr_cands,
+                    "transcript_candidates": tr_cands,
+                    "top_k": min(limit, 10),
+                },
+                timeout_sec=60.0,
+            )
+            if resp_s.get("ok"):
+                sres = resp_s.get("result") or {}
+                v_hits_l3 = sres.get("visual_hits") or []
+                a_hits_l3 = sres.get("audio_hits") or []
+                fused_l3 = sres.get("fused_hits") or []
+                if l3_vq and (t1_data.get("semantic_summary") or {}).get("npz_path"):
+                    l3_handled_visual = True
+                if a_hits_l3:
+                    a_lines = [
+                        f"- [`{format_timestamp(float(h['anchor_t']))}`]({build_timestamp_url(target, float(h['anchor_t']))}) {h['evidence']}"
+                        for h in a_hits_l3
+                    ]
+                    sections.append(f"## L3 非语音声学事件命中（CED-Mini，{len(a_lines)} 处）\n" + "\n".join(a_lines))
+                    l3_hits_count += len(a_lines)
+                if fused_l3 and (l3_vq or aq or len(fused_l3[0].get("modalities") or {}) >= 2):
+                    f_lines = []
+                    for fh in fused_l3[: min(limit, 8)]:
+                        t_anc = float(fh["anchor_t"])
+                        mods = "+".join(f"{m}#{r}" for m, r in (fh.get("modalities") or {}).items())
+                        evs_txt = " | ".join((fh.get("evidences") or [])[:2])
+                        f_lines.append(
+                            f"- [`{format_timestamp(t_anc)}`]({build_timestamp_url(target, t_anc)}) `RRF={fh['rrf_score']}` (`{mods}`) — {evs_txt}"
+                        )
+                    sections.append(f"## L3 多模态 RRF 融合定位（SigLIP2 NaFlex + 声学 + OCR/逐字稿，{len(f_lines)} 处）\n" + "\n".join(f_lines))
+                    l3_hits_count += len(f_lines)
+                elif v_hits_l3 and l3_vq:
+                    v_lines = [
+                        f"- [`{format_timestamp(float(h['anchor_t']))}`]({build_timestamp_url(target, float(h['anchor_t']))}) {h['evidence']}"
+                        for h in v_hits_l3[: min(limit, 8)]
+                    ]
+                    sections.append(f"## L3 视觉语义命中（SigLIP2 NaFlex，{len(v_lines)} 处）\n" + "\n".join(v_lines))
+                    l3_hits_count += len(v_lines)
+            elif aq or l3_explicit:
+                sections.append(
+                    f"## L3 声学/动态检索提示\n> L3 多模态检索调用失败（{resp_s.get('error', 'unknown')}），已回退路线 A。"
+                )
+        elif aq or l3_explicit:
+            sections.append(f"## L3 声学/动态检索提示\n> {l3_err}")
+
+    # Layer C: Local Route A SigLIP 2 ONNX Visual Semantic Search (skipped when L3 NaFlex already handled visual_query)
     sem_hits: list[str] = []
     sem_note = ""
     is_explicit_vq = bool(vq)
-    sem_q = vq or (keyword.strip() if (search_visuals and not text_hits and not ocr_hits and (session.get("keyframes") or [])) else "")
+    sem_q = (
+        ""
+        if l3_handled_visual
+        else (
+            vq
+            or (
+                keyword.strip()
+                if (search_visuals and not text_hits and not ocr_hits and (session.get("keyframes") or []))
+                else ""
+            )
+        )
+    )
     if sem_q and (session.get("keyframes") or []):
         sem_hits, sem_note, _ = search_visual_semantic(
             session,
@@ -1096,10 +1610,11 @@ def search_in_video(
 
     if not sections:
         extra_tip = f" {ocr_note}" if ocr_note else ""
-        return f"在 `{vk}` 全片逐字稿、画面 OCR 与本地视觉语义中均未找到包含 `{keyword or vq}` 的内容。{extra_tip}"
+        return f"在 `{vk}` 全片逐字稿、画面 OCR 与本地视觉语义中均未找到包含 `{keyword or vq or aq}` 的内容。{extra_tip}"
 
-    total_found = len(text_hits) + len(ocr_hits) + len(sem_hits) + len(ev_hits)
-    query_label = f"{keyword} / 视觉:{vq}" if (keyword.strip() and vq) else (keyword.strip() or vq)
+    total_found = len(text_hits) + len(ocr_hits) + len(sem_hits) + len(ev_hits) + l3_hits_count
+    q_parts = [p for p in (keyword.strip(), f"视觉:{vq}" if vq else "", f"声学:{aq}" if aq else "") if p]
+    query_label = " / ".join(q_parts)
     return f"# 视频内跨模态检索 `{query_label}`（共命中 {total_found} 处，优先多词全匹配）\n\n" + "\n\n".join(sections)
 
 

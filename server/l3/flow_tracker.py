@@ -1,0 +1,850 @@
+"""Pillar 1 Tier-2: Camera-decoupled Dense Optical Flow (RAFT-Small / DIS fallback)
+& Long-Range Cross-Occlusion Point Tracking (CoTracker3 Online, BF16).
+
+Strictly serial GPU execution via ModelHost (<= 1.8 GB VRAM on RTX 5070 sm_120):
+- Dense Flow: torchvision `raft_small` (zero-compile pure PyTorch CUDA 13.0) with automatic
+  OpenCV DIS CPU fallback -> separates global background camera motion (RANSAC Homography)
+  from foreground dynamic object motion (`residual_flow_map` + moving object proposals).
+- Long-Range Point Tracking: `CoTrackerOnlinePredictor` (`facebook/cotracker3`, `scaled_online.pth`)
+  tracks dense grids or custom entity points across 16-frame sliding windows with visibility-aware
+  occlusion/re-entry detection, camera-compensated trajectories, and visual trajectory overlays.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from .camera_motion import _normalize_rgb_u8
+from .config import apply_l3_cache_env
+from .model_host import ModelHost, get_model_host
+
+logger = logging.getLogger("video_reader.l3.flow_tracker")
+
+
+def _save_rgb_jpeg(rgb: np.ndarray, out_path: Path, quality: int = 90) -> Path:
+    """Saves an RGB uint8 image via PIL (safe for non-ASCII / CJK paths on Windows)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.ascontiguousarray(rgb)).save(out_path, format="JPEG", quality=int(quality))
+    return out_path
+
+
+def _align_dims(h: int, w: int, max_width: int = 512, align: int = 8) -> tuple[int, int]:
+    scale = 1.0 if w <= max_width else float(max_width) / float(w)
+    nw = max(align * 4, (int(round(w * scale)) // align) * align)
+    nh = max(align * 4, (int(round(h * scale)) // align) * align)
+    return nh, nw
+
+
+def _direction_label(dx: float, dy: float, mag_thresh: float = 0.03) -> str:
+    mag = math.hypot(dx, dy)
+    if mag < mag_thresh:
+        return "stationary"
+    ang = math.degrees(math.atan2(-dy, dx))  # +y is downward in image coords; invert for compass
+    if -22.5 <= ang < 22.5:
+        return "right"
+    if 22.5 <= ang < 67.5:
+        return "up-right"
+    if 67.5 <= ang < 112.5:
+        return "up"
+    if 112.5 <= ang < 157.5:
+        return "up-left"
+    if ang >= 157.5 or ang < -157.5:
+        return "left"
+    if -157.5 <= ang < -112.5:
+        return "down-left"
+    if -112.5 <= ang < -67.5:
+        return "down"
+    return "down-right"
+
+
+def _decouple_camera_flow(
+    flow_hw2: np.ndarray,
+    active_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float]:
+    """Fits a background RANSAC Homography from dense flow and returns `(residual_flow, cam_mag, resid_mag)`."""
+    h, w = flow_hw2.shape[:2]
+    step = max(8, min(h, w) // 24)
+    ys, xs = np.mgrid[step // 2 : h : step, step // 2 : w : step]
+    xs_f = xs.ravel().astype(np.float32)
+    ys_f = ys.ravel().astype(np.float32)
+    if active_mask is not None:
+        keep = active_mask[ys.ravel(), xs.ravel()]
+        if int(keep.sum()) >= 16:
+            xs_f = xs_f[keep]
+            ys_f = ys_f[keep]
+
+    u_s = flow_hw2[ys_f.astype(np.int32), xs_f.astype(np.int32), 0]
+    v_s = flow_hw2[ys_f.astype(np.int32), xs_f.astype(np.int32), 1]
+    p1 = np.stack([xs_f, ys_f], axis=1)
+    p2 = np.stack([xs_f + u_s, ys_f + v_s], axis=1)
+
+    H = None
+    if len(p1) >= 12:
+        try:
+            H, _ = cv2.findHomography(p1, p2, cv2.USAC_MAGSAC, 2.0, confidence=0.99, maxIters=1000)
+        except cv2.error:
+            try:
+                H, _ = cv2.findHomography(p1, p2, cv2.RANSAC, 2.0)
+            except cv2.error:
+                H = None
+
+    cam_flow: np.ndarray | None = None
+    if H is not None and np.isfinite(H).all():
+        grid_y, grid_x = np.mgrid[0:h, 0:w].astype(np.float32)
+        denom = H[2, 0] * grid_x + H[2, 1] * grid_y + H[2, 2]
+        # Guard against projective horizon poles where denom crosses ~0
+        if float(np.min(np.abs(denom))) >= 0.05:
+            warped_x = (H[0, 0] * grid_x + H[0, 1] * grid_y + H[0, 2]) / denom
+            warped_y = (H[1, 0] * grid_x + H[1, 1] * grid_y + H[1, 2]) / denom
+            cand = np.stack([warped_x - grid_x, warped_y - grid_y], axis=-1).astype(np.float32)
+            if np.isfinite(cand).all() and float(np.max(np.abs(cand))) <= max(h, w) * 1.5:
+                cam_flow = cand
+
+    if cam_flow is None:
+        # Fallback: median translation decoupling
+        med_u = float(np.median(u_s)) if len(u_s) else 0.0
+        med_v = float(np.median(v_s)) if len(v_s) else 0.0
+        cam_flow = np.empty_like(flow_hw2)
+        cam_flow[..., 0] = med_u
+        cam_flow[..., 1] = med_v
+
+    resid = flow_hw2 - cam_flow
+    if active_mask is not None and active_mask.any():
+        # Suppress static UI chrome so stationary panels never show up as fake -cam_flow foreground motion
+        resid = resid.copy()
+        resid[~active_mask] = 0.0
+        cam_mag = float(np.mean(np.hypot(cam_flow[active_mask, 0], cam_flow[active_mask, 1])))
+        resid_mag = float(np.mean(np.hypot(resid[active_mask, 0], resid[active_mask, 1])))
+    else:
+        cam_mag = float(np.mean(np.hypot(cam_flow[..., 0], cam_flow[..., 1])))
+        resid_mag = float(np.mean(np.hypot(resid[..., 0], resid[..., 1])))
+    return resid, cam_mag, resid_mag
+
+
+def _extract_residual_proposals(
+    resid_mag_hw: np.ndarray,
+    *,
+    min_mag_px: float = 2.5,
+    max_boxes: int = 5,
+) -> list[dict[str, Any]]:
+    """Extracts normalized foreground moving-object bounding boxes from residual flow magnitude."""
+    h, w = resid_mag_hw.shape[:2]
+    p92 = float(np.percentile(resid_mag_hw, 92))
+    thresh = max(min_mag_px, p92 * 0.75)
+    mask = (resid_mag_hw >= thresh).astype(np.uint8)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+    num_cc, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    proposals: list[dict[str, Any]] = []
+    min_area = max(36, int(0.004 * h * w))
+    for cc in range(1, num_cc):
+        area = int(stats[cc, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        x0 = int(stats[cc, cv2.CC_STAT_LEFT])
+        y0 = int(stats[cc, cv2.CC_STAT_TOP])
+        bw = int(stats[cc, cv2.CC_STAT_WIDTH])
+        bh = int(stats[cc, cv2.CC_STAT_HEIGHT])
+        patch_mag = float(resid_mag_hw[y0 : y0 + bh, x0 : x0 + bw].mean())
+        proposals.append(
+            {
+                "bbox_norm": [
+                    round(x0 / float(w), 4),
+                    round(y0 / float(h), 4),
+                    round((x0 + bw) / float(w), 4),
+                    round((y0 + bh) / float(h), 4),
+                ],
+                "area_pct": round(100.0 * area / float(h * w), 2),
+                "mean_residual_px": round(patch_mag, 2),
+            }
+        )
+    proposals.sort(key=lambda p: -(p["mean_residual_px"] * math.sqrt(max(0.1, p["area_pct"]))))
+    return proposals[:max_boxes]
+
+
+def _render_flow_overlay(
+    frame_rgb: np.ndarray,
+    resid_flow: np.ndarray,
+    proposals: list[dict[str, Any]],
+    out_path: Path,
+) -> Path:
+    """Renders side-by-side RGB + residual foreground optical flow heatmap with proposal boxes."""
+    h, w = frame_rgb.shape[:2]
+    mag = np.hypot(resid_flow[..., 0], resid_flow[..., 1])
+    norm_mag = np.clip((mag / max(6.0, float(np.percentile(mag, 98)))) * 255.0, 0, 255).astype(np.uint8)
+    heat_bgr = cv2.applyColorMap(norm_mag, cv2.COLORMAP_INFERNO)
+    heat_rgb = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
+    blend = cv2.addWeighted(frame_rgb, 0.55, heat_rgb, 0.45, 0)
+
+    annotated = frame_rgb.copy()
+    for i, prop in enumerate(proposals, start=1):
+        x0, y0, x1, y1 = prop["bbox_norm"]
+        p0 = (int(x0 * w), int(y0 * h))
+        p1 = (int(x1 * w), int(y1 * h))
+        cv2.rectangle(annotated, p0, p1, (80, 255, 120), 2)
+        cv2.putText(
+            annotated,
+            f"M{i} ({prop['mean_residual_px']:.1f}px)",
+            (p0[0] + 3, max(16, p0[1] - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (80, 255, 120),
+            1,
+            cv2.LINE_AA,
+        )
+
+    panel = np.hstack([annotated, blend])
+    return _save_rgb_jpeg(panel, out_path, quality=90)
+
+
+def _load_raft_small(device: str = "cuda") -> Any:
+    import torch
+    from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
+
+    apply_l3_cache_env()
+    weights = Raft_Small_Weights.DEFAULT
+    model = raft_small(weights=weights, progress=False).to(device).eval()
+    transforms = weights.transforms()
+    return {"model": model, "transforms": transforms, "device": device}
+
+
+def compute_dense_residual_flow(
+    frames_rgb: list[np.ndarray],
+    timestamps: list[float],
+    *,
+    max_width: int = 512,
+    static_mask: np.ndarray | None = None,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+    overlay_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Computes camera-decoupled dense residual optical flow on a short clip window (5-15s).
+
+    Uses GPU `torchvision.raft_small` (zero-compile, ~250 MB VRAM) via `ModelHost` when CUDA is
+    available and weights are reachable, cleanly falling back to OpenCV DIS optical flow on CPU.
+    """
+    if len(frames_rgb) != len(timestamps):
+        raise ValueError(f"frames_rgb length ({len(frames_rgb)}) != timestamps length ({len(timestamps)})")
+    t0 = time.perf_counter()
+    if len(frames_rgb) < 2:
+        return {
+            "backend": "none",
+            "pair_count": 0,
+            "mean_camera_flow_px": 0.0,
+            "mean_residual_flow_px": 0.0,
+            "peak_residual_flow_px": 0.0,
+            "peak_residual_t": float(timestamps[0]) if timestamps else 0.0,
+            "moving_area_pct_mean": 0.0,
+            "proposals": [],
+            "overlay_path": None,
+            "elapsed_sec": 0.0,
+        }
+
+    norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
+    h0, w0 = norm_frames[0].shape[:2]
+    nh, nw = _align_dims(h0, w0, max_width=max_width, align=8)
+    work_frames = [
+        f if (f.shape[0] == nh and f.shape[1] == nw) else cv2.resize(f, (nw, nh), interpolation=cv2.INTER_AREA)
+        for f in norm_frames
+    ]
+    act_mask = None
+    if static_mask is not None:
+        sm_resized = cv2.resize(static_mask.astype(np.uint8), (nw, nh), interpolation=cv2.INTER_NEAREST)
+        act_mask = sm_resized == 0
+
+    flows: list[np.ndarray] = []
+    backend = "opencv_dis_cpu"
+    vram_report: dict[str, Any] = {}
+
+    if use_gpu:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                mh = host or get_model_host()
+                with mh.stage(
+                    "p1_raft_small_flow",
+                    "torchvision/raft_small",
+                    lambda: _load_raft_small("cuda"),
+                    on_gpu=True,
+                    unload_after=True,
+                ) as (bundle, rep):
+                    model = bundle["model"]
+                    tfm = bundle["transforms"]
+                    b1 = b2 = t1 = t2 = pred_list = None
+                    try:
+                        with torch.inference_mode():
+                            # Batch pairs in small chunks of 4 to keep VRAM <= 400 MB
+                            n_pairs = len(work_frames) - 1
+                            for bi in range(0, n_pairs, 4):
+                                b1 = torch.stack(
+                                    [torch.from_numpy(work_frames[k]).permute(2, 0, 1) for k in range(bi, min(n_pairs, bi + 4))]
+                                )
+                                b2 = torch.stack(
+                                    [torch.from_numpy(work_frames[k + 1]).permute(2, 0, 1) for k in range(bi, min(n_pairs, bi + 4))]
+                                )
+                                t1, t2 = tfm(b1, b2)
+                                t1, t2 = t1.to("cuda", non_blocking=True), t2.to("cuda", non_blocking=True)
+                                pred_list = model(t1, t2, num_flow_updates=6)
+                                pred = pred_list[-1].detach().float().cpu().permute(0, 2, 3, 1).numpy()
+                                for j in range(pred.shape[0]):
+                                    flows.append(pred[j])
+                                del b1, b2, t1, t2, pred_list
+                                b1 = b2 = t1 = t2 = pred_list = None
+                    finally:
+                        del b1, b2, t1, t2, pred_list, model, tfm, bundle
+                backend = "torchvision_raft_small_cuda"
+                vram_report = rep.to_dict()
+        except Exception as exc:
+            logger.debug("RAFT-Small GPU unavailable (%s); falling back to OpenCV DIS CPU flow", exc)
+            flows.clear()
+
+    if not flows:
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in work_frames]
+        for k in range(len(grays) - 1):
+            fl = dis.calc(grays[k], grays[k + 1], None)
+            flows.append(fl.astype(np.float32))
+        backend = "opencv_dis_cpu"
+
+    cam_mags: list[float] = []
+    resid_mags: list[float] = []
+    resid_p95s: list[float] = []
+    area_pcts: list[float] = []
+    best_idx = 0
+    best_p95 = -1.0
+    best_resid_flow: np.ndarray | None = None
+    best_proposals: list[dict[str, Any]] = []
+
+    for k, fl in enumerate(flows):
+        resid, c_mag, r_mag = _decouple_camera_flow(fl, active_mask=act_mask)
+        rmag_hw = np.hypot(resid[..., 0], resid[..., 1])
+        if act_mask is not None and act_mask.any():
+            rmag_hw[~act_mask] = 0.0
+            vals = rmag_hw[act_mask]
+        else:
+            vals = rmag_hw.ravel()
+        p95 = float(np.percentile(vals, 95)) if vals.size else 0.0
+        area_pct = float(np.mean(vals >= 2.0) * 100.0) if vals.size else 0.0
+        cam_mags.append(c_mag)
+        resid_mags.append(r_mag)
+        resid_p95s.append(p95)
+        area_pcts.append(area_pct)
+        if p95 > best_p95:
+            best_p95 = p95
+            best_idx = k
+            best_resid_flow = resid
+            best_proposals = _extract_residual_proposals(rmag_hw)
+
+    saved_overlay: str | None = None
+    if overlay_path is not None and best_resid_flow is not None:
+        saved_overlay = str(
+            _render_flow_overlay(work_frames[best_idx + 1], best_resid_flow, best_proposals, Path(overlay_path)).resolve()
+        )
+
+    return {
+        "backend": backend,
+        "resolution": [nw, nh],
+        "pair_count": len(flows),
+        "mean_camera_flow_px": round(float(np.mean(cam_mags)), 3),
+        "mean_residual_flow_px": round(float(np.mean(resid_mags)), 3),
+        "peak_residual_flow_px": round(float(max(resid_p95s, default=0.0)), 3),
+        "peak_residual_t": round(float(timestamps[best_idx + 1]), 3),
+        "moving_area_pct_mean": round(float(np.mean(area_pcts)), 2),
+        "proposals": best_proposals,
+        "overlay_path": saved_overlay,
+        "vram_telemetry": vram_report,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _load_cotracker3_online(device: str = "cuda") -> Any:
+    import torch
+    from cotracker.predictor import CoTrackerOnlinePredictor  # type: ignore[import-not-found]
+    from huggingface_hub import hf_hub_download
+
+    paths = apply_l3_cache_env()
+    cache_dir = str(paths.hf_cache / "hub")
+    try:
+        ckpt = hf_hub_download("facebook/cotracker3", "scaled_online.pth", cache_dir=cache_dir, local_files_only=True)
+    except Exception:
+        ckpt = hf_hub_download("facebook/cotracker3", "scaled_online.pth", cache_dir=cache_dir)
+    model = CoTrackerOnlinePredictor(checkpoint=ckpt)
+    return model.to(device).eval()
+
+
+def _track_points_lk_cpu_fallback(
+    work_frames: list[np.ndarray],
+    grid_size: int = 10,
+    query_points_px: list[tuple[int, float, float]] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lightweight bidirectional PyrLK multi-frame fallback honoring each query's seed frame `fi`."""
+    t_len = len(work_frames)
+    h, w = work_frames[0].shape[:2]
+    grid_size = max(2, int(grid_size))
+    if query_points_px:
+        queries = [
+            (max(0, min(t_len - 1, int(fi))), float(x), float(y))
+            for fi, x, y in query_points_px
+        ]
+    else:
+        ys = np.linspace(h * 0.1, h * 0.9, grid_size)
+        xs = np.linspace(w * 0.1, w * 0.9, grid_size)
+        queries = [(0, float(x), float(y)) for y in ys for x in xs]
+
+    n_pts = len(queries)
+    tracks = np.zeros((t_len, n_pts, 2), dtype=np.float32)
+    vis = np.zeros((t_len, n_pts), dtype=np.float32)
+    grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in work_frames]
+    lk_params = dict(winSize=(21, 21), maxLevel=4, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03))
+
+    # Group queries by anchor frame `fi` and track forward & backward from `fi`
+    by_anchor: dict[int, list[int]] = {}
+    for idx, (fi, x, y) in enumerate(queries):
+        by_anchor.setdefault(fi, []).append(idx)
+        tracks[fi, idx] = [x, y]
+        vis[fi, idx] = 1.0
+
+    def _step_lk(g_src: np.ndarray, g_dst: np.ndarray, cur_xy: np.ndarray, alive_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        cur = cur_xy.reshape(-1, 1, 2).astype(np.float32)
+        nxt, st1, _ = cv2.calcOpticalFlowPyrLK(g_src, g_dst, cur, None, **lk_params)
+        if nxt is None or st1 is None:
+            return cur_xy.copy(), np.zeros_like(alive_mask)
+        back, st2, _ = cv2.calcOpticalFlowPyrLK(g_dst, g_src, nxt, None, **lk_params)
+        if back is None or st2 is None:
+            ok = st1.ravel() == 1
+        else:
+            fb = np.linalg.norm(cur.reshape(-1, 2) - back.reshape(-1, 2), axis=1)
+            ok = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb < 2.5)
+        nxt_2d = nxt.reshape(-1, 2)
+        in_bounds = (nxt_2d[:, 0] >= 0) & (nxt_2d[:, 0] < w) & (nxt_2d[:, 1] >= 0) & (nxt_2d[:, 1] < h)
+        new_alive = alive_mask & ok & in_bounds
+        out_xy = np.where(new_alive[:, None], nxt_2d, cur_xy)
+        return out_xy, new_alive
+
+    for anchor_fi, idxs in by_anchor.items():
+        init_xy = np.array([[queries[i][1], queries[i][2]] for i in idxs], dtype=np.float32)
+        # Forward pass: anchor_fi -> t_len - 1
+        cur_xy = init_xy.copy()
+        alive = np.ones((len(idxs),), dtype=bool)
+        for ti in range(anchor_fi + 1, t_len):
+            cur_xy, alive = _step_lk(grays[ti - 1], grays[ti], cur_xy, alive)
+            for j, pi in enumerate(idxs):
+                tracks[ti, pi] = cur_xy[j]
+                vis[ti, pi] = 1.0 if alive[j] else 0.0
+        # Backward pass: anchor_fi -> 0
+        cur_xy = init_xy.copy()
+        alive = np.ones((len(idxs),), dtype=bool)
+        for ti in range(anchor_fi - 1, -1, -1):
+            cur_xy, alive = _step_lk(grays[ti + 1], grays[ti], cur_xy, alive)
+            for j, pi in enumerate(idxs):
+                tracks[ti, pi] = cur_xy[j]
+                vis[ti, pi] = 1.0 if alive[j] else 0.0
+
+    return tracks, vis
+
+
+def _render_tracks_overlay(
+    bg_rgb: np.ndarray,
+    tracks_xy: np.ndarray,
+    vis_tn: np.ndarray,
+    active_indices: list[int],
+    out_path: Path,
+) -> Path:
+    """Draws color-coded temporal point trajectories (blue=start -> cyan -> yellow -> red=end)."""
+    canvas = bg_rgb.copy()
+    t_len = tracks_xy.shape[0]
+    palette = [
+        (40, 120, 255),   # start blue
+        (30, 220, 220),   # cyan
+        (250, 220, 40),   # yellow
+        (255, 60, 40),    # end red
+    ]
+
+    def _color_at(frac: float) -> tuple[int, int, int]:
+        pos = max(0.0, min(1.0, frac)) * (len(palette) - 1)
+        i0 = int(pos)
+        i1 = min(len(palette) - 1, i0 + 1)
+        a = pos - i0
+        return tuple(int(round(palette[i0][c] * (1.0 - a) + palette[i1][c] * a)) for c in range(3))
+
+    for pi in active_indices[:48]:
+        for ti in range(1, t_len):
+            p0 = (int(round(tracks_xy[ti - 1, pi, 0])), int(round(tracks_xy[ti - 1, pi, 1])))
+            p1 = (int(round(tracks_xy[ti, pi, 0])), int(round(tracks_xy[ti, pi, 1])))
+            col = _color_at(ti / float(max(1, t_len - 1)))
+            if vis_tn[ti - 1, pi] > 0.5 and vis_tn[ti, pi] > 0.5:
+                cv2.line(canvas, p0, p1, col, 2, cv2.LINE_AA)
+            elif vis_tn[ti, pi] > 0.5:
+                # Re-emergence point after occlusion marked with a crisp white ring
+                cv2.circle(canvas, p1, 4, (255, 255, 255), 1, cv2.LINE_AA)
+        end_p = (int(round(tracks_xy[-1, pi, 0])), int(round(tracks_xy[-1, pi, 1])))
+        if vis_tn[-1, pi] > 0.5:
+            cv2.circle(canvas, end_p, 3, (255, 60, 40), -1, cv2.LINE_AA)
+
+    return _save_rgb_jpeg(canvas, out_path, quality=90)
+
+
+@dataclass
+class PointTrackingResult:
+    backend: str
+    frame_count: int
+    track_count: int
+    active_track_count: int
+    occlusion_reentry_tracks: int
+    dominant_direction: str
+    mean_compensated_disp_norm: float
+    mean_straightness: float
+    peak_speed_t: float
+    peak_speed_px_per_sec: float
+    overlay_path: str | None
+    elapsed_sec: float
+    sample_trajectories: list[dict[str, Any]] = field(default_factory=list)
+    vram_telemetry: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "frame_count": self.frame_count,
+            "track_count": self.track_count,
+            "active_track_count": self.active_track_count,
+            "occlusion_reentry_tracks": self.occlusion_reentry_tracks,
+            "dominant_direction": self.dominant_direction,
+            "mean_compensated_disp_norm": round(self.mean_compensated_disp_norm, 4),
+            "mean_straightness": round(self.mean_straightness, 3),
+            "peak_speed_t": round(self.peak_speed_t, 3),
+            "peak_speed_px_per_sec": round(self.peak_speed_px_per_sec, 2),
+            "overlay_path": self.overlay_path,
+            "elapsed_sec": round(self.elapsed_sec, 3),
+            "sample_trajectories": self.sample_trajectories,
+            "vram_telemetry": self.vram_telemetry,
+        }
+
+
+def track_points_cotracker3(
+    frames_rgb: list[np.ndarray],
+    timestamps: list[float],
+    *,
+    grid_size: int = 12,
+    query_points_norm: list[tuple[int, float, float]] | None = None,
+    max_width: int = 512,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+    overlay_path: str | Path | None = None,
+) -> PointTrackingResult:
+    """Runs CoTracker3 Online long-range visibility-aware point tracking via ModelHost (BF16).
+
+    Handles sliding chunks (`step*2 = 16` frames), short windows (<16 frames via clean padding),
+    camera-motion compensation, occlusion/re-entry counting, and trajectory overlay export.
+    """
+    if len(frames_rgb) != len(timestamps):
+        raise ValueError(f"frames_rgb length ({len(frames_rgb)}) != timestamps length ({len(timestamps)})")
+    t0 = time.perf_counter()
+    t_len = len(frames_rgb)
+    if t_len < 2:
+        return PointTrackingResult(
+            backend="none",
+            frame_count=t_len,
+            track_count=0,
+            active_track_count=0,
+            occlusion_reentry_tracks=0,
+            dominant_direction="stationary",
+            mean_compensated_disp_norm=0.0,
+            mean_straightness=0.0,
+            peak_speed_t=float(timestamps[0]) if timestamps else 0.0,
+            peak_speed_px_per_sec=0.0,
+            overlay_path=None,
+            elapsed_sec=0.0,
+        )
+
+    grid_size = max(2, int(grid_size))
+    norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
+    h0, w0 = norm_frames[0].shape[:2]
+    nh, nw = _align_dims(h0, w0, max_width=max_width, align=16)
+    work_frames = [
+        f if (f.shape[0] == nh and f.shape[1] == nw) else cv2.resize(f, (nw, nh), interpolation=cv2.INTER_AREA)
+        for f in norm_frames
+    ]
+    diag = math.hypot(nw, nh)
+
+    q_px: list[tuple[int, float, float]] | None = None
+    all_q_px: list[tuple[int, float, float]] | None = None
+    n_user_pts: int | None = None
+    if query_points_norm:
+        q_px = [
+            (
+                max(0, min(t_len - 1, int(fi))),
+                max(0.0, min(nw - 1.0, float(xn) * nw)),
+                max(0.0, min(nh - 1.0, float(yn) * nh)),
+            )
+            for fi, xn, yn in query_points_norm
+        ]
+        # Append a coarse 6x6 background support grid at frame 0 so camera shift is estimated
+        # strictly from background tracks (never cancelling the foreground entity's own motion!).
+        bg_ys = np.linspace(nh * 0.08, nh * 0.92, 6)
+        bg_xs = np.linspace(nw * 0.08, nw * 0.92, 6)
+        min_sep = max(16.0, 0.06 * min(nw, nh))
+        bg_all = [(0, float(x), float(y)) for y in bg_ys for x in bg_xs]
+        bg_far = [
+            pt for pt in bg_all
+            if all(math.hypot(pt[1] - qx, pt[2] - qy) >= min_sep for _, qx, qy in q_px)
+        ]
+        bg_support = bg_far if len(bg_far) >= 8 else bg_all
+        n_user_pts = len(q_px)
+        all_q_px = q_px + bg_support
+
+    tracks_xy: np.ndarray | None = None
+    vis_tn: np.ndarray | None = None
+    backend = "opencv_lk_cpu"
+    vram_report: dict[str, Any] = {}
+
+    if use_gpu:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                mh = host or get_model_host()
+                with mh.stage(
+                    "p1_cotracker3_online",
+                    "cotracker3_online",
+                    lambda: _load_cotracker3_online("cuda"),
+                    on_gpu=True,
+                    unload_after=True,
+                ) as (model, rep):
+                    step = int(getattr(model, "step", 8))
+                    win = step * 2
+
+                    # Pad short clips to at least `win` frames (repeat last frame) and slice back after!
+                    pad_frames = list(work_frames)
+                    if len(pad_frames) < win:
+                        pad_frames.extend([work_frames[-1]] * (win - len(pad_frames)))
+                    # Ensure tail alignment with sliding window step
+                    rem = (len(pad_frames) - win) % step
+                    if rem != 0:
+                        pad_frames.extend([pad_frames[-1]] * (step - rem))
+
+                    vid_np = np.stack(pad_frames, axis=0)  # (T_pad, H, W, 3)
+                    vid_t = torch.from_numpy(vid_np).permute(0, 3, 1, 2).unsqueeze(0).float()  # (1, T_pad, 3, H, W)
+                    queries_t = first_chunk = chunk = pred_tracks = pred_vis = None
+                    try:
+                        if all_q_px:
+                            queries_t = torch.tensor(all_q_px, dtype=torch.float32, device="cuda").unsqueeze(0)
+
+                        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                            first_chunk = vid_t[:, :win].to("cuda", non_blocking=True)
+                            if queries_t is not None:
+                                model(video_chunk=first_chunk, is_first_step=True, queries=queries_t)
+                                pred_tracks, pred_vis = model(video_chunk=first_chunk, is_first_step=False, queries=queries_t)
+                            else:
+                                model(video_chunk=first_chunk, is_first_step=True, grid_size=int(grid_size))
+                                pred_tracks, pred_vis = model(
+                                    video_chunk=first_chunk, is_first_step=False, grid_size=int(grid_size)
+                                )
+
+                            for ind in range(step, vid_t.shape[1] - win + 1, step):
+                                chunk = vid_t[:, ind : ind + win].to("cuda", non_blocking=True)
+                                if queries_t is not None:
+                                    pred_tracks, pred_vis = model(video_chunk=chunk, is_first_step=False, queries=queries_t)
+                                else:
+                                    pred_tracks, pred_vis = model(
+                                        video_chunk=chunk, is_first_step=False, grid_size=int(grid_size)
+                                    )
+
+                        tracks_xy = pred_tracks[0, :t_len].detach().float().cpu().numpy()  # (T, N, 2)
+                        vis_tn = pred_vis[0, :t_len].detach().float().cpu().numpy()  # (T, N)
+                        if vis_tn.ndim == 3:
+                            vis_tn = vis_tn[..., 0]
+                        # CoTrackerOnlinePredictor returns thresholded boolean visibilities (>0.6);
+                        # guard in case a variant returns raw logits outside [0, 1].
+                        if float(vis_tn.min()) < -1e-3 or float(vis_tn.max()) > 1.0 + 1e-3:
+                            vis_tn = 1.0 / (1.0 + np.exp(-np.clip(vis_tn, -30.0, 30.0)))
+                        rep.extra.update(
+                            {
+                                "frames": t_len,
+                                "tracks": int(n_user_pts if n_user_pts is not None else tracks_xy.shape[1]),
+                                "resolution": [nw, nh],
+                            }
+                        )
+                    finally:
+                        # Release internal CoTracker3 online GPU caches BEFORE ModelHost.stage exits
+                        inner = getattr(model, "model", None)
+                        if inner is not None:
+                            if hasattr(inner, "init_video_online_processing"):
+                                try:
+                                    inner.init_video_online_processing()
+                                except Exception:
+                                    pass
+                            for attr in (
+                                "online_track_feat",
+                                "online_track_support",
+                                "online_coords_predicted",
+                                "online_vis_predicted",
+                                "online_conf_predicted",
+                            ):
+                                if hasattr(inner, attr):
+                                    try:
+                                        setattr(inner, attr, None)
+                                    except Exception:
+                                        pass
+                        if hasattr(model, "queries"):
+                            try:
+                                model.queries = None
+                            except Exception:
+                                pass
+                        del vid_t, queries_t, first_chunk, chunk, pred_tracks, pred_vis, model
+                backend = "cotracker3_online_bf16"
+                vram_report = rep.to_dict()
+        except Exception as exc:
+            logger.debug("CoTracker3 GPU unavailable (%s); falling back to CPU PyrLK", exc)
+            tracks_xy = None
+            vis_tn = None
+
+    if tracks_xy is None or vis_tn is None:
+        tracks_xy, vis_tn = _track_points_lk_cpu_fallback(
+            work_frames, grid_size=min(10, int(grid_size)), query_points_px=all_q_px
+        )
+        backend = "opencv_lk_cpu"
+
+    # Camera-compensated trajectory analytics & occlusion/re-entry counts
+    full_step_vecs = np.diff(tracks_xy, axis=0)  # (T-1, N_all, 2)
+    full_step_vis = (vis_tn[:-1] > 0.5) & (vis_tn[1:] > 0.5)
+    dts = np.maximum(0.01, np.diff(np.asarray(timestamps, dtype=np.float32)))  # (T-1,)
+
+    # Estimate per-step background camera shift strictly from background support tracks
+    # when custom foreground queries were supplied (prevents cancelling foreground entity motion!).
+    if n_user_pts is not None and tracks_xy.shape[1] > n_user_pts:
+        bg_vecs = full_step_vecs[:, n_user_pts:, :]
+        bg_vis = full_step_vis[:, n_user_pts:]
+    else:
+        bg_vecs = full_step_vecs
+        bg_vis = full_step_vis
+
+    cam_shift = np.zeros((t_len - 1, 2), dtype=np.float32)
+    for ti in range(t_len - 1):
+        valid = bg_vis[ti]
+        if valid.any():
+            cam_shift[ti, 0] = float(np.median(bg_vecs[ti, valid, 0]))
+            cam_shift[ti, 1] = float(np.median(bg_vecs[ti, valid, 1]))
+
+    # Slice back to user query tracks only (excluding appended background support grid)
+    if n_user_pts is not None and tracks_xy.shape[1] > n_user_pts:
+        tracks_xy = tracks_xy[:, :n_user_pts, :]
+        vis_tn = vis_tn[:, :n_user_pts]
+        step_vecs = full_step_vecs[:, :n_user_pts, :]
+        step_vis = full_step_vis[:, :n_user_pts]
+    else:
+        step_vecs = full_step_vecs
+        step_vis = full_step_vis
+
+    n_pts = tracks_xy.shape[1]
+    comp_vecs = step_vecs - cam_shift[:, None, :]  # camera-compensated object motion!
+    comp_speeds = np.hypot(comp_vecs[..., 0], comp_vecs[..., 1]) / dts[:, None]
+
+    # Per-track metrics
+    active_indices: list[int] = []
+    occ_reentry_count = 0
+    comp_disps_norm: list[float] = []
+    straightnesses: list[float] = []
+    net_dx_list: list[float] = []
+    net_dy_list: list[float] = []
+    sample_trajs: list[dict[str, Any]] = []
+
+    for pi in range(n_pts):
+        v_seq = vis_tn[:, pi] > 0.5
+        # Count genuine occlusion -> re-entry transitions (visible -> invisible >=2 frames -> visible)
+        seen_vis = False
+        inv_run = 0
+        reentered = False
+        for flag in v_seq:
+            if flag:
+                if seen_vis and inv_run >= 2:
+                    reentered = True
+                seen_vis = True
+                inv_run = 0
+            elif seen_vis:
+                inv_run += 1
+        if reentered:
+            occ_reentry_count += 1
+
+        valid_steps = step_vis[:, pi]
+        if not valid_steps.any():
+            continue
+        c_dx = float(np.sum(comp_vecs[valid_steps, pi, 0]))
+        c_dy = float(np.sum(comp_vecs[valid_steps, pi, 1]))
+        c_disp = math.hypot(c_dx, c_dy)
+        path_len = float(np.sum(np.hypot(comp_vecs[valid_steps, pi, 0], comp_vecs[valid_steps, pi, 1])))
+        disp_norm = c_disp / max(1.0, diag)
+        if disp_norm >= 0.03 or (path_len / max(1.0, diag)) >= 0.05:
+            active_indices.append(pi)
+            comp_disps_norm.append(disp_norm)
+            straightnesses.append(min(1.0, c_disp / max(path_len, 1e-4)))
+            net_dx_list.append(c_dx / max(1.0, float(nw)))
+            net_dy_list.append(c_dy / max(1.0, float(nh)))
+            vis_idxs = np.where(v_seq)[0]
+            s_i, e_i = int(vis_idxs[0]), int(vis_idxs[-1])
+            sample_trajs.append(
+                {
+                    "track_id": pi,
+                    "start_norm": [round(float(tracks_xy[s_i, pi, 0]) / nw, 3), round(float(tracks_xy[s_i, pi, 1]) / nh, 3)],
+                    "end_norm": [round(float(tracks_xy[e_i, pi, 0]) / nw, 3), round(float(tracks_xy[e_i, pi, 1]) / nh, 3)],
+                    "comp_disp_norm": round(disp_norm, 4),
+                    "direction": _direction_label(c_dx / nw, c_dy / nh),
+                    "reentered_after_occlusion": reentered,
+                    "visible_ratio": round(float(v_seq.mean()), 3),
+                }
+            )
+
+    sample_trajs.sort(key=lambda tr: -tr["comp_disp_norm"])
+    active_sorted = [t["track_id"] for t in sample_trajs]
+
+    # Peak compensated speed across active tracks (or all tracks if static)
+    frame_speeds = []
+    use_cols = active_sorted if active_sorted else list(range(n_pts))
+    for ti in range(t_len - 1):
+        valid = step_vis[ti, use_cols]
+        if valid.any():
+            frame_speeds.append(float(np.percentile(comp_speeds[ti, use_cols][valid], 90)))
+        else:
+            frame_speeds.append(0.0)
+    peak_fi = int(np.argmax(frame_speeds)) if frame_speeds else 0
+    peak_speed = float(frame_speeds[peak_fi]) if frame_speeds else 0.0
+    peak_t = float(timestamps[min(t_len - 1, peak_fi + 1)])
+
+    dom_dir = _direction_label(
+        float(np.mean(net_dx_list)) if net_dx_list else 0.0,
+        float(np.mean(net_dy_list)) if net_dy_list else 0.0,
+    )
+
+    saved_overlay: str | None = None
+    if overlay_path is not None:
+        draw_ids = active_sorted[:40] if active_sorted else list(range(min(24, n_pts)))
+        saved_overlay = str(
+            _render_tracks_overlay(work_frames[-1], tracks_xy, vis_tn, draw_ids, Path(overlay_path)).resolve()
+        )
+
+    return PointTrackingResult(
+        backend=backend,
+        frame_count=t_len,
+        track_count=n_pts,
+        active_track_count=len(active_indices),
+        occlusion_reentry_tracks=occ_reentry_count,
+        dominant_direction=dom_dir,
+        mean_compensated_disp_norm=float(np.mean(comp_disps_norm)) if comp_disps_norm else 0.0,
+        mean_straightness=float(np.mean(straightnesses)) if straightnesses else 0.0,
+        peak_speed_t=peak_t,
+        peak_speed_px_per_sec=peak_speed,
+        overlay_path=saved_overlay,
+        elapsed_sec=time.perf_counter() - t0,
+        sample_trajectories=sample_trajs[:16],
+        vram_telemetry=vram_report,
+    )

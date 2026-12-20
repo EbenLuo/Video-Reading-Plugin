@@ -78,6 +78,26 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 
 安装完成后，Antigravity 会自动发现并加载插件（可在 **Customizations -> Plugins** 或 **MCP Servers** 面板查看 `video-reading-plugin` 状态）。
 
+### 可选进阶：启用 L3 通用动态视觉 GPU Worker（方案一：双环境主从解耦）
+
+默认安装为**纯 CPU 轻量版（Python 3.13 + ONNX）**，零 GPU 依赖，日常 PPT/代码/屏幕教学视频零显存开销秒开。  
+若你的机器配备 NVIDIA GPU（已验证 RTX 5070 Blackwell `sm_120` + PyTorch CUDA 13.0）并希望解锁**实拍视频、3D 运镜解耦、非语音声学事件（CED-Mini）、开放词表跨遮挡实体追踪（YOLOE + SAM 2.1）与长程点追踪（CoTracker3）**：
+
+1. **创建独立 Python 3.12 L3 虚拟环境**（绝不污染 Python 3.13 主插件环境）：
+   ```powershell
+   # 使用系统 Python 3.12 创建隔离虚拟环境，安装 PyTorch cu130 与 L3 依赖
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -EnableL3
+   ```
+   或直接指向已建好的 Python 3.12 `.venv-l3` 解释器：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -L3Python "C:\path\to\.venv-l3\Scripts\python.exe"
+   ```
+2. **智能分流与优雅降级**：
+   - `prepare_full_video(..., l3_mode="auto")` 自动识别视频类型：PPT/IDE/代码教学视频走路线 A（0 显存）；实拍/高运动/3D 视频按需拉起独立 Python 3.12 L3 GPU Worker。
+   - `search_in_video(..., audio_query="掌声/爆炸/笑声/键盘", use_l3="auto")` 支持非语音声学事件与多模态 RRF 融合定位。
+   - `read_video_segment(..., zoom_timestamps="01:10-01:16", zoom_mode="l3_track", track_entities="person, ball")` 启动 Tier-2 相机解耦光流（RAFT）+ YOLOE + SAM 2.1 跨遮挡追踪 + CoTracker3 长程点追踪 + 原生带音轨 MP4 / `0.25x` 慢放 / 全跨度联系表切片包。
+   - 若环境无 Python 3.12 或无 CUDA GPU（或设置环境变量 `L3_PYTHON_EXE=off`），所有工具均自动无缝回退至路线 A，零报错、零启动开销。
+
 ---
 
 ## MCP 工具一览
@@ -86,9 +106,9 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 | :--- | :--- |
 | `search_videos` | 在 Bilibili、YouTube 或双平台同时搜索教程与公开课视频 |
 | `get_video_overview` | 查看视频详情、B站分P合集目录（`pages`）、章节时间轴与可用字幕轨 |
-| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动词级时间戳 Whisper 转写）+ 自适应预算关键帧、分层时空导航、屏幕世界模型（`S1..SK`）、差异框 `3x3` 故事板与自适应 `Attention Hints` |
-| `read_video_segment` | 按段落无损读取**音画交织稿**与本段状态/重点审看，支持 PyAV HTTP-Range 1080p `zoom_timestamps`、`zoom_region` 空间放大，以及 `zoom_mode="auto" \| "diff" \| "clip" \| "motion" \| "panorama" \| "frames"`（结构化区域代码/UI 文本 Diff、原生 MP4 短片切片、光标追踪、运动残影与滚动全景） |
-| `search_in_video` | 跨模态视频内检索：同时搜索语音逐字稿、全关键帧布局感知离线 OCR（含形近/模糊容错与 `zoom_region` 定位）、本地多语种 **SigLIP2** 视觉语义搜图（`visual_query` 与自动兜底），以及 `event_type` / `state_id` 定向定位 |
+| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动词级时间戳 Whisper 转写）+ 自适应预算关键帧、分层时空导航、屏幕世界模型（`S1..SK`）、差异框 `3x3` 故事板与自适应 `Attention Hints`；支持 `l3_mode="auto" \| "on" \| "off"` 智能分流至可选 L3 GPU Worker |
+| `read_video_segment` | 按段落无损读取**音画交织稿**与本段状态/重点审看，支持 PyAV HTTP-Range 1080p `zoom_timestamps`、`zoom_region` 空间放大，以及 `zoom_mode="auto" \| "diff" \| "clip" \| "motion" \| "panorama" \| "frames" \| "l3_track" \| "l3_bundle"` 与 `track_entities` 开放词表跨遮挡追踪 |
+| `search_in_video` | 跨模态视频内检索：同时搜索语音逐字稿、全关键帧布局感知离线 OCR（含形近/模糊容错与 `zoom_region` 定位）、本地多语种 **SigLIP2** 视觉语义搜图（`visual_query`）、可选 L3 非语音声学事件检索（`audio_query`）与多模态 RRF 融合（`use_l3`），以及 `event_type` / `state_id` 定向定位 |
 | `verify_video_code` | 在受限本地沙箱（AST + 内核级权限钩子）中校验并运行从视频提取的 `python` / `sql` / `javascript` 代码，与画面输出做精确或数值容差对拍，诚实处理缺失外部 SDK（支持 `mock_setup` 离线草案） |
 | `save_study_note` | 将复盘整合后的结构化学习笔记归档至 `Knowledge Vault`，并自动运行时间戳/结构确定性规范门禁与代码验证提示 |
 | `query_study_vault` | 检索或读取历史视频学习笔记，支持中文 2-gram 模糊搜索与跨视频对比复盘 |
