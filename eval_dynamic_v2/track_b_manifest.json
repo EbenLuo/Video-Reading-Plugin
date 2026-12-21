@@ -1,0 +1,452 @@
+{
+  "schema_version": "eval_dynamic_v2_track_b",
+  "gt_origin": "Deterministic logged IDE/Terminal/GUI/Whiteboard event scripts (zero manual authoring)",
+  "video_count": 4,
+  "question_count": 16,
+  "videos": {
+    "B1_code_evolution_debug": {
+      "video_id": "B1_code_evolution_debug",
+      "title": "Python Score Normalization Refactor and Debugging Tutorial",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B1_code_evolution_debug.mp4",
+      "duration_sec": 32.0,
+      "cues": [
+        {
+          "start": 0.0,
+          "end": 6.5,
+          "text": "Let us start with our score normalization helper script."
+        },
+        {
+          "start": 7.0,
+          "end": 13.5,
+          "text": "Now I will adjust a couple of parameters here on screen."
+        },
+        {
+          "start": 14.0,
+          "end": 19.0,
+          "text": "Oops, when we run the script it crashes in the terminal."
+        },
+        {
+          "start": 20.0,
+          "end": 23.8,
+          "text": "Wait, no, let me undo that temporary change."
+        },
+        {
+          "start": 24.5,
+          "end": 31.5,
+          "text": "Great, after restoring the safety check everything passes cleanly."
+        }
+      ],
+      "ground_truth_commits": [
+        {
+          "t": 0.0,
+          "learning_rate": "0.05",
+          "scale": "10"
+        },
+        {
+          "t": 7.0,
+          "learning_rate": "0.01",
+          "scale": "0"
+        },
+        {
+          "t": 20.0,
+          "learning_rate": "0.01",
+          "scale": "5",
+          "reverted": true
+        },
+        {
+          "t": 24.0,
+          "learning_rate": "0.02",
+          "scale": "10"
+        }
+      ],
+      "final_code_gt": "learning_rate = 0.02\nscale = 10\n\ndef normalize_scores(xs):\n    total = sum(xs) * scale\n    if total == 0:\n        return [0.0 for _ in xs]\n    return [round(x / total, 4) for x in xs]\n\nprint(normalize_scores([2, 3, 5]))"
+    },
+    "B2_av_contradiction_counterexample": {
+      "video_id": "B2_av_contradiction_counterexample",
+      "title": "PyTorch Training Config Walkthrough and Status Monitor",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B2_av_contradiction_counterexample.mp4",
+      "duration_sec": 28.0,
+      "cues": [
+        {
+          "start": 0.5,
+          "end": 8.5,
+          "text": "Here we set batch_size to 32 and dropout to 0.1 for stable training."
+        },
+        {
+          "start": 9.5,
+          "end": 16.5,
+          "text": "Now we switch optimizer to AdamW and everything looks completely healthy."
+        },
+        {
+          "start": 18.0,
+          "end": 27.0,
+          "text": "And finally we finish configuring our training run."
+        }
+      ]
+    },
+    "B3_gui_click_order_silent": {
+      "video_id": "B3_gui_click_order_silent",
+      "title": "Silent Desktop Export UI Configuration Tutorial",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B3_gui_click_order_silent.mp4",
+      "duration_sec": 24.0,
+      "cues": [
+        {
+          "start": 0.0,
+          "end": 24.0,
+          "text": "Watch how I configure the export dialog silently."
+        }
+      ],
+      "click_log": [
+        {
+          "step": 1,
+          "control": "Enable Cache",
+          "t": 6.5,
+          "bbox_norm": [
+            0.109,
+            0.347,
+            0.328,
+            0.419
+          ]
+        },
+        {
+          "step": 2,
+          "control": "Include Logs",
+          "t": 11.0,
+          "bbox_norm": [
+            0.109,
+            0.472,
+            0.328,
+            0.544
+          ]
+        },
+        {
+          "step": 3,
+          "control": "Format",
+          "t": 16.0,
+          "bbox_norm": [
+            0.109,
+            0.597,
+            0.328,
+            0.669
+          ]
+        },
+        {
+          "step": 4,
+          "control": "Export Report",
+          "t": 21.0,
+          "bbox_norm": [
+            0.438,
+            0.722,
+            0.641,
+            0.811
+          ]
+        }
+      ],
+      "hover_only": {
+        "control": "Dark Mode",
+        "window_sec": [
+          1.5,
+          3.8
+        ]
+      }
+    },
+    "B4_whiteboard_and_long_scroll": {
+      "video_id": "B4_whiteboard_and_long_scroll",
+      "title": "Transformer Architecture Whiteboard and Loss Code Scroll",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B4_whiteboard_and_long_scroll.mp4",
+      "duration_sec": 30.0,
+      "cues": [
+        {
+          "start": 0.0,
+          "end": 14.8,
+          "text": "Here is the architecture diagram drawn step by step on the whiteboard."
+        },
+        {
+          "start": 15.0,
+          "end": 29.8,
+          "text": "Now let me scroll through the full loss implementation file."
+        }
+      ]
+    }
+  },
+  "questions": [
+    {
+      "question_id": "B1_Q1",
+      "track": "track_b_tech_arena",
+      "capability": "code_evolution_git_log",
+      "video_id": "B1_code_evolution_debug",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B1_code_evolution_debug.mp4",
+      "question": "Was `learning_rate` changed mid-video, and what exact ordered sequence of values did it take?",
+      "answer_type": "ordered_value_sequence",
+      "ground_truth": {
+        "variable": "learning_rate",
+        "sequence": [
+          "0.05",
+          "0.01",
+          "0.02"
+        ]
+      },
+      "gt_source": "event_script:B1_git_log"
+    },
+    {
+      "question_id": "B1_Q2",
+      "track": "track_b_tech_arena",
+      "capability": "transient_terminal_error",
+      "video_id": "B1_code_evolution_debug",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B1_code_evolution_debug.mp4",
+      "question": "What exact Python exception appeared briefly in the terminal before the final fix?",
+      "answer_type": "exact_token",
+      "ground_truth": {
+        "token": "ZeroDivisionError",
+        "window_sec": [
+          14.0,
+          19.5
+        ]
+      },
+      "gt_source": "event_script:B1_terminal_log"
+    },
+    {
+      "question_id": "B1_Q3",
+      "track": "track_b_tech_arena",
+      "capability": "hesitation_undo",
+      "video_id": "B1_code_evolution_debug",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B1_code_evolution_debug.mp4",
+      "question": "Which temporary assignment for `scale` was tried during hesitation and then undone?",
+      "answer_type": "reverted_assignment",
+      "ground_truth": {
+        "variable": "scale",
+        "reverted_value": "5",
+        "final_value": "10",
+        "window_sec": [
+          20.0,
+          24.0
+        ]
+      },
+      "gt_source": "event_script:B1_undo_log"
+    },
+    {
+      "question_id": "B1_Q4",
+      "track": "track_b_tech_arena",
+      "capability": "final_code_execution",
+      "video_id": "B1_code_evolution_debug",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B1_code_evolution_debug.mp4",
+      "question": "Reconstruct the final `calc_metrics.py` code and verify its output matches `[0.02, 0.03, 0.05]`.",
+      "answer_type": "code_execution_match",
+      "ground_truth": {
+        "expected_stdout": "[0.02, 0.03, 0.05]",
+        "must_contain": [
+          "learning_rate = 0.02",
+          "scale = 10",
+          "if total == 0"
+        ]
+      },
+      "gt_source": "event_script:B1_final_commit"
+    },
+    {
+      "question_id": "B2_Q1",
+      "track": "track_b_tech_arena",
+      "capability": "av_contradiction",
+      "video_id": "B2_av_contradiction_counterexample",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B2_av_contradiction_counterexample.mp4",
+      "question": "Does the spoken `batch_size` contradict the value actually written on screen at the start, and what is the true on-screen value?",
+      "answer_type": "av_mismatch",
+      "ground_truth": {
+        "variable": "batch_size",
+        "spoken_value": "32",
+        "screen_value": "64",
+        "is_contradiction": true
+      },
+      "gt_source": "event_script:B2_av_mismatch"
+    },
+    {
+      "question_id": "B2_Q2",
+      "track": "track_b_tech_arena",
+      "capability": "silent_counterexample",
+      "video_id": "B2_av_contradiction_counterexample",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B2_av_contradiction_counterexample.mp4",
+      "question": "While the speaker says everything is healthy, what error actually appears on screen?",
+      "answer_type": "exact_token",
+      "ground_truth": {
+        "token": "OOM_ERROR",
+        "window_sec": [
+          9.0,
+          17.5
+        ]
+      },
+      "gt_source": "event_script:B2_counterexample"
+    },
+    {
+      "question_id": "B2_Q3",
+      "track": "track_b_tech_arena",
+      "capability": "audio_visual_sync",
+      "video_id": "B2_av_contradiction_counterexample",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B2_av_contradiction_counterexample.mp4",
+      "question": "At what timestamp does the non-speech error alert beep sound?",
+      "answer_type": "timestamp_window",
+      "ground_truth": {
+        "target_sec": 12.5,
+        "tolerance_sec": 2.0,
+        "audio_query": "beep"
+      },
+      "gt_source": "event_script:B2_beep_12.5s"
+    },
+    {
+      "question_id": "B2_Q4",
+      "track": "track_b_tech_arena",
+      "capability": "isoluminant_ui_diff",
+      "video_id": "B2_av_contradiction_counterexample",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B2_av_contradiction_counterexample.mp4",
+      "question": "What changed in the top-right status badge between the middle and end of the video?",
+      "answer_type": "status_transition",
+      "ground_truth": {
+        "before": "OOM_ERROR",
+        "after": "OK",
+        "transition_t": 17.5
+      },
+      "gt_source": "event_script:B2_status_led"
+    },
+    {
+      "question_id": "B3_Q1",
+      "track": "track_b_tech_arena",
+      "capability": "gui_action_order",
+      "video_id": "B3_gui_click_order_silent",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B3_gui_click_order_silent.mp4",
+      "question": "Between `Enable Cache` and `Include Logs`, which checkbox was toggled ON first?",
+      "answer_type": "temporal_order_pair",
+      "ground_truth": {
+        "first": "Enable Cache",
+        "second": "Include Logs",
+        "t_first": 6.5,
+        "t_second": 11.0
+      },
+      "gt_source": "event_script:B3_click_log"
+    },
+    {
+      "question_id": "B3_Q2",
+      "track": "track_b_tech_arena",
+      "capability": "cursor_last_click",
+      "video_id": "B3_gui_click_order_silent",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B3_gui_click_order_silent.mp4",
+      "question": "Which UI control did the mouse cursor click LAST (and in which screen region)?",
+      "answer_type": "cursor_click_target",
+      "ground_truth": {
+        "control": "Export Report",
+        "t": 21.0,
+        "bbox_norm": [
+          0.438,
+          0.722,
+          0.641,
+          0.811
+        ]
+      },
+      "gt_source": "event_script:B3_click_log"
+    },
+    {
+      "question_id": "B3_Q3",
+      "track": "track_b_tech_arena",
+      "capability": "hover_hesitation",
+      "video_id": "B3_gui_click_order_silent",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B3_gui_click_order_silent.mp4",
+      "question": "Which checkbox did the cursor hover over without clicking?",
+      "answer_type": "exact_token",
+      "ground_truth": {
+        "token": "Dark Mode",
+        "window_sec": [
+          1.5,
+          3.8
+        ]
+      },
+      "gt_source": "event_script:B3_hover_log"
+    },
+    {
+      "question_id": "B3_Q4",
+      "track": "track_b_tech_arena",
+      "capability": "gui_action_order",
+      "video_id": "B3_gui_click_order_silent",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B3_gui_click_order_silent.mp4",
+      "question": "What was the exact order between switching `Format` to `CSV` and clicking `Export Report`?",
+      "answer_type": "temporal_order_pair",
+      "ground_truth": {
+        "first": "Format: CSV",
+        "second": "Export Report",
+        "t_first": 16.0,
+        "t_second": 21.0
+      },
+      "gt_source": "event_script:B3_click_log"
+    },
+    {
+      "question_id": "B4_Q1",
+      "track": "track_b_tech_arena",
+      "capability": "drawing_order",
+      "video_id": "B4_whiteboard_and_long_scroll",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B4_whiteboard_and_long_scroll.mp4",
+      "question": "On the whiteboard, between `Attention` and `Softmax`, which block was drawn first?",
+      "answer_type": "temporal_order_pair",
+      "ground_truth": {
+        "first": "Attention",
+        "second": "Softmax",
+        "t_first": 5.0,
+        "t_second": 11.0
+      },
+      "gt_source": "event_script:B4_whiteboard_log"
+    },
+    {
+      "question_id": "B4_Q2",
+      "track": "track_b_tech_arena",
+      "capability": "erased_stroke_counterexample",
+      "video_id": "B4_whiteboard_and_long_scroll",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B4_whiteboard_and_long_scroll.mp4",
+      "question": "Was a wrong red edge drawn and then erased during the whiteboard segment?",
+      "answer_type": "erased_element",
+      "ground_truth": {
+        "erased": true,
+        "token": "WRONG_BACK_EDGE",
+        "window_sec": [
+          7.0,
+          9.2
+        ]
+      },
+      "gt_source": "event_script:B4_whiteboard_erase_log"
+    },
+    {
+      "question_id": "B4_Q3",
+      "track": "track_b_tech_arena",
+      "capability": "mid_scroll_recovery",
+      "video_id": "B4_whiteboard_and_long_scroll",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B4_whiteboard_and_long_scroll.mp4",
+      "question": "What exact default `gamma` value is defined in `focal_loss` (visible only mid-scroll)?",
+      "answer_type": "exact_token",
+      "ground_truth": {
+        "token": "2.75",
+        "context": "gamma=2.75",
+        "window_sec": [
+          20.0,
+          24.5
+        ]
+      },
+      "gt_source": "event_script:B4_scroll_source"
+    },
+    {
+      "question_id": "B4_Q4",
+      "track": "track_b_tech_arena",
+      "capability": "progressive_final_state",
+      "video_id": "B4_whiteboard_and_long_scroll",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_b\\B4_whiteboard_and_long_scroll.mp4",
+      "question": "Does the final whiteboard state contain all 5 blocks (`Input`..`Output`) without the erased red edge?",
+      "answer_type": "clean_final_state",
+      "ground_truth": {
+        "must_have": [
+          "Input",
+          "Encoder",
+          "Attention",
+          "Softmax",
+          "Output"
+        ],
+        "must_not_have": [
+          "WRONG_BACK_EDGE"
+        ]
+      },
+      "gt_source": "event_script:B4_final_whiteboard"
+    }
+  ]
+}

@@ -1,0 +1,574 @@
+{
+  "schema_version": "eval_dynamic_v2_track_a",
+  "gt_origin": "DAVIS-2017 human pixel-exact annotations (deterministic zero-AI extraction)",
+  "video_count": 14,
+  "question_count": 14,
+  "videos": {
+    "bear": {
+      "seq_name": "bear",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\bear.mp4",
+      "frame_count": 82,
+      "fps": 15,
+      "duration_sec": 5.467,
+      "width": 854,
+      "height": 480
+    },
+    "blackswan": {
+      "seq_name": "blackswan",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\blackswan.mp4",
+      "frame_count": 50,
+      "fps": 15,
+      "duration_sec": 3.333,
+      "width": 854,
+      "height": 480
+    },
+    "bmx-bumps": {
+      "seq_name": "bmx-bumps",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\bmx-bumps.mp4",
+      "frame_count": 90,
+      "fps": 15,
+      "duration_sec": 6.0,
+      "width": 854,
+      "height": 480
+    },
+    "boat": {
+      "seq_name": "boat",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\boat.mp4",
+      "frame_count": 75,
+      "fps": 15,
+      "duration_sec": 5.0,
+      "width": 854,
+      "height": 480
+    },
+    "classic-car": {
+      "seq_name": "classic-car",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\classic-car.mp4",
+      "frame_count": 63,
+      "fps": 15,
+      "duration_sec": 4.2,
+      "width": 854,
+      "height": 480
+    },
+    "dancing": {
+      "seq_name": "dancing",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\dancing.mp4",
+      "frame_count": 62,
+      "fps": 15,
+      "duration_sec": 4.133,
+      "width": 854,
+      "height": 480
+    },
+    "dog-gooses": {
+      "seq_name": "dog-gooses",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\dog-gooses.mp4",
+      "frame_count": 86,
+      "fps": 15,
+      "duration_sec": 5.733,
+      "width": 854,
+      "height": 480
+    },
+    "dogs-scale": {
+      "seq_name": "dogs-scale",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\dogs-scale.mp4",
+      "frame_count": 83,
+      "fps": 15,
+      "duration_sec": 5.533,
+      "width": 854,
+      "height": 480
+    },
+    "drone": {
+      "seq_name": "drone",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\drone.mp4",
+      "frame_count": 91,
+      "fps": 15,
+      "duration_sec": 6.067,
+      "width": 854,
+      "height": 480
+    },
+    "horsejump-high": {
+      "seq_name": "horsejump-high",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\horsejump-high.mp4",
+      "frame_count": 50,
+      "fps": 15,
+      "duration_sec": 3.333,
+      "width": 854,
+      "height": 480
+    },
+    "motorbike": {
+      "seq_name": "motorbike",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\motorbike.mp4",
+      "frame_count": 43,
+      "fps": 15,
+      "duration_sec": 2.867,
+      "width": 854,
+      "height": 480
+    },
+    "night-race": {
+      "seq_name": "night-race",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\night-race.mp4",
+      "frame_count": 46,
+      "fps": 15,
+      "duration_sec": 3.067,
+      "width": 854,
+      "height": 480
+    },
+    "pigs": {
+      "seq_name": "pigs",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\pigs.mp4",
+      "frame_count": 79,
+      "fps": 15,
+      "duration_sec": 5.267,
+      "width": 854,
+      "height": 480
+    },
+    "scooter-board": {
+      "seq_name": "scooter-board",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\scooter-board.mp4",
+      "frame_count": 91,
+      "fps": 15,
+      "duration_sec": 6.067,
+      "width": 854,
+      "height": 480
+    }
+  },
+  "questions": [
+    {
+      "question_id": "A_OCC_POS_1",
+      "track": "track_a_real_davis",
+      "capability": "occlusion_reentry",
+      "seq_name": "bmx-bumps",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\bmx-bumps.mp4",
+      "duration_sec": 6.0,
+      "question": "Does the primary tracked foreground object undergo full occlusion and later reappear cleanly in the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.603,
+            0.5437,
+            0.8583,
+            0.8313
+          ]
+        }
+      ],
+      "answer_type": "occlusion_reentry",
+      "ground_truth": {
+        "has_occlusion_reentry": true,
+        "disappear_t": 3.267,
+        "reappear_t": 5.0,
+        "occluded_frames": 25
+      },
+      "gt_source": "davis_2017_human_pixel_mask:bmx-bumps:obj1"
+    },
+    {
+      "question_id": "A_OCC_POS_2",
+      "track": "track_a_real_davis",
+      "capability": "occlusion_reentry",
+      "seq_name": "drone",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\drone.mp4",
+      "duration_sec": 6.067,
+      "question": "Does the primary tracked foreground object undergo full occlusion and later reappear cleanly in the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.5539,
+            0.7979,
+            0.6382,
+            0.875
+          ]
+        }
+      ],
+      "answer_type": "occlusion_reentry",
+      "ground_truth": {
+        "has_occlusion_reentry": true,
+        "disappear_t": 4.067,
+        "reappear_t": 4.733,
+        "occluded_frames": 9
+      },
+      "gt_source": "davis_2017_human_pixel_mask:drone:obj1"
+    },
+    {
+      "question_id": "A_OCC_POS_3",
+      "track": "track_a_real_davis",
+      "capability": "occlusion_reentry",
+      "seq_name": "night-race",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\night-race.mp4",
+      "duration_sec": 3.067,
+      "question": "Does the primary tracked foreground object undergo full occlusion and later reappear cleanly in the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.6393,
+            0.3958,
+            0.7389,
+            0.5021
+          ]
+        }
+      ],
+      "answer_type": "occlusion_reentry",
+      "ground_truth": {
+        "has_occlusion_reentry": true,
+        "disappear_t": 2.133,
+        "reappear_t": 2.8,
+        "occluded_frames": 9
+      },
+      "gt_source": "davis_2017_human_pixel_mask:night-race:obj1"
+    },
+    {
+      "question_id": "A_OCC_POS_4",
+      "track": "track_a_real_davis",
+      "capability": "occlusion_reentry",
+      "seq_name": "scooter-board",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\scooter-board.mp4",
+      "duration_sec": 6.067,
+      "question": "Does the primary tracked foreground object undergo full occlusion and later reappear cleanly in the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.4707,
+            0.2437,
+            0.6206,
+            0.7604
+          ]
+        }
+      ],
+      "answer_type": "occlusion_reentry",
+      "ground_truth": {
+        "has_occlusion_reentry": true,
+        "disappear_t": 3.933,
+        "reappear_t": 5.133,
+        "occluded_frames": 17
+      },
+      "gt_source": "davis_2017_human_pixel_mask:scooter-board:obj1"
+    },
+    {
+      "question_id": "A_OCC_NEG_1",
+      "track": "track_a_real_davis",
+      "capability": "occlusion_reentry",
+      "seq_name": "blackswan",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\blackswan.mp4",
+      "duration_sec": 3.333,
+      "question": "Does the primary tracked foreground object undergo full occlusion and later reappear cleanly in the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.1487,
+            0.1521,
+            0.5972,
+            0.8021
+          ]
+        }
+      ],
+      "answer_type": "occlusion_reentry",
+      "ground_truth": {
+        "has_occlusion_reentry": false,
+        "disappear_t": null,
+        "reappear_t": null,
+        "occluded_frames": 0
+      },
+      "gt_source": "davis_2017_human_pixel_mask:blackswan:obj1"
+    },
+    {
+      "question_id": "A_OCC_NEG_2",
+      "track": "track_a_real_davis",
+      "capability": "occlusion_reentry",
+      "seq_name": "bear",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\bear.mp4",
+      "duration_sec": 5.467,
+      "question": "Does the primary tracked foreground object undergo full occlusion and later reappear cleanly in the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.1124,
+            0.4458,
+            0.5445,
+            0.9062
+          ]
+        }
+      ],
+      "answer_type": "occlusion_reentry",
+      "ground_truth": {
+        "has_occlusion_reentry": false,
+        "disappear_t": null,
+        "reappear_t": null,
+        "occluded_frames": 0
+      },
+      "gt_source": "davis_2017_human_pixel_mask:bear:obj1"
+    },
+    {
+      "question_id": "A_DIR_1",
+      "track": "track_a_real_davis",
+      "capability": "motion_direction",
+      "seq_name": "classic-car",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\classic-car.mp4",
+      "duration_sec": 4.2,
+      "question": "What is the net horizontal travel direction (left vs right) of the primary tracked object across the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.6768,
+            0.2208,
+            0.7342,
+            0.3688
+          ]
+        }
+      ],
+      "answer_type": "horizontal_direction",
+      "ground_truth": {
+        "horizontal_direction": "left",
+        "dx_norm": -0.4486,
+        "dy_norm": -0.0596
+      },
+      "gt_source": "davis_2017_human_pixel_mask:classic-car:obj1"
+    },
+    {
+      "question_id": "A_DIR_2",
+      "track": "track_a_real_davis",
+      "capability": "motion_direction",
+      "seq_name": "boat",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\boat.mp4",
+      "duration_sec": 5.0,
+      "question": "What is the net horizontal travel direction (left vs right) of the primary tracked object across the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.3103,
+            0.2958,
+            0.8173,
+            0.6521
+          ]
+        }
+      ],
+      "answer_type": "horizontal_direction",
+      "ground_truth": {
+        "horizontal_direction": "left",
+        "dx_norm": -0.2537,
+        "dy_norm": -0.0271
+      },
+      "gt_source": "davis_2017_human_pixel_mask:boat:obj1"
+    },
+    {
+      "question_id": "A_DIR_3",
+      "track": "track_a_real_davis",
+      "capability": "motion_direction",
+      "seq_name": "motorbike",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\motorbike.mp4",
+      "duration_sec": 2.867,
+      "question": "What is the net horizontal travel direction (left vs right) of the primary tracked object across the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.2319,
+            0.3937,
+            0.3431,
+            0.5771
+          ]
+        }
+      ],
+      "answer_type": "horizontal_direction",
+      "ground_truth": {
+        "horizontal_direction": "right",
+        "dx_norm": 0.5788,
+        "dy_norm": -0.0129
+      },
+      "gt_source": "davis_2017_human_pixel_mask:motorbike:obj1"
+    },
+    {
+      "question_id": "A_DIR_4",
+      "track": "track_a_real_davis",
+      "capability": "motion_direction",
+      "seq_name": "horsejump-high",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\horsejump-high.mp4",
+      "duration_sec": 3.333,
+      "question": "What is the net horizontal travel direction (left vs right) of the primary tracked object across the clip?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.0199,
+            0.2917,
+            0.4169,
+            0.7438
+          ]
+        }
+      ],
+      "answer_type": "horizontal_direction",
+      "ground_truth": {
+        "horizontal_direction": "right",
+        "dx_norm": 0.2691,
+        "dy_norm": 0.0319
+      },
+      "gt_source": "davis_2017_human_pixel_mask:horsejump-high:obj1"
+    },
+    {
+      "question_id": "A_CROSS_1",
+      "track": "track_a_real_davis",
+      "capability": "multi_entity_crossing",
+      "seq_name": "dancing",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\dancing.mp4",
+      "duration_sec": 4.133,
+      "question": "Do the two primary tracked objects swap horizontal left-right order during the clip, and which object ends up on the left?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.5129,
+            0.2208,
+            0.6674,
+            0.7583
+          ]
+        },
+        {
+          "obj_id": 2,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.7576,
+            0.125,
+            0.8724,
+            0.7354
+          ]
+        }
+      ],
+      "answer_type": "entity_crossing",
+      "ground_truth": {
+        "swapped_lr_order": true,
+        "initial_left_obj": 1,
+        "final_left_obj": 2
+      },
+      "gt_source": "davis_2017_human_pixel_mask:dancing:obj1_obj2"
+    },
+    {
+      "question_id": "A_CROSS_2",
+      "track": "track_a_real_davis",
+      "capability": "multi_entity_crossing",
+      "seq_name": "dog-gooses",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\dog-gooses.mp4",
+      "duration_sec": 5.733,
+      "question": "Do the two primary tracked objects swap horizontal left-right order during the clip, and which object ends up on the left?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.3009,
+            0.625,
+            0.4707,
+            0.7167
+          ]
+        },
+        {
+          "obj_id": 2,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.829,
+            0.5833,
+            0.897,
+            0.7417
+          ]
+        }
+      ],
+      "answer_type": "entity_crossing",
+      "ground_truth": {
+        "swapped_lr_order": true,
+        "initial_left_obj": 1,
+        "final_left_obj": 2
+      },
+      "gt_source": "davis_2017_human_pixel_mask:dog-gooses:obj1_obj2"
+    },
+    {
+      "question_id": "A_CROSS_3",
+      "track": "track_a_real_davis",
+      "capability": "multi_entity_crossing",
+      "seq_name": "dogs-scale",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\dogs-scale.mp4",
+      "duration_sec": 5.533,
+      "question": "Do the two primary tracked objects swap horizontal left-right order during the clip, and which object ends up on the left?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.2681,
+            0.0104,
+            0.6323,
+            0.6667
+          ]
+        },
+        {
+          "obj_id": 2,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.0,
+            0.2917,
+            0.6066,
+            0.8646
+          ]
+        }
+      ],
+      "answer_type": "entity_crossing",
+      "ground_truth": {
+        "swapped_lr_order": true,
+        "initial_left_obj": 2,
+        "final_left_obj": 1
+      },
+      "gt_source": "davis_2017_human_pixel_mask:dogs-scale:obj1_obj2"
+    },
+    {
+      "question_id": "A_CROSS_4",
+      "track": "track_a_real_davis",
+      "capability": "multi_entity_crossing",
+      "seq_name": "pigs",
+      "video_path": "D:\\video-l3-data\\eval_dynamic_v2\\track_a\\pigs.mp4",
+      "duration_sec": 5.267,
+      "question": "Do the two primary tracked objects swap horizontal left-right order during the clip, and which object ends up on the left?",
+      "seed_objects": [
+        {
+          "obj_id": 1,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.0047,
+            0.3375,
+            0.1335,
+            0.8229
+          ]
+        },
+        {
+          "obj_id": 2,
+          "seed_frame_idx": 0,
+          "bbox_norm": [
+            0.1206,
+            0.3896,
+            0.4426,
+            0.8792
+          ]
+        }
+      ],
+      "answer_type": "entity_crossing",
+      "ground_truth": {
+        "swapped_lr_order": true,
+        "initial_left_obj": 1,
+        "final_left_obj": 2
+      },
+      "gt_source": "davis_2017_human_pixel_mask:pigs:obj1_obj2"
+    }
+  ]
+}
