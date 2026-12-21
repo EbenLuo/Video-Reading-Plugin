@@ -88,7 +88,7 @@ function Resolve-L3WorkerPython {
 
 $ResolvedPython = Resolve-PluginPython -Preferred $PythonExe
 
-Write-Host "==> Video-Reading-Plugin Global Installer (v2.0.1 + L3 Dual-Env Ready)" -ForegroundColor Cyan
+Write-Host "==> Video-Reading-Plugin Global Installer (v2.1.0 Dual-Env Ready)" -ForegroundColor Cyan
 Write-Host "    Source     : $SourceRoot"
 Write-Host "    Target     : $TargetDir"
 Write-Host "    Host Python: $ResolvedPython"
