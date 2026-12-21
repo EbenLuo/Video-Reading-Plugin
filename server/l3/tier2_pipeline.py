@@ -99,6 +99,7 @@ def run_tier2_window_analysis(
             ts_list,
             max_width=512,
             static_mask=static_mask if has_ui else None,
+            cut_timestamps=cam_rep.cut_timestamps,
             use_gpu=use_gpu,
             host=mh,
             overlay_path=out_p / "flow_overlay.jpg",

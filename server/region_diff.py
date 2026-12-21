@@ -652,6 +652,22 @@ def track_cursor_in_burst(frames: list[dict[str, Any]]) -> dict[str, Any] | None
 
     end_p = pointer_pts[-1]
     start_p = pointer_pts[0]
+
+    # Classify hover hesitation: cursor deliberately moved onto a target and dwelled motionless
+    # (>= 2 trailing frames / >= 0.4s) WITHOUT triggering any UI state change.
+    hover_hesitation: dict[str, Any] | None = None
+    if click_hotspot is None and last_k <= len(seq) - 3:
+        dwell_sec = max(0.0, float(seq[-1][0]) - last_ts)
+        if dwell_sec >= 0.4:
+            hover_hesitation = {
+                "start_t": round(last_ts, 2),
+                "end_t": round(float(seq[-1][0]), 2),
+                "dwell_sec": round(dwell_sec, 2),
+                "pos": [round(last_cx, 3), round(last_cy, 3)],
+                "loc": _norm_bbox_to_loc_zh([last_cx, last_cy, last_cx, last_cy]),
+                "zoom_region": f"{max(0.0, last_cx - 0.18):.2f},{max(0.0, last_cy - 0.15):.2f},{min(1.0, last_cx + 0.18):.2f},{min(1.0, last_cy + 0.15):.2f}",
+            }
+
     return {
         "tracked_frames": len(pointer_pts),
         "travel": round(travel, 3),
@@ -660,6 +676,7 @@ def track_cursor_in_burst(frames: list[dict[str, Any]]) -> dict[str, Any] | None
         "end_pos": [round(end_p[2], 3), round(end_p[3], 3)],
         "end_loc": _norm_bbox_to_loc_zh([end_p[2], end_p[3], end_p[2], end_p[3]]),
         "click_hotspot": click_hotspot,
+        "hover_hesitation": hover_hesitation,
     }
 
 

@@ -232,7 +232,7 @@ def refine_progressive_keyframes(
     crisp = (g < 8.0) & (bright >= 10.0) & ~((g >= 13.0) & (next_g >= 10.0))
 
     corr_ts = [float(a.get("t", a.get("start", 0.0))) for a in (audio_anchors or []) if a.get("type") == "correction"]
-    protected_reasons = {"correction", "transient", "continuous_motion"}
+    protected_reasons = {"correction", "transient", "continuous_motion", "micro_ui_change"}
 
     def _near_corr(ta: float) -> bool:
         return any(abs(ta - c) <= 5.0 for c in corr_ts)

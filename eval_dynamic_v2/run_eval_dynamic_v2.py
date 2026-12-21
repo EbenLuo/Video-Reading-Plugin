@@ -32,11 +32,12 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 DATA_ROOT = Path(r"D:\video-l3-data\eval_dynamic_v2")
-OUT_REPORT_JSON = DATA_ROOT / "eval_v2_1_baseline_vs_plugin.json"
+OUT_REPORT_JSON = DATA_ROOT / "eval_v2_2_baseline_vs_plugin.json"
 
 # Route A imports (work on both Python 3.12 and 3.13)
 from attention import build_attention_hints  # noqa: E402
 from code_verifier import verify_code_snippet  # noqa: E402
+from cognitive_loop import build_cognitive_attention_hints, build_cognitive_summary  # noqa: E402
 from motion_synthesis import stitch_scroll_panorama  # noqa: E402
 from ocr_index import _get_rapid_ocr, build_clean_deck_ocr_index, search_ocr_records  # noqa: E402
 from region_diff import compute_structured_region_diff, track_cursor_in_burst  # noqa: E402
@@ -261,9 +262,26 @@ def evaluate_track_b() -> list[dict[str, Any]]:
             kfs = vis.get("keyframes") or []
             vevs = vis.get("visual_events") or []
             wm = vis.get("screen_world_model") or {}
-            hints = build_attention_hints(anchors, visual_events=vevs, keyframes=kfs, total_duration=dur, max_hints=10)
-            sess_stub = {"keyframes": kfs, "screen_world_model": wm, "visual_events": vevs, "cues": cues}
+            sess_stub = {
+                "keyframes": kfs,
+                "screen_world_model": wm,
+                "visual_events": vevs,
+                "cues": cues,
+                "audio_anchors": anchors,
+            }
             ocr_idx = build_clean_deck_ocr_index(sess_stub, max_frames=30)
+            sess_stub["ocr_index"] = ocr_idx
+            cog_summary = build_cognitive_summary(sess_stub)
+            cog_hints = build_cognitive_attention_hints(cog_summary)
+            hints = build_attention_hints(
+                anchors,
+                visual_events=vevs,
+                keyframes=kfs,
+                total_duration=dur,
+                max_hints=10,
+                goal="reproduce_code debug",
+                cognitive_hints=cog_hints,
+            )
             analyzed[vid] = {
                 "vmeta": vmeta,
                 "vdir": vdir,
@@ -275,6 +293,7 @@ def evaluate_track_b() -> list[dict[str, Any]]:
                 "world_model": wm,
                 "hints": hints,
                 "ocr_idx": ocr_idx,
+                "cognitive": cog_summary,
             }
 
         for q in manifest["questions"]:
@@ -295,6 +314,11 @@ def evaluate_track_b() -> list[dict[str, Any]]:
             diag = ""
 
             # ---- B1: Code Evolution & Debugging ----
+            cog = info["cognitive"] or {}
+            code_evo = cog.get("code_evolution") or {}
+            av_conf = cog.get("av_contradictions") or {}
+            ui_tl = cog.get("ui_timeline") or {}
+
             if qid == "B1_Q1":
                 # Ordered sequence of learning_rate = 0.05 -> 0.01 -> 0.02
                 b_vals = re.findall(r"learning_rate\s*=\s*([0-9.]+)", final_ocr + "\n" + transcript)
@@ -307,9 +331,13 @@ def evaluate_track_b() -> list[dict[str, Any]]:
                     if m and (not seen_seq or seen_seq[-1] != m.group(1)):
                         seen_seq.append(m.group(1))
                 raw_ok = seen_seq == gt["sequence"]
-                # HONEST GAP: v2.1.0 has NO structured code_history / git-log timeline module!
-                struct_ok = False
-                diag = f"OCR keyframes captured sequence={seen_seq} (GT={gt['sequence']}); MISSING structured code_evolution/git-log engine in v2.1.0"
+                # v2.2 structured code_evolution variable_timelines check
+                vt_match = next(
+                    (vt for vt in (code_evo.get("variable_timelines") or []) if vt.get("variable") == gt["variable"]),
+                    None,
+                )
+                struct_ok = bool(vt_match and vt_match.get("values") == gt["sequence"])
+                diag = f"v2.2 code_evolution[{gt['variable']}]={vt_match.get('values') if vt_match else None} vs GT={gt['sequence']}"
 
             elif qid == "B1_Q2":
                 # Transient terminal error: ZeroDivisionError
@@ -327,11 +355,17 @@ def evaluate_track_b() -> list[dict[str, Any]]:
                 baseline_note = "Undone value scale=5 absent from final frame & transcript"
 
                 saw_5 = any(re.search(r"scale\s*=\s*5\b", str(it.get("text") or "")) for it in ocr_items_sorted)
-                has_corr_anchor = any(a.get("kind") == "correction" for a in info["anchors"])
+                has_corr_anchor = any(a.get("type") == "correction" for a in info["anchors"])
                 raw_ok = saw_5 and has_corr_anchor
-                # HONEST GAP: v2.1.0 does NOT emit structured `reverted_edits` / undo diff events!
-                struct_ok = False
-                diag = f"OCR saw scale=5 ({saw_5}), correction_anchor={has_corr_anchor}; MISSING structured hesitation/undo diff detector in v2.1.0"
+                revs = code_evo.get("reverted_edits") or []
+                rev_match = any(
+                    r.get("variable") == gt["variable"]
+                    and str(r.get("reverted_value")) == str(gt["reverted_value"])
+                    and str(r.get("final_value")) == str(gt["final_value"])
+                    for r in revs
+                )
+                struct_ok = rev_match
+                diag = f"OCR saw scale=5 ({saw_5}), corr_anchor={has_corr_anchor}, v2.2 reverted_edits={revs}"
 
             elif qid == "B1_Q4":
                 # Final code reconstruction + verify_video_code execution
@@ -356,13 +390,18 @@ def evaluate_track_b() -> list[dict[str, Any]]:
             elif qid == "B2_Q1":
                 # Spoken batch_size=32 vs on-screen batch_size=64 at 0-9s (final frame shows batch_size=16!)
                 baseline_pass = bool(re.search(r"batch_size\s*=\s*64", final_ocr))
-                baseline_note = f"Transcript says 32; final frame shows 16 (64 is gone)"
+                baseline_note = "Transcript says 32; final frame shows 16 (64 is gone)"
 
                 saw_64 = any(re.search(r"batch_size\s*=\s*64", str(it.get("text") or "")) for it in ocr_items_sorted)
                 raw_ok = saw_64
-                # HONEST GAP: v2.1.0 has ZERO automatic speech-vs-OCR numeric contradiction detector!
-                struct_ok = False
-                diag = f"OCR keyframes saw batch_size=64 ({saw_64}); MISSING automatic AV numeric contradiction detector in v2.1.0"
+                num_confs = av_conf.get("numeric_contradictions") or []
+                struct_ok = any(
+                    c.get("variable") == gt["variable"]
+                    and str(c.get("spoken_value")) == str(gt["spoken_value"])
+                    and str(c.get("screen_value")) == str(gt["screen_value"])
+                    for c in num_confs
+                )
+                diag = f"OCR saw 64 ({saw_64}); v2.2 av_numeric_contradictions={num_confs}"
 
             elif qid == "B2_Q2":
                 # Silent counterexample: OOM_ERROR while speaker says "everything looks completely healthy"
@@ -371,14 +410,14 @@ def evaluate_track_b() -> list[dict[str, Any]]:
 
                 hits = search_ocr_records(info["ocr_idx"], "OOM_ERROR", max_hits=5)
                 raw_ok = len(hits) >= 1
-                # HONEST GAP: OCR finds OOM_ERROR if you already know to search "OOM_ERROR",
-                # but v2.1.0 Attention Hints do NOT automatically flag silent counterexample conflict ("healthy" vs "OOM_ERROR")!
+                s_ces = av_conf.get("silent_counterexamples") or []
+                ce_ok = any(gt["token"] in (ce.get("error_tokens") or []) for ce in s_ces)
                 flagged_in_hints = any(
-                    9.0 <= float(h.get("start", -1)) <= 17.5 and ("反例" in str(h.get("reason", "")) or "矛盾" in str(h.get("reason", "")) or "error" in str(h.get("reason", "")).lower())
+                    h.get("kind") == "silent_counterexample" and gt["token"] in str(h.get("why", ""))
                     for h in info["hints"]
                 )
-                struct_ok = flagged_in_hints
-                diag = f"OCR captured OOM_ERROR ({raw_ok}), auto-flagged as counterexample in Attention Hints={flagged_in_hints}; MISSING AV conflict auto-flagger in v2.1.0"
+                struct_ok = ce_ok and flagged_in_hints
+                diag = f"v2.2 silent_counterexamples={len(s_ces)}, flagged_in_AttentionHints={flagged_in_hints}"
 
             elif qid == "B2_Q3":
                 # Non-speech error alert beep at t=12.5s (L3 Pillar 4 CED-Mini!)
@@ -425,12 +464,14 @@ def evaluate_track_b() -> list[dict[str, Any]]:
                 baseline_pass = False
                 baseline_note = "Final frame has both checkboxes ON; transcript gives zero step order"
 
-                t_cache = next((float(it["timestamp"]) for it in ocr_items_sorted if "Enable Cache: ON" in str(it.get("text") or "")), None)
-                t_logs = next((float(it["timestamp"]) for it in ocr_items_sorted if "Include Logs: ON" in str(it.get("text") or "")), None)
+                t_cache = next((float(it["timestamp"]) for it in ocr_items_sorted if "enablecache:on" in re.sub(r"\s+", "", str(it.get("text") or "")).lower()), None)
+                t_logs = next((float(it["timestamp"]) for it in ocr_items_sorted if "includelogs:on" in re.sub(r"\s+", "", str(it.get("text") or "")).lower()), None)
                 raw_ok = (t_cache is not None) and (t_logs is not None) and (t_cache < t_logs)
-                # HONEST GAP: v2.1.0 does NOT emit a structured chronological GUI state-change action log!
-                struct_ok = False
-                diag = f"KF OCR first-seen: Cache:ON@{t_cache}s, Logs:ON@{t_logs}s (raw_ok={raw_ok}); MISSING structured GUI action log in v2.1.0"
+                flips = [s for s in (ui_tl.get("state_changes") or []) if s.get("kind") == "state_flip"]
+                fc = next((float(f["t"]) for f in flips if "enablecache" in re.sub(r"\s+", "", str(f.get("control", ""))).lower() and str(f.get("after", "")).upper() == "ON"), None)
+                fl = next((float(f["t"]) for f in flips if "includelogs" in re.sub(r"\s+", "", str(f.get("control", ""))).lower() and str(f.get("after", "")).upper() == "ON"), None)
+                struct_ok = (fc is not None) and (fl is not None) and (fc < fl)
+                diag = f"v2.2 UI state_flips: Cache:ON@{fc}s, Logs:ON@{fl}s (all_flips={[f['text'] for f in flips]})"
 
             elif qid == "B3_Q2":
                 # Cursor last click: Export Report at t=21.0s (Route A A3 cursor tracker!)
@@ -457,6 +498,7 @@ def evaluate_track_b() -> list[dict[str, Any]]:
 
                 burst_h = _sample_video_frames(info["vmeta"]["video_path"], 0.2, 4.0, 0.4)
                 cur_h = track_cursor_in_burst(burst_h) or {}
+                hh = cur_h.get("hover_hesitation")
                 end_p = cur_h.get("end_pos")
                 dm_x0, dm_y0, dm_x1, dm_y1 = 140 / 1280.0, 160 / 720.0, 420 / 1280.0, 212 / 720.0
                 hovered = bool(
@@ -466,9 +508,13 @@ def evaluate_track_b() -> list[dict[str, Any]]:
                 )
                 no_click = cur_h.get("click_hotspot") is None
                 raw_ok = hovered and no_click
-                # HONEST GAP: v2.1.0 track_cursor_in_burst emits `click_hotspot`, NOT `hover_without_click` hesitation events!
-                struct_ok = False
-                diag = f"A3 cursor tracked={cur_h.get('tracked_frames', 0)}, end={end_p}, hovered_dark_mode={hovered}, click={cur_h.get('click_hotspot')}; MISSING hover_hesitation classifier in v2.1.0"
+                struct_ok = bool(
+                    hh
+                    and no_click
+                    and (dm_x0 - 0.08 <= float(hh["pos"][0]) <= dm_x1 + 0.08)
+                    and (dm_y0 - 0.08 <= float(hh["pos"][1]) <= dm_y1 + 0.08)
+                )
+                diag = f"v2.2 hover_hesitation={hh}, click={cur_h.get('click_hotspot')}"
 
             elif qid == "B3_Q4":
                 # Order of Format: CSV (16.0s) vs Export Report / Exported 42 rows (21.0s)
@@ -478,8 +524,11 @@ def evaluate_track_b() -> list[dict[str, Any]]:
                 t_csv = next((float(it["timestamp"]) for it in ocr_items_sorted if "CSV" in str(it.get("text") or "")), None)
                 t_exp = next((float(it["timestamp"]) for it in ocr_items_sorted if "Exported 42" in str(it.get("text") or "")), None)
                 raw_ok = (t_csv is not None) and (t_exp is not None) and (t_csv < t_exp)
-                struct_ok = False
-                diag = f"KF OCR first-seen: CSV@{t_csv}s, Exported@{t_exp}s (raw_ok={raw_ok}); MISSING structured GUI action log in v2.1.0"
+                sc = ui_tl.get("state_changes") or []
+                sc_csv = next((float(s["t"]) for s in sc if "csv" in str(s.get("text", "")).lower() and s.get("kind") == "state_flip"), None)
+                sc_exp = next((float(s["t"]) for s in sc if "exported 42" in str(s.get("text", "")).lower()), None)
+                struct_ok = (sc_csv is not None) and (sc_exp is not None) and (sc_csv < sc_exp)
+                diag = f"v2.2 UI state_changes: Format->CSV@{sc_csv}s, Exported@{sc_exp}s"
 
             # ---- B4: Whiteboard Drawing Order, Erased Edge & Long Scroll ----
             elif qid == "B4_Q1":
@@ -490,8 +539,11 @@ def evaluate_track_b() -> list[dict[str, Any]]:
                 t_att = next((float(it["timestamp"]) for it in ocr_items_sorted if "Attention" in str(it.get("text") or "")), None)
                 t_sft = next((float(it["timestamp"]) for it in ocr_items_sorted if "Softmax" in str(it.get("text") or "")), None)
                 raw_ok = (t_att is not None) and (t_sft is not None) and (t_att < t_sft)
-                struct_ok = False
-                diag = f"KF OCR first-seen: Attention@{t_att}s, Softmax@{t_sft}s (raw_ok={raw_ok}); MISSING structured drawing-order timeline in v2.1.0"
+                app = ui_tl.get("appearance_order") or []
+                a_att = next((float(a["t"]) for a in app if "attention" in str(a.get("token", "")).lower()), None)
+                a_sft = next((float(a["t"]) for a in app if "softmax" in str(a.get("token", "")).lower()), None)
+                struct_ok = (a_att is not None) and (a_sft is not None) and (a_att < a_sft)
+                diag = f"v2.2 appearance_order: Attention@{a_att}s, Softmax@{a_sft}s"
 
             elif qid == "B4_Q2":
                 # Erased wrong red edge `WRONG_BACK_EDGE` at 7.0..9.2s
@@ -500,9 +552,9 @@ def evaluate_track_b() -> list[dict[str, Any]]:
 
                 hits = search_ocr_records(info["ocr_idx"], "WRONG_BACK_EDGE", max_hits=5)
                 raw_ok = len(hits) >= 1
-                # HONEST GAP: v2.1.0 does NOT automatically emit `erased_element` / negative-delta counterexample alerts!
-                struct_ok = False
-                diag = f"KF OCR captured WRONG_BACK_EDGE ({raw_ok}, t={[h['anchor_t'] for h in hits[:2]]}); MISSING erased-stroke/retraction detector in v2.1.0"
+                erased = ui_tl.get("erased_elements") or []
+                struct_ok = any(gt["token"].lower() in str(er.get("token", "")).lower() for er in erased)
+                diag = f"v2.2 erased_elements={erased}"
 
             elif qid == "B4_Q3":
                 # Mid-scroll hidden code: gamma=2.75 in focal_loss (20-24.5s)
@@ -580,7 +632,7 @@ def main() -> int:
 
     summary = {
         "schema_version": "eval_dynamic_v2_report",
-        "plugin_version": "2.1.0",
+        "plugin_version": "2.2.0",
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "overall": _agg(all_res),
         "track_a_real_davis": _agg(res_a),
@@ -590,7 +642,7 @@ def main() -> int:
     }
     OUT_REPORT_JSON.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print("\n================ EVAL_DYNAMIC_V2 SCOREBOARD (v2.1.0) ================")
+    print("\n================ EVAL_DYNAMIC_V2 SCOREBOARD (v2.2.0) ================")
     for label, key in [
         ("OVERALL (30 Qs)", "overall"),
         ("Track A — Real DAVIS-2017 Human GT (14 Qs)", "track_a_real_davis"),

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from fractions import Fraction
 import hashlib
 import io
@@ -737,6 +738,8 @@ def scan_visual_timeline(
     l_list: list[float] = []
     e_list: list[float] = []
     m8_list: list[float] = []
+    micro_ui_list: list[int] = []
+    micro_ui_boxes: list[list[float] | None] = []
     bright_list: list[float] = []
     sharp_list: list[float] = []
     tiles_raw: list[list[float]] = []
@@ -751,6 +754,36 @@ def scan_visual_timeline(
 
     prev_sig: np.ndarray | None = None
     prev_mag: np.ndarray | None = None
+    # 5-frame 480x270 RGB ring buffer (~1.9 MB RAM) for step-function micro-UI toggle detection
+    q_ring: deque[np.ndarray] = deque(maxlen=5)
+
+    def _eval_micro_ui_step(target_idx: int, q_prev2: np.ndarray | None, q_prev: np.ndarray, q_cur: np.ndarray, q_next1: np.ndarray, q_next2: np.ndarray | None) -> None:
+        """Detects compact persistent RGB step-changes (checkboxes, dropdowns, 1-line code edits)
+        strictly on quiet static screens (`g < 0.8`, `m8 < 10.0`), rejecting moving cursors & carets."""
+        if target_idx <= 0 or target_idx >= len(g_list):
+            return
+        if g_list[target_idx] >= 0.8 or m8_list[target_idx] >= 10.0:
+            return
+        d_step = np.max(np.abs(q_cur - q_prev), axis=2)
+        d_after1 = np.max(np.abs(q_next1 - q_cur), axis=2)
+        step_mask = (d_step >= 35) & (d_after1 <= 12)
+        if q_prev2 is not None:
+            step_mask &= np.max(np.abs(q_prev - q_prev2), axis=2) <= 12
+        if q_next2 is not None:
+            step_mask &= np.max(np.abs(q_next2 - q_cur), axis=2) <= 12
+        cnt = int(step_mask.sum())
+        if 55 <= cnt <= 420:
+            ys, xs = np.where(step_mask)
+            box = [
+                round(float(xs.min()) / 480.0, 3),
+                round(float(ys.min()) / 270.0, 3),
+                round(float(xs.max() + 1) / 480.0, 3),
+                round(float(ys.max() + 1) / 270.0, 3),
+            ]
+            micro_ui_list[target_idx] = cnt
+            micro_ui_boxes[target_idx] = box
+            if active_boxes[target_idx] is None:
+                active_boxes[target_idx] = box
 
     def _process_rgb(t_sec: float, rgb: np.ndarray) -> None:
         nonlocal prev_sig, prev_mag
@@ -758,6 +791,7 @@ def scan_visual_timeline(
         mag = cv2.magnitude(cv2.Sobel(sig, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sig, cv2.CV_32F, 0, 1, ksize=3))
         sharp = float(np.mean(np.abs(cv2.Laplacian(sig, cv2.CV_32F))))
         small = cv2.resize(sig, (128, 72), interpolation=cv2.INTER_AREA).astype(np.uint8)
+        q_rgb = cv2.resize(rgb, (480, 270), interpolation=cv2.INTER_AREA).astype(np.int16)
 
         t_list.append(round(float(t_sec), 2))
         bright_list.append(round(bright, 1))
@@ -765,6 +799,8 @@ def scan_visual_timeline(
         small_frames.append(small)
         dhashes_full.append(compute_dhash(small, 0.0))
         dhashes_nosub.append(compute_dhash(small, 0.22))
+        micro_ui_list.append(0)
+        micro_ui_boxes.append(None)
 
         if prev_sig is None:
             g_list.append(0.0)
@@ -800,6 +836,16 @@ def scan_visual_timeline(
                 active_boxes.append(None)
                 centroids.append(None)
                 scroll_steps.append(None)
+
+        q_ring.append(q_rgb)
+        if len(q_ring) >= 4:
+            cur_idx = len(t_list) - 3
+            qp2 = q_ring[0] if len(q_ring) == 5 else None
+            qp1 = q_ring[-4]
+            qc = q_ring[-3]
+            qn1 = q_ring[-2]
+            qn2 = q_ring[-1]
+            _eval_micro_ui_step(cur_idx, qp2, qp1, qc, qn1, qn2)
 
         prev_sig = sig
         prev_mag = mag
@@ -847,6 +893,12 @@ def scan_visual_timeline(
         finally:
             cap.release()
 
+    # Flush trailing penultimate frame in 5-frame ring buffer
+    if len(q_ring) >= 3:
+        tail_idx = len(t_list) - 2
+        qp2 = q_ring[-4] if len(q_ring) >= 4 else None
+        _eval_micro_ui_step(tail_idx, qp2, q_ring[-3], q_ring[-2], q_ring[-1], None)
+
     # Auto-detect persistent burned-in subtitle strip and downweight its tiles (only when detected)
     sub_band = _detect_subtitle_band(tiles_raw, small_frames=small_frames)
     if sub_band and len(t_list) > 1:
@@ -859,6 +911,10 @@ def scan_visual_timeline(
             l_list[i] = round(float(np.mean(np.sort(wt)[-2:])), 2)
             e_list[i] = round(float(np.mean(np.sort(we)[-2:])), 2)
             m8_list[i] = round(max_tile_mad_8x8(small_frames[i], small_frames[i - 1], mask_bottom_frac=0.22), 2)
+            mb = micro_ui_boxes[i]
+            if mb is not None and mb[1] >= 0.78:
+                micro_ui_list[i] = 0
+                micro_ui_boxes[i] = None
 
     quant_tiles = [[min(255, int(round(v))) for v in row] for row in tiles_raw]
     timeline = {
@@ -867,6 +923,7 @@ def scan_visual_timeline(
         "l": l_list,
         "e": e_list,
         "m8": m8_list,
+        "micro_ui": micro_ui_list,
         "brightness": bright_list,
         "sharpness": sharp_list,
         "tiles": quant_tiles,
@@ -917,6 +974,7 @@ def classify_visual_events(
     l: list[float] = tl["l"]
     e: list[float] = tl["e"]
     m8: list[float] = tl["m8"]
+    micro_ui: list[int] = tl.get("micro_ui") or [0] * n
     bright: list[float] = tl["brightness"]
     sub_mask = 0.22 if tl.get("subtitle_band_detected") else 0.0
 
@@ -1042,7 +1100,7 @@ def classify_visual_events(
     def _is_step_active(k: int) -> bool:
         if k in claimed or bright[k] < 10.0:
             return False
-        if g[k] >= 1.5 or l[k] >= 6.0 or e[k] >= 8.0 or m8[k] >= 12.0:
+        if g[k] >= 1.5 or l[k] >= 6.0 or e[k] >= 8.0 or m8[k] >= 12.0 or micro_ui[k] >= 55:
             return True
         # Catch slow incremental typing/drawing (e.g. 5..12 per-step m8 sustained over consecutive seconds)
         if m8[k] >= 4.5:
@@ -1109,18 +1167,20 @@ def classify_visual_events(
                 }
             )
             claimed.update(run)
-        elif cum_m8 >= 10.0 or peak_l >= 10.0 or peak_e >= 12.0 or peak_m8 >= 15.0:
-            events.append(
-                {
-                    "type": "local_change",
-                    "start": ts[st_ref],
-                    "end": ts[en_idx],
-                    "loc": bbox_to_loc_zh(bbox),
-                    "bbox": bbox,
-                    "strength": round(max(peak_l, peak_m8, cum_m8), 1),
-                    "confidence": round(min(0.92, 0.6 + min(0.32, cum_m8 / 60.0)), 3),
-                }
-            )
+        elif cum_m8 >= 10.0 or peak_l >= 10.0 or peak_e >= 12.0 or peak_m8 >= 15.0 or max(micro_ui[k] for k in run) >= 55:
+            is_micro = max(micro_ui[k] for k in run) >= 55 and cum_m8 < 10.0 and peak_m8 < 15.0
+            ev_obj: dict[str, Any] = {
+                "type": "local_change",
+                "start": ts[st_ref],
+                "end": ts[en_idx],
+                "loc": bbox_to_loc_zh(bbox),
+                "bbox": bbox,
+                "strength": round(max(peak_l, peak_m8, cum_m8, float(max(micro_ui[k] for k in run)) / 10.0), 1),
+                "confidence": round(min(0.92, 0.6 + min(0.32, cum_m8 / 60.0)), 3),
+            }
+            if is_micro:
+                ev_obj["micro_ui"] = True
+            events.append(ev_obj)
             claimed.update(run)
         i = j
 
@@ -1507,9 +1567,13 @@ def select_keyframes_by_surprise(
             elif etype == "local_change":
                 idx = _best_settled_in(ev_en, min(dur, ev_en + 2.0))
                 if idx is not None:
-                    prior[idx] += 0.08
-                    if reason_tag[idx] == "coverage":
-                        reason_tag[idx] = "local_change"
+                    if ev.get("micro_ui"):
+                        prior[idx] += 0.30
+                        reason_tag[idx] = "micro_ui_change"
+                    else:
+                        prior[idx] += 0.08
+                        if reason_tag[idx] == "coverage":
+                            reason_tag[idx] = "local_change"
             elif etype == "scroll":
                 idx = _best_settled_in(ev_en, min(dur, ev_en + 2.0))
                 if idx is not None:
@@ -1607,6 +1671,8 @@ def select_keyframes_by_surprise(
     selected_indices.append((open_idx, "opening", 1.0))
     seg_covered[seg_of[open_idx]] = True
     is_transient_arr = np.asarray([r == "transient" for r in reason_tag], dtype=bool)
+    is_micro_ui_arr = np.asarray([r == "micro_ui_change" for r in reason_tag], dtype=bool)
+    is_correction_arr = np.asarray([r == "correction" for r in reason_tag], dtype=bool)
     min_dist = np.minimum(min_dist, _tile_max_mad_batch(stack[open_idx], stack))
     # Track distance to non-transient persistent scenes separately so distinct distant popups over quiet bg aren't suppressed
     min_bg_dist = min_dist.copy()
@@ -1635,10 +1701,15 @@ def select_keyframes_by_surprise(
         valid = ~blocked
         if dedup_revisits:
             # Reject revisit / near-duplicate frames of ANY previously chosen persistent scene
-            dup_mask = (eff_dist < 5.0) | ((~is_transient_arr) & (min_hdist <= 3) & (min_dist < 6.5))
+            # (exempt confirmed persistent micro-UI toggles, and allow spoken `correction` anchors
+            # with genuine localized delta `eff_dist >= 1.2` so 1-line undone edits aren't suppressed!)
+            corr_keep = is_correction_arr & (eff_dist >= 1.2)
+            dup_mask = (~is_micro_ui_arr) & (~corr_keep) & (
+                (eff_dist < 5.0) | ((~is_transient_arr) & (min_hdist <= 3) & (min_dist < 6.5))
+            )
             valid &= ~dup_mask
         else:
-            valid &= eff_dist >= 2.0
+            valid &= is_micro_ui_arr | (is_correction_arr & (eff_dist >= 1.2)) | (eff_dist >= 2.0)
 
         if not valid.any():
             break
