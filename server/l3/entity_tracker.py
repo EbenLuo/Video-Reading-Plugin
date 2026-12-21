@@ -1,0 +1,808 @@
+"""Pillar 2 Tier-2: Open-Vocabulary Entity Detection (YOLOE) + Cross-Occlusion Object Permanence (SAM 2.1-tiny).
+
+Audit-hardened Blackwell sm_120 zero-compile design:
+- Detector: Ultralytics `YOLOE` (`yoloe-11s-seg.pt` + `mobileclip_blt.ts`, ~128 MB VRAM) via `ModelHost`.
+  Supports arbitrary open-vocabulary prompts (`"person, bicycle, wrench, red cup"`).
+- Tracker: HF `transformers` `Sam2VideoModel` (`facebook/sam2.1-hiera-tiny`, BF16, CPU state offload,
+  ~416 MB VRAM) via `ModelHost` — propagates identity-locked masks across occlusions & re-entries.
+- Outputs structured per-entity trajectories, `visible_spans`, `occlusion_events` (disappear/reappear
+  timestamps & locations), and a visual mask-overlay verification grid (`entities_overlay.jpg`).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+
+from .camera_motion import _normalize_rgb_u8
+from .clip_bundle import _load_ui_font
+from .config import apply_l3_cache_env
+from .model_host import ModelHost, get_model_host
+
+logger = logging.getLogger("video_reader.l3.entity_tracker")
+
+DEFAULT_SAM2_MODEL_ID = "facebook/sam2.1-hiera-tiny"
+DEFAULT_OPEN_VOCAB_PROMPTS = [
+    "person",
+    "hand",
+    "vehicle",
+    "bicycle",
+    "animal",
+    "ball",
+    "tool",
+    "cup",
+    "screen",
+    "robot",
+]
+
+_CWD_LOCK = threading.Lock()
+
+_ENTITY_COLORS_RGB = [
+    (255, 80, 80),
+    (70, 220, 120),
+    (80, 160, 255),
+    (255, 200, 60),
+    (220, 100, 255),
+    (60, 230, 230),
+]
+
+
+def _box_iou(a: list[float], b: list[float]) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+def _direction_label(dx: float, dy: float, thresh: float = 0.03) -> str:
+    if math.hypot(dx, dy) < thresh:
+        return "stationary"
+    ang = math.degrees(math.atan2(-dy, dx))
+    if -22.5 <= ang < 22.5:
+        return "right"
+    if 22.5 <= ang < 67.5:
+        return "up-right"
+    if 67.5 <= ang < 112.5:
+        return "up"
+    if 112.5 <= ang < 157.5:
+        return "up-left"
+    if ang >= 157.5 or ang < -157.5:
+        return "left"
+    if -157.5 <= ang < -112.5:
+        return "down-left"
+    if -112.5 <= ang < -67.5:
+        return "down"
+    return "down-right"
+
+
+def has_explicit_prompts(prompts: str | list[str] | None) -> bool:
+    """Returns True only when the caller supplied at least one non-empty prompt token."""
+    if prompts is None:
+        return False
+    if isinstance(prompts, str):
+        items = [p.strip() for p in prompts.replace(";", ",").replace("，", ",").split(",")]
+    else:
+        items = [str(p).strip() for p in prompts]
+    return any(bool(x) for x in items)
+
+
+def parse_entity_prompts(prompts: str | list[str] | None) -> list[str]:
+    """Parses comma/semicolon-separated or list prompts into clean deduplicated English/label tokens."""
+    if prompts is None:
+        return list(DEFAULT_OPEN_VOCAB_PROMPTS)
+    if isinstance(prompts, str):
+        raw_items = [p.strip() for p in prompts.replace(";", ",").replace("，", ",").split(",")]
+    else:
+        raw_items = [str(p).strip() for p in prompts]
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_items:
+        low = item.lower()
+        if item and low not in seen:
+            seen.add(low)
+            out.append(item)
+    return out or list(DEFAULT_OPEN_VOCAB_PROMPTS)
+
+
+def _load_yoloe_model() -> Any:
+    from ultralytics import YOLOE  # type: ignore[import-not-found]
+
+    paths = apply_l3_cache_env()
+    paths.weights_dir.mkdir(parents=True, exist_ok=True)
+    weights_path = paths.weights_dir / "yoloe-11s-seg.pt"
+    with _CWD_LOCK:
+        old_cwd = os.getcwd()
+        os.chdir(str(paths.weights_dir))
+        try:
+            return YOLOE(str(weights_path))
+        finally:
+            os.chdir(old_cwd)
+
+
+def detect_entities_yoloe(
+    frames_rgb: list[np.ndarray],
+    prompts: str | list[str] | None = None,
+    *,
+    anchor_indices: list[int] | None = None,
+    conf_thresh: float = 0.22,
+    max_entities: int = 5,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Runs open-vocabulary YOLOE detection on anchor frames and returns deduplicated seed boxes."""
+    t0 = time.perf_counter()
+    if not frames_rgb:
+        return [], {"backend": "none", "elapsed_sec": 0.0}
+
+    norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
+    prompt_list = parse_entity_prompts(prompts)
+    n_frames = len(norm_frames)
+    if anchor_indices is None:
+        # Probe frame 0 first (+ 1/3 and 2/3 if long enough, preferring frame 0 seeds for SAM2 propagation)
+        cand_idxs = [0]
+        if n_frames >= 9:
+            cand_idxs.append(n_frames // 3)
+        if n_frames >= 15:
+            cand_idxs.append((2 * n_frames) // 3)
+        anchor_idxs = sorted(set(cand_idxs))
+    else:
+        anchor_idxs = sorted({max(0, min(n_frames - 1, int(i))) for i in anchor_indices})
+
+    raw_dets: list[dict[str, Any]] = []
+    vram_report: dict[str, Any] = {}
+    try:
+        import torch
+
+        dev_str = 0 if (use_gpu and torch.cuda.is_available()) else "cpu"
+        on_gpu = dev_str == 0
+        mh = host or get_model_host()
+        paths = apply_l3_cache_env()
+        paths.weights_dir.mkdir(parents=True, exist_ok=True)
+
+        with mh.stage(
+            "p2_yoloe_detect",
+            "yoloe-11s-seg.pt",
+            _load_yoloe_model,
+            on_gpu=on_gpu,
+            unload_after=True,
+        ) as (model, rep):
+            pe = preds = r0 = boxes = None
+            try:
+                # Scope process-global os.chdir strictly to MobileCLIP text-embedding lookup
+                with _CWD_LOCK:
+                    old_cwd = os.getcwd()
+                    os.chdir(str(paths.weights_dir))
+                    try:
+                        pe = model.get_text_pe(prompt_list)
+                        model.set_classes(prompt_list, pe)
+                    finally:
+                        os.chdir(old_cwd)
+
+                for fi in anchor_idxs:
+                    rgb = norm_frames[fi]
+                    h, w = rgb.shape[:2]
+                    # Ultralytics expects BGR numpy arrays
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    preds = model.predict(bgr, device=dev_str, conf=float(conf_thresh), verbose=False)
+                    if not preds:
+                        continue
+                    r0 = preds[0]
+                    boxes = getattr(r0, "boxes", None)
+                    if boxes is None or len(boxes) == 0:
+                        del preds, r0, boxes
+                        preds = r0 = boxes = None
+                        continue
+                    xyxy_all = boxes.xyxy.detach().float().cpu().numpy()
+                    confs = boxes.conf.detach().float().cpu().numpy()
+                    clss = boxes.cls.detach().int().cpu().numpy()
+                    del preds, r0, boxes
+                    preds = r0 = boxes = None
+                    for bi in range(len(xyxy_all)):
+                        x0, y0, x1, y1 = [float(v) for v in xyxy_all[bi]]
+                        x0 = max(0.0, min(float(w - 1), x0))
+                        y0 = max(0.0, min(float(h - 1), y0))
+                        x1 = max(x0 + 2.0, min(float(w), x1))
+                        y1 = max(y0 + 2.0, min(float(h), y1))
+                        area_norm = ((x1 - x0) * (y1 - y0)) / max(1.0, float(w * h))
+                        if area_norm < 0.002:
+                            continue
+                        cid = int(clss[bi])
+                        lbl = prompt_list[cid] if 0 <= cid < len(prompt_list) else f"obj_{cid}"
+                        raw_dets.append(
+                            {
+                                "seed_frame_idx": int(fi),
+                                "label": lbl,
+                                "conf": round(float(confs[bi]), 4),
+                                "bbox_px": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+                                "bbox_norm": [
+                                    round(x0 / w, 4),
+                                    round(y0 / h, 4),
+                                    round(x1 / w, 4),
+                                    round(y1 / h, 4),
+                                ],
+                                "area_norm": round(area_norm, 4),
+                            }
+                        )
+                rep.extra.update({"prompts": prompt_list, "anchors": anchor_idxs, "raw_detections": len(raw_dets)})
+            finally:
+                # Release GPU prompt embeddings and mask tensors BEFORE ModelHost.stage exits
+                inner = getattr(model, "model", None)
+                if inner is not None and hasattr(inner, "pe"):
+                    try:
+                        inner.pe = None
+                    except Exception:
+                        pass
+                del pe, preds, r0, boxes, model
+        vram_report = rep.to_dict()
+    except Exception as exc:
+        logger.warning("YOLOE open-vocab detection unavailable (%s); returning empty seeds", exc)
+        return [], {
+            "backend": "yoloe_unavailable",
+            "prompts": prompt_list,
+            "detections": 0,
+            "error": str(exc),
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+            "vram_telemetry": {},
+        }
+
+    # Prefer earliest anchor frame (so SAM2 tracks across the full clip) and deduplicate overlapping detections
+    raw_dets.sort(key=lambda d: (d["seed_frame_idx"], -(d["conf"] * math.sqrt(max(0.01, d["area_norm"])))))
+    selected: list[dict[str, Any]] = []
+    for det in raw_dets:
+        # Skip duplicate same-label boxes heavily overlapping an already-selected seed
+        dup = False
+        for s in selected:
+            if s["label"] == det["label"] and _box_iou(s["bbox_norm"], det["bbox_norm"]) >= 0.45:
+                dup = True
+                break
+            if s["seed_frame_idx"] == det["seed_frame_idx"] and _box_iou(s["bbox_norm"], det["bbox_norm"]) >= 0.65:
+                dup = True
+                break
+        if not dup:
+            selected.append(det)
+        if len(selected) >= max_entities:
+            break
+
+    return selected, {
+        "backend": "yoloe_11s_seg",
+        "prompts": prompt_list,
+        "detections": len(selected),
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "vram_telemetry": vram_report,
+    }
+
+
+def _load_sam2_video_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str = "cuda") -> dict[str, Any]:
+    import torch
+    from transformers import Sam2VideoModel, Sam2VideoProcessor
+
+    paths = apply_l3_cache_env()
+    cache_dir = str(paths.hf_cache / "hub")
+    dtype = (
+        torch.bfloat16
+        if (device == "cuda" and torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        else (torch.float16 if (device == "cuda" and torch.cuda.is_available()) else torch.float32)
+    )
+    try:
+        proc = Sam2VideoProcessor.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
+        model = Sam2VideoModel.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True, dtype=dtype).to(device).eval()
+    except Exception:
+        proc = Sam2VideoProcessor.from_pretrained(model_id, cache_dir=cache_dir)
+        model = Sam2VideoModel.from_pretrained(model_id, cache_dir=cache_dir, dtype=dtype).to(device).eval()
+    return {"model": model, "processor": proc, "dtype": dtype, "device": device}
+
+
+def _render_entities_overlay(
+    frames_rgb: list[np.ndarray],
+    timestamps: list[float],
+    masks_by_frame: dict[int, dict[int, np.ndarray]],
+    id_to_label: dict[int, str],
+    out_path: Path,
+    *,
+    max_tiles: int = 6,
+) -> Path:
+    """Renders a 2x3 / 1xN keyframe contact sheet overlaid with identity-locked entity masks & labels."""
+    n = len(frames_rgb)
+    tile_idxs = (
+        np.linspace(0, n - 1, min(n, max_tiles)).round().astype(int).tolist()
+        if n > 0
+        else []
+    )
+    tile_w = 384
+    h0, w0 = frames_rgb[0].shape[:2]
+    tile_h = max(120, int(round(tile_w * h0 / float(max(1, w0)))))
+    cols = min(3, max(1, len(tile_idxs)))
+    rows = (len(tile_idxs) + cols - 1) // cols
+    pad = 6
+    canvas = np.full((rows * tile_h + (rows + 1) * pad, cols * tile_w + (cols + 1) * pad, 3), 20, dtype=np.uint8)
+
+    font_lbl = _load_ui_font(13)
+    font_ts = _load_ui_font(14)
+
+    for k, fi in enumerate(tile_idxs):
+        frame = frames_rgb[fi].copy()
+        fh, fw = frame.shape[:2]
+        f_masks = masks_by_frame.get(fi) or {}
+        labels_to_draw: list[tuple[int, int, str, tuple[int, int, int]]] = []
+        for oid, m_bool in sorted(f_masks.items()):
+            if m_bool is None or not m_bool.any():
+                continue
+            col = _ENTITY_COLORS_RGB[(oid - 1) % len(_ENTITY_COLORS_RGB)]
+            if m_bool.shape != (fh, fw):
+                m_bool = cv2.resize(m_bool.astype(np.uint8), (fw, fh), interpolation=cv2.INTER_NEAREST).astype(bool)
+            overlay_pix = (frame[m_bool].astype(np.float32) * 0.55 + np.array(col, dtype=np.float32) * 0.45).astype(np.uint8)
+            frame[m_bool] = overlay_pix
+            ys, xs = np.where(m_bool)
+            x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+            cv2.rectangle(frame, (x0, y0), (x1, y1), col, 2)
+            tag = f"#{oid} {id_to_label.get(oid, 'obj')}"
+            labels_to_draw.append((x0, y0, tag, col))
+
+        # Render CJK-safe labels via PIL before resizing tile
+        pil_f = Image.fromarray(frame)
+        draw = ImageDraw.Draw(pil_f)
+        for x0, y0, tag, col in labels_to_draw:
+            tb = draw.textbbox((0, 0), tag, font=font_lbl)
+            tw, th = max(12, tb[2] - tb[0]), max(14, tb[3] - tb[1])
+            ty = max(0, y0 - th - 4)
+            draw.rectangle([x0, ty, min(fw - 1, x0 + tw + 8), min(fh - 1, ty + th + 4)], fill=(0, 0, 0))
+            draw.text((x0 + 4, ty + 1), tag, fill=col, font=font_lbl)
+
+        ts_tag = f"f{fi:02d} [{timestamps[fi]:.2f}s]"
+        ts_b = draw.textbbox((0, 0), ts_tag, font=font_ts)
+        draw.rectangle([4, 4, min(fw - 1, 14 + (ts_b[2] - ts_b[0])), min(fh - 1, 10 + (ts_b[3] - ts_b[1]))], fill=(0, 0, 0))
+        draw.text((8, 6), ts_tag, fill=(255, 235, 130), font=font_ts)
+
+        tile = cv2.resize(np.asarray(pil_f), (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+        r, c = divmod(k, cols)
+        y = pad + r * (tile_h + pad)
+        x = pad + c * (tile_w + pad)
+        canvas[y : y + tile_h, x : x + tile_w] = tile
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.ascontiguousarray(canvas)).save(out_path, format="JPEG", quality=90)
+    return out_path
+
+
+@dataclass
+class TrackedEntitySummary:
+    obj_id: int
+    label: str
+    seed_frame_idx: int
+    seed_conf: float
+    visible_frames: int
+    total_frames: int
+    visible_ratio: float
+    visible_spans: list[list[float]]
+    occlusion_events: list[dict[str, Any]]
+    start_bbox_norm: list[float] | None
+    end_bbox_norm: list[float] | None
+    centroid_disp_norm: list[float]
+    direction: str
+    mean_area_pct: float
+    seed_bbox_norm: list[float] | None = None
+    first_visible_frame_idx: int = 0
+    trajectory_samples: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "obj_id": self.obj_id,
+            "label": self.label,
+            "seed_frame_idx": self.seed_frame_idx,
+            "first_visible_frame_idx": self.first_visible_frame_idx,
+            "seed_conf": round(self.seed_conf, 4),
+            "visible_frames": self.visible_frames,
+            "total_frames": self.total_frames,
+            "visible_ratio": round(self.visible_ratio, 3),
+            "visible_spans": self.visible_spans,
+            "occlusion_events": self.occlusion_events,
+            "seed_bbox_norm": self.seed_bbox_norm,
+            "start_bbox_norm": self.start_bbox_norm,
+            "end_bbox_norm": self.end_bbox_norm,
+            "centroid_disp_norm": [round(x, 4) for x in self.centroid_disp_norm],
+            "direction": self.direction,
+            "mean_area_pct": round(self.mean_area_pct, 2),
+            "trajectory_samples": self.trajectory_samples,
+        }
+
+
+def propagate_entities_sam2(
+    frames_rgb: list[np.ndarray],
+    timestamps: list[float],
+    seeds: list[dict[str, Any]],
+    *,
+    model_id: str = DEFAULT_SAM2_MODEL_ID,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+    overlay_path: str | Path | None = None,
+    return_masks: bool = False,
+) -> dict[str, Any]:
+    """Propagates seed boxes through a video clip using HF `Sam2VideoModel` (CPU state offload, BF16).
+
+    Computes cross-occlusion `visible_spans`, `occlusion_events` (re-emergence with identical `obj_id`),
+    per-entity kinematics, and optional `entities_overlay.jpg` + raw boolean masks (for DAVIS J&F eval).
+    """
+    if len(frames_rgb) != len(timestamps):
+        raise ValueError(f"frames_rgb length ({len(frames_rgb)}) != timestamps length ({len(timestamps)})")
+    t0 = time.perf_counter()
+    t_len = len(frames_rgb)
+    if t_len == 0 or not seeds:
+        return {
+            "backend": "none",
+            "entity_count": 0,
+            "entities": [],
+            "total_occlusion_reentries": 0,
+            "overlay_path": None,
+            "elapsed_sec": 0.0,
+            "vram_telemetry": {},
+        }
+
+    norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
+    h, w = norm_frames[0].shape[:2]
+    id_to_seed: dict[int, dict[str, Any]] = {}
+    id_to_label: dict[int, str] = {}
+    used_ids: set[int] = set()
+    for idx, s in enumerate(seeds, start=1):
+        raw_oid = s.get("obj_id")
+        if raw_oid is not None and int(raw_oid) not in used_ids:
+            oid = int(raw_oid)
+        else:
+            oid = idx
+            while oid in used_ids:
+                oid += 1
+        used_ids.add(oid)
+        id_to_seed[oid] = s
+        id_to_label[oid] = str(s.get("label", f"obj_{oid}"))
+
+    masks_by_frame: dict[int, dict[int, np.ndarray]] = {fi: {} for fi in range(t_len)}
+    backend = "cpu_bbox_fallback"
+    vram_report: dict[str, Any] = {}
+
+    if use_gpu:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                mh = host or get_model_host()
+                pil_frames = [Image.fromarray(f) for f in norm_frames]
+                with mh.stage(
+                    "p2_sam2_video_propagate",
+                    model_id,
+                    lambda: _load_sam2_video_bundle(model_id, device="cuda"),
+                    on_gpu=True,
+                    unload_after=True,
+                ) as (bundle, rep):
+                    model = bundle["model"]
+                    proc = bundle["processor"]
+                    dtype = bundle["dtype"]
+                    session = out = pm = None
+                    try:
+                        with torch.inference_mode():
+                            session = proc.init_video_session(
+                                video=pil_frames,
+                                inference_device="cuda",
+                                processing_device="cpu",
+                                video_storage_device="cpu",
+                                inference_state_device="cpu",
+                                max_vision_features_cache_size=1,
+                                dtype=dtype,
+                            )
+                            # Group seeds by frame index and register all prompts
+                            by_fi: dict[int, list[tuple[int, list[float]]]] = {}
+                            seed_fi_by_oid: dict[int, int] = {}
+                            for oid, s in id_to_seed.items():
+                                fi = max(0, min(t_len - 1, int(s.get("seed_frame_idx", 0))))
+                                bx = s.get("bbox_px")
+                                if bx is None and s.get("bbox_norm") is not None:
+                                    bn = s["bbox_norm"]
+                                    bx = [bn[0] * w, bn[1] * h, bn[2] * w, bn[3] * h]
+                                if bx is not None:
+                                    by_fi.setdefault(fi, []).append((oid, [float(v) for v in bx]))
+                                    seed_fi_by_oid[oid] = fi
+
+                            for fi, pairs in sorted(by_fi.items()):
+                                for oid, bx in pairs:
+                                    proc.add_inputs_to_inference_session(
+                                        inference_session=session,
+                                        frame_idx=fi,
+                                        obj_ids=oid,
+                                        input_boxes=[[bx]],
+                                    )
+                                _ = model(inference_session=session, frame_idx=fi)
+
+                            # Forward propagation from earliest seed frame + reverse propagation from latest seed frame
+                            # so late-seeded objects (e.g. frame n//3 when obj #1 was at frame 0) also get full history!
+                            earliest_fi = min(by_fi.keys()) if by_fi else 0
+                            latest_fi = max(by_fi.keys()) if by_fi else 0
+                            ordered_oids = list(session.obj_ids)
+                            for out in model.propagate_in_video_iterator(session, start_frame_idx=earliest_fi):
+                                fi = int(out.frame_idx)
+                                pm = proc.post_process_masks(
+                                    [out.pred_masks],
+                                    original_sizes=[[h, w]],
+                                    binarize=True,
+                                )[0]  # (num_obj, 1, H, W)
+                                pm_np = pm.detach().cpu().numpy()
+                                for oi, oid in enumerate(ordered_oids):
+                                    if oi < pm_np.shape[0]:
+                                        m = pm_np[oi]
+                                        if m.ndim == 3:
+                                            m = m[0]
+                                        oid_i = int(oid)
+                                        if fi >= seed_fi_by_oid.get(oid_i, 0):
+                                            masks_by_frame[fi][oid_i] = m.astype(bool)
+
+                            if latest_fi > 0:
+                                for out in model.propagate_in_video_iterator(
+                                    session, start_frame_idx=latest_fi, reverse=True
+                                ):
+                                    fi = int(out.frame_idx)
+                                    pm = proc.post_process_masks(
+                                        [out.pred_masks],
+                                        original_sizes=[[h, w]],
+                                        binarize=True,
+                                    )[0]
+                                    pm_np = pm.detach().cpu().numpy()
+                                    for oi, oid in enumerate(ordered_oids):
+                                        if oi < pm_np.shape[0]:
+                                            oid_i = int(oid)
+                                            if fi < seed_fi_by_oid.get(oid_i, 0) or oid_i not in masks_by_frame[fi]:
+                                                m = pm_np[oi]
+                                                if m.ndim == 3:
+                                                    m = m[0]
+                                                masks_by_frame[fi][oid_i] = m.astype(bool)
+                        rep.extra.update({"frames": t_len, "entities": len(id_to_seed), "resolution": [w, h]})
+                    finally:
+                        if session is not None and hasattr(session, "reset_inference_session"):
+                            try:
+                                session.reset_inference_session()
+                            except Exception:
+                                pass
+                        del session, out, pm, model, proc, bundle
+                backend = "sam2.1_hiera_tiny_bf16"
+                vram_report = rep.to_dict()
+        except Exception as exc:
+            logger.debug("SAM 2.1 GPU unavailable (%s); falling back to CPU template tracking", exc)
+            masks_by_frame = {fi: {} for fi in range(t_len)}
+
+    # Lightweight CPU fallback when CUDA/SAM2 isn't available: template-matching bbox propagation
+    if backend == "cpu_bbox_fallback":
+        grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in norm_frames]
+        for oid, s in id_to_seed.items():
+            fi0 = max(0, min(t_len - 1, int(s.get("seed_frame_idx", 0))))
+            bx = s.get("bbox_px")
+            if bx is None and s.get("bbox_norm") is not None:
+                bn = s["bbox_norm"]
+                bx = [bn[0] * w, bn[1] * h, bn[2] * w, bn[3] * h]
+            if bx is None:
+                continue
+            x0, y0, x1, y1 = [int(round(v)) for v in bx]
+            x0, y0 = max(0, min(w - 4, x0)), max(0, min(h - 4, y0))
+            x1, y1 = max(x0 + 4, min(w, x1)), max(y0 + 4, min(h, y1))
+            tpl = grays[fi0][y0:y1, x0:x1]
+            bw, bh = x1 - x0, y1 - y0
+            for fi in range(t_len):
+                m = np.zeros((h, w), dtype=bool)
+                if fi == fi0 or tpl.size == 0 or bw >= w or bh >= h:
+                    m[y0:y1, x0:x1] = True
+                else:
+                    res_m = cv2.matchTemplate(grays[fi], tpl, cv2.TM_CCOEFF_NORMED)
+                    _, max_v, _, max_loc = cv2.minMaxLoc(res_m)
+                    if max_v >= 0.65:
+                        mx, my = max_loc
+                        cand_patch = grays[fi][my : my + bh, mx : mx + bw]
+                        if float(cand_patch.std()) >= 0.35 * max(1.0, float(tpl.std())):
+                            m[my : my + bh, mx : mx + bw] = True
+                masks_by_frame[fi][oid] = m
+
+    # Summarize per-entity visibility spans, occlusion/re-entry events, and trajectories
+    min_vis_pixels = max(16, int(0.0005 * h * w))
+    summaries: list[TrackedEntitySummary] = []
+    total_reentries = 0
+
+    for oid, s in sorted(id_to_seed.items()):
+        vis_flags: list[bool] = []
+        centroids: list[tuple[float, float] | None] = []
+        bboxes_norm: list[list[float] | None] = []
+        areas_pct: list[float] = []
+
+        for fi in range(t_len):
+            m = masks_by_frame[fi].get(oid)
+            if m is not None and int(m.sum()) >= min_vis_pixels:
+                ys, xs = np.where(m)
+                cx = float(xs.mean()) / w
+                cy = float(ys.mean()) / h
+                bn = [
+                    round(float(xs.min()) / w, 4),
+                    round(float(ys.min()) / h, 4),
+                    round(float(xs.max() + 1) / w, 4),
+                    round(float(ys.max() + 1) / h, 4),
+                ]
+                vis_flags.append(True)
+                centroids.append((cx, cy))
+                bboxes_norm.append(bn)
+                areas_pct.append(100.0 * float(m.sum()) / float(h * w))
+            else:
+                vis_flags.append(False)
+                centroids.append(None)
+                bboxes_norm.append(None)
+                areas_pct.append(0.0)
+
+        # Build contiguous visible spans + occlusion/re-entry events
+        visible_spans: list[list[float]] = []
+        occlusion_events: list[dict[str, Any]] = []
+        span_start: int | None = None
+        last_vis_idx: int | None = None
+
+        for fi, v in enumerate(vis_flags):
+            if v:
+                if span_start is None:
+                    # Require >= 2 consecutive invisible frames (fi - last_vis_idx >= 3) to ignore 1-frame flicker
+                    if last_vis_idx is not None and (fi - last_vis_idx) >= 3:
+                        total_reentries += 1
+                        occlusion_events.append(
+                            {
+                                "disappeared_t": round(float(timestamps[last_vis_idx]), 3),
+                                "reappeared_t": round(float(timestamps[fi]), 3),
+                                "occluded_duration_sec": round(float(timestamps[fi] - timestamps[last_vis_idx]), 3),
+                                "disappeared_pos": [round(centroids[last_vis_idx][0], 3), round(centroids[last_vis_idx][1], 3)]
+                                if centroids[last_vis_idx]
+                                else None,
+                                "reappeared_pos": [round(centroids[fi][0], 3), round(centroids[fi][1], 3)]
+                                if centroids[fi]
+                                else None,
+                            }
+                        )
+                    span_start = fi
+                last_vis_idx = fi
+            else:
+                if span_start is not None:
+                    visible_spans.append([round(float(timestamps[span_start]), 3), round(float(timestamps[fi - 1]), 3)])
+                    span_start = None
+        if span_start is not None:
+            visible_spans.append([round(float(timestamps[span_start]), 3), round(float(timestamps[t_len - 1]), 3)])
+
+        vis_idxs = [fi for fi, v in enumerate(vis_flags) if v]
+        seed_fi = max(0, min(t_len - 1, int(s.get("seed_frame_idx", 0))))
+        if vis_idxs:
+            f_first, f_last = vis_idxs[0], vis_idxs[-1]
+            c0 = centroids[f_first]
+            c1 = centroids[f_last]
+            dx = (c1[0] - c0[0]) if (c0 and c1) else 0.0
+            dy = (c1[1] - c0[1]) if (c0 and c1) else 0.0
+            start_b = bboxes_norm[f_first]
+            end_b = bboxes_norm[f_last]
+            mean_area = float(np.mean([areas_pct[i] for i in vis_idxs]))
+        else:
+            f_first = seed_fi
+            dx = dy = 0.0
+            start_b = end_b = None
+            mean_area = 0.0
+
+        seed_b = bboxes_norm[seed_fi]
+        if seed_b is None:
+            if s.get("bbox_norm") is not None:
+                seed_b = [round(float(v), 4) for v in s["bbox_norm"]]
+            elif s.get("bbox_px") is not None:
+                bx_p = s["bbox_px"]
+                seed_b = [
+                    round(float(bx_p[0]) / w, 4),
+                    round(float(bx_p[1]) / h, 4),
+                    round(float(bx_p[2]) / w, 4),
+                    round(float(bx_p[3]) / h, 4),
+                ]
+            else:
+                seed_b = start_b
+
+        # Compact trajectory samples (up to 8 evenly spaced points)
+        traj_samples: list[dict[str, Any]] = []
+        if vis_idxs:
+            step_s = max(1, len(vis_idxs) // 8)
+            for fi in vis_idxs[::step_s][:8]:
+                c = centroids[fi]
+                traj_samples.append(
+                    {
+                        "t": round(float(timestamps[fi]), 3),
+                        "pos": [round(c[0], 3), round(c[1], 3)] if c else None,
+                        "area_pct": round(areas_pct[fi], 2),
+                    }
+                )
+
+        summaries.append(
+            TrackedEntitySummary(
+                obj_id=oid,
+                label=id_to_label[oid],
+                seed_frame_idx=seed_fi,
+                first_visible_frame_idx=int(f_first),
+                seed_conf=float(s.get("conf", 1.0)),
+                visible_frames=len(vis_idxs),
+                total_frames=t_len,
+                visible_ratio=len(vis_idxs) / float(max(1, t_len)),
+                visible_spans=visible_spans,
+                occlusion_events=occlusion_events,
+                seed_bbox_norm=seed_b,
+                start_bbox_norm=start_b,
+                end_bbox_norm=end_b,
+                centroid_disp_norm=[dx, dy],
+                direction=_direction_label(dx, dy),
+                mean_area_pct=mean_area,
+                trajectory_samples=traj_samples,
+            )
+        )
+
+    saved_overlay: str | None = None
+    if overlay_path is not None and summaries:
+        saved_overlay = str(
+            _render_entities_overlay(norm_frames, timestamps, masks_by_frame, id_to_label, Path(overlay_path)).resolve()
+        )
+
+    out_dict: dict[str, Any] = {
+        "backend": backend,
+        "entity_count": len(summaries),
+        "entities": [s.to_dict() for s in summaries],
+        "total_occlusion_reentries": total_reentries,
+        "overlay_path": saved_overlay,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "vram_telemetry": vram_report,
+    }
+    if return_masks:
+        out_dict["masks_by_frame"] = masks_by_frame
+    return out_dict
+
+
+def track_entities_open_vocab(
+    frames_rgb: list[np.ndarray],
+    timestamps: list[float],
+    prompts: str | list[str] | None = None,
+    *,
+    conf_thresh: float = 0.22,
+    max_entities: int = 5,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+    overlay_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """End-to-end Pillar 2 pipeline: YOLOE open-vocab detection -> unload -> SAM 2.1 video propagation."""
+    mh = host or get_model_host()
+    seeds, det_meta = detect_entities_yoloe(
+        frames_rgb,
+        prompts=prompts,
+        conf_thresh=conf_thresh,
+        max_entities=max_entities,
+        use_gpu=use_gpu,
+        host=mh,
+    )
+    if not seeds:
+        return {
+            "backend": "yoloe_no_detections",
+            "entity_count": 0,
+            "entities": [],
+            "total_occlusion_reentries": 0,
+            "overlay_path": None,
+            "detection_meta": det_meta,
+        }
+    prop = propagate_entities_sam2(
+        frames_rgb,
+        timestamps,
+        seeds,
+        use_gpu=use_gpu,
+        host=mh,
+        overlay_path=overlay_path,
+    )
+    prop["detection_meta"] = det_meta
+    return prop

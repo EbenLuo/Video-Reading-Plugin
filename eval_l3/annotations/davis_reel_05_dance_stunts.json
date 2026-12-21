@@ -1,0 +1,137 @@
+{
+  "video_id": "davis_reel_05_dance_stunts",
+  "review_status": "ai-draft",
+  "visual_queries": [
+    {
+      "id": "davis_reel_05_dance_stunts_VQ01",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "dance-jump",
+      "query": "dancer leaping high into the air",
+      "gold_windows": [
+        [
+          0.0,
+          2.5
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ02",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "dance-twirl",
+      "query": "穿着长裙的舞者在街头旋转跳舞",
+      "gold_windows": [
+        [
+          2.5,
+          6.25
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ03",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "lindy-hop",
+      "query": "couple dancing swing dance together",
+      "gold_windows": [
+        [
+          6.25,
+          9.292
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ04",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "breakdance-flare",
+      "query": "街头舞者做单手托马斯全旋动作",
+      "gold_windows": [
+        [
+          9.292,
+          12.25
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ05",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "rollerblade",
+      "query": "person skating on rollerblades along the pavement",
+      "gold_windows": [
+        [
+          12.25,
+          13.708
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ06",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "longboard",
+      "query": "踩着长板滑板下坡滑行",
+      "gold_windows": [
+        [
+          13.708,
+          15.875
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ07",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "stunt",
+      "query": "person performing an acrobatic flip stunt",
+      "gold_windows": [
+        [
+          15.875,
+          18.833
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ08",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "upside-down",
+      "query": "头朝下倒立表演杂技动作的人",
+      "gold_windows": [
+        [
+          18.833,
+          21.542
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ09",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "paragliding-launch",
+      "query": "paraglider running off a mountain slope to launch",
+      "gold_windows": [
+        [
+          21.542,
+          24.875
+        ]
+      ],
+      "review_status": "ai-draft"
+    },
+    {
+      "id": "davis_reel_05_dance_stunts_VQ10",
+      "video_id": "davis_reel_05_dance_stunts",
+      "seq": "kite-surf",
+      "query": "风筝冲浪者在海面上乘风滑行",
+      "gold_windows": [
+        [
+          24.875,
+          26.958
+        ]
+      ],
+      "review_status": "ai-draft"
+    }
+  ],
+  "blind_questions": []
+}

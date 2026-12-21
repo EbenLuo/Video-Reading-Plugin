@@ -1,11 +1,19 @@
 <#
 .SYNOPSIS
     Installs Video-Reading-Plugin globally into Antigravity (~/.gemini/config/plugins/video-reading-plugin).
+    Supports Plan-1 Dual-Environment Architecture:
+      - Default: lightweight CPU-only Python 3.13 MCP server (zero GPU dependencies, fast startup).
+      - Optional (-EnableL3 / -L3Python): registers an isolated Python 3.12 + PyTorch CUDA 13.0 L3 GPU Worker
+        in ~/.gemini/antigravity/plugin_data/video-reading-plugin/l3_config.json for on-demand dynamic vision.
 #>
 param(
     [switch]$SkipPip,
     [string]$PythonExe = "",
-    [string]$TargetDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\video-reading-plugin")
+    [string]$TargetDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\video-reading-plugin"),
+    [switch]$EnableL3,
+    [switch]$SkipL3Pip,
+    [string]$L3Python = "",
+    [string]$DataDir = (Join-Path $env:USERPROFILE ".gemini\antigravity\plugin_data\video-reading-plugin")
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,11 +23,11 @@ function Resolve-PluginPython {
     param([string]$Preferred)
     $candidates = @()
     if ($Preferred) { $candidates += $Preferred }
-    # Scan standard Windows user Python installs (newest minor version first)
+    # Scan standard Windows user Python installs (newest minor version numerically first, e.g. Python313 > Python312 > Python39)
     $localPyRoot = Join-Path $env:LOCALAPPDATA "Programs\Python"
     if (Test-Path $localPyRoot) {
         Get-ChildItem -Path $localPyRoot -Directory -Filter "Python3*" -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
+            Sort-Object { if ($_.Name -match '^Python3(\d+)$') { [int]$Matches[1] } else { 0 } } -Descending |
             ForEach-Object {
                 $exe = Join-Path $_.FullName "python.exe"
                 if (Test-Path $exe) { $candidates += $exe }
@@ -40,16 +48,57 @@ function Resolve-PluginPython {
     return "python"
 }
 
+function Test-IsVenvOrL3Ready {
+    param([string]$PyPath)
+    if (-not (Test-Path $PyPath)) { return $false }
+    $scriptsDir = Split-Path -Parent $PyPath
+    $envRoot = Split-Path -Parent $scriptsDir
+    if (Test-Path (Join-Path $envRoot "pyvenv.cfg")) {
+        return $true
+    }
+    try {
+        & $PyPath -c "import torch, av, transformers" 2>$null
+        if ($LASTEXITCODE -eq 0) { return $true }
+    } catch {}
+    return $false
+}
+
+function Resolve-L3WorkerPython {
+    param([string]$Preferred, [string]$RepoRoot, [string]$InstallTargetDir)
+    if ($Preferred) {
+        if (-not (Test-Path $Preferred)) {
+            throw "Specified -L3Python does not exist: $Preferred"
+        }
+        return (Resolve-Path $Preferred).Path
+    }
+    $installedVenv = Join-Path $InstallTargetDir ".venv-l3\Scripts\python.exe"
+    if (Test-Path $installedVenv) {
+        return (Resolve-Path $installedVenv).Path
+    }
+    $repoVenv = Join-Path $RepoRoot ".venv-l3\Scripts\python.exe"
+    if (Test-Path $repoVenv) {
+        return (Resolve-Path $repoVenv).Path
+    }
+    $py312 = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+    if (Test-Path $py312) {
+        return $py312
+    }
+    return ""
+}
+
 $ResolvedPython = Resolve-PluginPython -Preferred $PythonExe
 
-Write-Host "==> Video-Reading-Plugin Global Installer" -ForegroundColor Cyan
-Write-Host "    Source : $SourceRoot"
-Write-Host "    Target : $TargetDir"
-Write-Host "    Python : $ResolvedPython"
+Write-Host "==> Video-Reading-Plugin Global Installer (v2.1.0 Dual-Env Ready)" -ForegroundColor Cyan
+Write-Host "    Source     : $SourceRoot"
+Write-Host "    Target     : $TargetDir"
+Write-Host "    Host Python: $ResolvedPython"
 
 if (-not $SkipPip) {
-    Write-Host "==> Installing Python dependencies..." -ForegroundColor Yellow
+    Write-Host "==> Installing lightweight host Python dependencies (CPU-only)..." -ForegroundColor Yellow
     & $ResolvedPython -m pip install -r (Join-Path $SourceRoot "requirements.txt")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install host Python dependencies (pip exit code $LASTEXITCODE)."
+    }
 }
 
 if (Test-Path $TargetDir) {
@@ -64,6 +113,7 @@ $ItemsToCopy = @(
     "README.md",
     "LICENSE",
     "requirements.txt",
+    "requirements-l3.txt",
     "assets",
     "server",
     "rules",
@@ -93,9 +143,69 @@ if ((Test-Path $InstalledMcpConfig) -and ($ResolvedPython -ne "python")) {
     }
 }
 
-# Clean any __pycache__ folders inside target
-Get-ChildItem -Path $TargetDir -Include "__pycache__" -Recurse -Directory -ErrorAction SilentlyContinue |
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+# Optional Plan-1 Dual-Env L3 GPU Worker Setup (Python 3.12 + PyTorch CUDA 13.0, strictly decoupled from host!)
+if ($EnableL3 -or $L3Python) {
+    Write-Host "==> Configuring optional L3 GPU Worker (Python 3.12 decoupled worker)..." -ForegroundColor Cyan
+    $ResolvedL3 = Resolve-L3WorkerPython -Preferred $L3Python -RepoRoot $SourceRoot -InstallTargetDir $TargetDir
+    if (-not $ResolvedL3) {
+        Write-Warning "Python 3.12 / .venv-l3 not found. Install Python 3.12 and pass -L3Python <path-to-.venv-l3\Scripts\python.exe>."
+    } else {
+        $isL3Ready = Test-IsVenvOrL3Ready -PyPath $ResolvedL3
+        $shouldRegister = $true
+        if ($EnableL3 -and (-not $isL3Ready)) {
+            if ($SkipL3Pip) {
+                if (-not $L3Python) {
+                    Write-Warning "Found bare Python ($ResolvedL3) without L3 packages and -SkipL3Pip was set; skipping l3_config.json registration."
+                    $shouldRegister = $false
+                }
+            } else {
+                $venvDir = Join-Path $TargetDir ".venv-l3"
+                $venvPy = Join-Path $venvDir "Scripts\python.exe"
+                if (-not (Test-Path $venvPy)) {
+                    Write-Host "    Creating isolated Python 3.12 venv at $venvDir..." -ForegroundColor Yellow
+                    & $ResolvedL3 -m venv $venvDir
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Failed to create L3 virtual environment at $venvDir (exit code $LASTEXITCODE)."
+                    }
+                }
+                $ResolvedL3 = $venvPy
+                Write-Host "    Installing PyTorch cu130 + L3 dependencies into $venvDir..." -ForegroundColor Yellow
+                & $ResolvedL3 -m pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 torchvision==0.29.1+cu130
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to install PyTorch CUDA 13.0 into $venvDir (exit code $LASTEXITCODE)."
+                }
+                & $ResolvedL3 -m pip install -r (Join-Path $SourceRoot "requirements-l3.txt")
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to install requirements-l3.txt into $venvDir (exit code $LASTEXITCODE)."
+                }
+            }
+        }
+
+        if ($shouldRegister) {
+            New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+            $l3CfgPath = Join-Path $DataDir "l3_config.json"
+            $l3Obj = [ordered]@{
+                enabled = $true
+                python_exe = $ResolvedL3
+                note = "Plan-1 decoupled Python 3.12 L3 GPU worker (main MCP stays lightweight on Python 3.13)"
+            }
+            $l3Json = $l3Obj | ConvertTo-Json -Depth 5
+            [System.IO.File]::WriteAllText($l3CfgPath, $l3Json, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "    Registered L3 GPU worker: $ResolvedL3" -ForegroundColor Green
+            Write-Host "    Config saved to        : $l3CfgPath" -ForegroundColor Green
+        }
+    }
+}
+
+# Clean __pycache__ folders strictly under server/ (never crawl or wipe .venv-l3 bytecode caches!)
+$ServerTargetDir = Join-Path $TargetDir "server"
+if (Test-Path $ServerTargetDir) {
+    Get-ChildItem -Path $ServerTargetDir -Include "__pycache__" -Recurse -Directory -ErrorAction SilentlyContinue |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "==> Installed successfully to: $TargetDir" -ForegroundColor Green
 Write-Host "    Antigravity discovers global plugins automatically under ~/.gemini/config/plugins/."
+if (-not ($EnableL3 -or $L3Python)) {
+    Write-Host "    Tip: Run .\install.ps1 -EnableL3 (or -L3Python <path>) to enable optional GPU L3 dynamic vision." -ForegroundColor DarkGray
+}
