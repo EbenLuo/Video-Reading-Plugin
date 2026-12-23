@@ -39,6 +39,7 @@ from l3.auto_reid import discover_motion_salient_seeds, track_entities_auto_reid
 from l3.camera_motion import analyze_camera_motion  # noqa: E402
 from l3.entity_tracker import propagate_entities_sam2  # noqa: E402
 from l3.flow_tracker import compute_dense_residual_flow  # noqa: E402
+from l3.json_utils import dumps_strict_json  # noqa: E402
 from l3.model_host import get_model_host  # noqa: E402
 
 DATA_ROOT = Path(r"D:\video-l3-data\eval_dynamic_v2")
@@ -180,6 +181,7 @@ def run_suite_a1_invocab_pixel_gt() -> tuple[list[dict[str, Any]], float]:
 
         vis_ok = bool(best_ent and float(best_ent.get("visible_ratio") or 0.0) >= 0.50)
         dir_ok = True
+        pred_hdir: str | None = None
         if expected_dir is not None:
             dx = float((best_ent.get("centroid_disp_norm") or [0.0, 0.0])[0]) if best_ent else 0.0
             pred_hdir = "right" if dx > 0.03 else ("left" if dx < -0.03 else "stationary")
@@ -200,6 +202,7 @@ def run_suite_a1_invocab_pixel_gt() -> tuple[list[dict[str, Any]], float]:
                 "pred_label": best_ent.get("label") if best_ent else None,
                 "discovery_source": best_ent.get("discovery_source") if best_ent else None,
                 "pred_dir": best_ent.get("direction") if best_ent else None,
+                "pred_hdir": pred_hdir,
                 "expected_dir": expected_dir,
                 "entity_count": len(ents),
             }
@@ -442,7 +445,12 @@ def run_suite_b_adversarial_reid() -> tuple[list[dict[str, Any]], float]:
             if len(case["segs"]) == 3:
                 idxs_mid = list(range(seg_ranges[1][0], seg_ranges[1][1] + 1))
                 mid_overlap = _mask_miou(m_by_f, best_a[0], gt_masks, idxs_mid)
-                cutaway_ok = (mid_overlap < 0.10) and not any(p["gid"] == best_a[0] and (p["from"] == 1 or p["to"] == 1) for p in reid_pairs)
+                # Verify directly on cutaway frame masks `idxs_mid` so over-segmentation never shifts `shot_id == 1`!
+                mid_has_gid = any(
+                    (best_a[0] in (m_by_f.get(fi) or {})) and int(m_by_f[fi][best_a[0]].sum()) >= 16
+                    for fi in idxs_mid
+                )
+                cutaway_ok = (mid_overlap < 0.10) and (not mid_has_gid)
             passed = (len(cam_rep.shots) >= len(case["segs"])) and gt_same_gid and cutaway_ok
         else:
             # STRICT NEGATIVE PASS: real shot cut detected, BOTH GT subjects NOT merged to same gid, AND 0 false Re-ID pairs!
@@ -502,7 +510,7 @@ def main() -> int:
         "results": all_res,
     }
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT_JSON.write_text(dumps_strict_json(report, indent=2), encoding="utf-8")
 
     print("\n================ EVAL_V2_3 HARDENED ADVERSARIAL BENCHMARK (REAL DAVIS GPU) ================")
     print(f"OVERALL                         : {tot_p}/{len(all_res)} ({report['overall']['pct']}%) | Peak VRAM={peak_vram} MB | Elapsed={elapsed}s")
@@ -514,7 +522,8 @@ def main() -> int:
     for r in all_res:
         tag = "PASS" if r["passed"] else "MISS"
         if r["suite"] == "A1_invocab_pixel_gt":
-            print(f"  {tag:4s} {r['test_id']:24s} | mIoU={r['best_mask_miou']:.3f} (r1={r['rank1_mask_miou']:.3f}, rk={r['best_rank']}/{r['entity_count']}) | vis={r['visible_ratio']} | lbl={r['pred_label']} ({r['discovery_source']}) | dir={r['pred_dir']} vs {r['expected_dir']}")
+            d_disp = f"{r['pred_hdir']} (2D:{r['pred_dir']})" if r.get("pred_hdir") else str(r["pred_dir"])
+            print(f"  {tag:4s} {r['test_id']:24s} | mIoU={r['best_mask_miou']:.3f} (r1={r['rank1_mask_miou']:.3f}, rk={r['best_rank']}/{r['entity_count']}) | vis={r['visible_ratio']} | lbl={r['pred_label']} ({r['discovery_source']}) | dir={d_disp} vs {r['expected_dir']}")
         elif r["suite"] == "A2_true_oov_real_davis":
             print(f"  {tag:4s} {r['test_id']:24s} | full_mIoU={r['full_prompt_free_miou']:.3f} | pure_motion_mIoU={r['pure_motion_only_miou']:.3f} | lbl={r['pred_label']} ({r['discovery_source']}) | mot_seeds={r['motion_seed_count']}")
         else:

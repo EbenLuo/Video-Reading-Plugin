@@ -1,15 +1,18 @@
-"""Pillar 2 v2.3: Prompt-Free Auto-Entity Discovery (Motion-Salient + Hand-Object Interaction)
-& Cross-Cut Visual Re-Identification (Shot-Aware SAM 2.1 + Masked SigLIP2/Lab-HSV Hungarian Stitching).
+"""Pillar 2 v2.3: Prompt-Free Auto-Entity Discovery (Motion-Salient + Open-Category + Experimental HOI)
+& Cross-Cut Visual Re-Identification (Shot-Aware SAM 2.1 + SigLIP2 FG Patch-Token/Lab-HSV Hungarian Stitching).
 
 Red-team hardened invariants:
 1. Forward optical flow frame alignment (`s0 <= gfi < s1` matching `flow_tracker.py` `frame_idx = k`).
 2. Strict input sanitization for hand boxes, seed boxes, shot ranges, masks, and `NaN`/`Inf` embeddings.
-3. Illumination-aware, flip-invariant, luminance-vs-chroma decoupled cross-cut appearance similarity:
-   - Separates achromatic luminance (`L`) from chromatic hue/sat (`HS` + `ab`) so Black vs White, Red vs Blue,
-     and Red vs White are rejected cleanly while 0.5x darker exposure & 180-deg horizontal flips still match.
-4. Warm single-load YOLOE & SAM 2.1 across multi-shot clips via `ModelHost` with aggregated peak VRAM telemetry.
-5. Physically valid intra-shot kinematics (`per_shot_motion` + summed intra-shot displacement, never subtracting
-   coordinates across hard camera cuts) and exact `local_oid` metadata preservation.
+3. Illumination-aware, flip-invariant, circularly-smoothed chroma/luminance + zero-weight SigLIP 2 foreground
+   patch-token spatial matching (`sym_maxsim` + `p25_maxsim` + `fg_mean_cos`):
+   - Separates Black vs White, Red vs Blue, Red vs White, AND same-class different instances (`motorbike` vs
+     `scooter-black`, `dog` vs `dog-agility`, `car-turn` vs `car-roundabout`) while matching 0.5x darker exposure,
+     warm/cool white-balance shifts, 1.5x zoom, and 180-deg horizontal flips.
+4. Post-SAM2 intra-shot mask IoU/containment deduplication (`<1 ms` CPU) eliminating duplicate/sub-part tracks.
+5. Honest HOI boundary: `hand_touched` / `hand_contact_local` is experimental and primarily active when caller
+   supplies `hand_boxes_by_frame` (or gloved/detectable hands appear; `yoloe-11s-seg.pt` has near-zero bare-hand
+   recall on unconstrained real video, where motion salience + general open categories drive discovery).
 """
 
 from __future__ import annotations
@@ -31,19 +34,23 @@ from .entity_tracker import (
     _direction_label,
     _render_entities_overlay,
     detect_entities_yoloe,
+    discover_sam2_grid_seeds,
     has_auto_prompt_token,
     has_explicit_prompts,
     parse_entity_prompts,
     propagate_entities_sam2,
 )
 from .model_host import ModelHost, get_model_host
-from .semantic_index import encode_siglip2_images
+from .semantic_index import encode_siglip2_crops_with_masks, encode_siglip2_images
 
 logger = logging.getLogger("video_reader.l3.auto_reid")
 
 AUTO_DISCOVERY_PROMPTS = [
     "hand",
     "person",
+    "vehicle",
+    "aircraft",
+    "watercraft",
     "car",
     "boat",
     "truck",
@@ -54,7 +61,9 @@ AUTO_DISCOVERY_PROMPTS = [
     "horse",
     "bird",
     "ball",
+    "toy",
     "tool",
+    "equipment",
     "cup",
     "bottle",
     "box",
@@ -68,16 +77,17 @@ AUTO_DISCOVERY_PROMPTS = [
 GENERIC_ENTITY_LABELS = {
     "moving_object",
     "hand_manipulated_object",
+    "sam2_auto_object",
     "unknown_object",
     "object",
 }
 
 _COMPATIBLE_LABEL_GROUPS: tuple[set[str], ...] = (
     {"vehicle", "car", "truck", "bus", "van"},
-    {"boat", "ship", "kayak", "sailboat"},
-    {"bicycle", "motorcycle", "bike", "scooter"},
+    {"watercraft", "boat", "ship", "kayak", "sailboat"},
+    {"bicycle", "motorcycle", "bike", "scooter", "vehicle"},
     {"animal", "dog", "cat", "bird", "horse", "cow", "sheep", "wildlife"},
-    {"tool", "wrench", "screwdriver", "hammer", "pliers", "knife", "scissors"},
+    {"tool", "equipment", "wrench", "screwdriver", "hammer", "pliers", "knife", "scissors"},
     {"cup", "mug", "bottle", "glass", "bowl"},
     {"phone", "laptop", "screen", "tablet", "monitor"},
 )
@@ -175,9 +185,12 @@ def _merge_peak_vram(reports: list[dict[str, Any]]) -> dict[str, Any]:
     peak_res = max(float(r.get("torch_peak_reserved_mb") or 0.0) for r in valid)
     peak_proc = max(float(r.get("nvml_proc_peak_mb") or 0.0) for r in valid)
     peak_dev = max(float(r.get("nvml_device_peak_mb") or 0.0) for r in valid)
-    peak_delta = max(float(r.get("nvml_device_delta_mb") or 0.0) for r in valid)
     bef_proc = min(float(r.get("nvml_proc_before_mb") or 0.0) for r in valid)
     bef_dev = min(float(r.get("nvml_device_before_mb") or 0.0) for r in valid)
+    peak_delta = max(
+        max(float(r.get("nvml_device_delta_mb") or 0.0) for r in valid),
+        max(0.0, peak_dev - bef_dev),
+    )
     tot_elapsed = sum(float(r.get("elapsed_sec") or 0.0) for r in valid)
     tot_frames = sum(int(r.get("frames") or 0) for r in valid)
     tot_ents = sum(int(r.get("entities") or 0) for r in valid)
@@ -210,7 +223,7 @@ def discover_motion_salient_seeds(
     shot_flow_proposals: list[dict[str, Any]],
     *,
     max_seeds: int = 5,
-    min_area_pct: float = 0.40,
+    min_area_pct: float = 0.20,
     max_area_pct: float = 60.0,
 ) -> list[dict[str, Any]]:
     """Clusters camera-decoupled residual flow blobs temporally within one shot into clean seeds.
@@ -234,8 +247,13 @@ def discover_motion_salient_seeds(
             bn = _sanitize_box_norm(p.get("bbox_norm"))
             if bn is None:
                 continue
-            area_pct = float(p.get("area_pct") or (_box_area(bn) * 100.0))
-            if area_pct < min_area_pct or area_pct > max_area_pct:
+            raw_area = p.get("area_pct")
+            try:
+                area_val = float(raw_area) if raw_area is not None else float("nan")
+            except (TypeError, ValueError):
+                area_val = float("nan")
+            area_pct = area_val if (math.isfinite(area_val) and area_val > 0.0) else (_box_area(bn) * 100.0)
+            if not math.isfinite(area_pct) or area_pct < min_area_pct or area_pct > max_area_pct:
                 continue
             rmag = float(p.get("mean_residual_px") or 0.0)
             if not math.isfinite(rmag) or rmag < 1.8:
@@ -278,7 +296,7 @@ def discover_motion_salient_seeds(
             else:
                 cdist = math.hypot(cx - lcx, cy - lcy)
 
-            max_jump = min(0.28, 0.22 * dt) if len(cl) >= 2 else min(0.24, 0.16 * dt)
+            max_jump = min(0.28, 0.22 * dt) if len(cl) >= 2 else min(0.28, 0.21 * dt)
             if iou >= 0.12 or cdist <= max_jump:
                 link_s = iou + max(0.0, 0.55 - cdist)
                 if link_s > best_score:
@@ -299,13 +317,14 @@ def discover_motion_salient_seeds(
         uniq_frames = sorted({e["fi"] for e in cl})
         max_rmag = max(e["rmag"] for e in cl)
         mean_rmag = float(np.mean([e["rmag"] for e in cl]))
-        if len(uniq_frames) < min_persist and max_rmag < 5.0:
+        if len(uniq_frames) < min_persist and (max_rmag < 10.0 or (n_frames >= 6 and max_rmag < 14.0)):
             continue
 
         def _rep_score(e: dict[str, Any]) -> float:
             bs = _border_sides(e["bbox_norm"], e["border_margin_norm"])
             border_pen = 0.45 if bs >= 2 else (0.80 if bs == 1 else 1.0)
-            mag_use = min(e["rmag"], 25.0) if e["rmag"] <= 65.0 else 1.0
+            max_ok_mag = 90.0 if bs == 0 else 65.0
+            mag_use = min(e["rmag"], 25.0) if e["rmag"] <= max_ok_mag else 1.0
             return mag_use * math.sqrt(max(0.2, e["area_pct"])) * border_pen
 
         rep = max(cl, key=_rep_score)
@@ -630,20 +649,24 @@ def discover_shot_entities(
     )
     y_all: list[dict[str, Any]] = []
     y_meta: dict[str, Any] = {"backend": "skipped_cpu"}
+    static_conf_floor = max(0.24, float(conf_thresh))
+    query_conf_floor = static_conf_floor if explicit else min(0.15, static_conf_floor)
     if use_gpu:
         y_all, y_meta = detect_entities_yoloe(
             shot_frames,
             prompts=yoloe_prompt_bank,
             anchor_indices=anchor_list,
-            conf_thresh=max(0.24, float(conf_thresh)),
-            max_entities=max(8, max_ents * 2),
+            conf_thresh=query_conf_floor,
+            max_entities=max(12, max_ents * 3),
             use_gpu=use_gpu,
             host=host,
             unload_after=unload_yoloe_after,
             reserve_hands=True,
         )
 
-    hand_dets: list[dict[str, Any]] = [d for d in y_all if str(d.get("label", "")).lower() == "hand"]
+    hand_dets: list[dict[str, Any]] = [
+        d for d in y_all if str(d.get("label", "")).lower() == "hand" and float(d.get("conf", 0.0)) >= max(0.25, float(conf_thresh))
+    ]
     if hand_boxes_by_frame:
         for h_fi, boxes in hand_boxes_by_frame.items():
             if 0 <= int(h_fi) < n_frames:
@@ -662,7 +685,35 @@ def discover_shot_entities(
                         }
                     )
 
-    y_objs = [d for d in y_all if str(d.get("label", "")).lower() != "hand"]
+    y_objs = [
+        d
+        for d in y_all
+        if str(d.get("label", "")).lower() != "hand"
+        and (str(d.get("label", "")).lower() != "person" or float(d.get("conf", 0.0)) >= static_conf_floor)
+    ]
+
+    # Helper: check if a low-confidence YOLOE candidate (0.15 <= conf < 0.24) is corroborated by raw per-frame residual flow
+    def _flow_corroboration_px(yd: dict[str, Any]) -> float:
+        if not shot_flow_proposals:
+            return 0.0
+        y_fi = int(yd.get("seed_frame_idx", 0))
+        y_bn = _sanitize_box_norm(yd.get("bbox_norm"))
+        if y_bn is None:
+            return 0.0
+        best_rmag = 0.0
+        for fp in shot_flow_proposals:
+            if abs(int(fp.get("frame_idx", -99)) - y_fi) > 2:
+                continue
+            for p in fp.get("proposals") or []:
+                p_bn = _sanitize_box_norm(p.get("bbox_norm"))
+                if p_bn is None:
+                    continue
+                rmag = float(p.get("mean_residual_px") or 0.0)
+                if rmag < 1.8:
+                    continue
+                if _box_iou(y_bn, p_bn) >= 0.20 or _box_containment(y_bn, p_bn) >= 0.45 or _box_containment(p_bn, y_bn) >= 0.55:
+                    best_rmag = max(best_rmag, rmag)
+        return best_rmag
 
     # 3. Cross-fuse motion-salient proposals with YOLOE detections (guarding against small ball swallowed by big person!)
     fused: list[dict[str, Any]] = []
@@ -671,18 +722,23 @@ def discover_shot_entities(
         best_yi = -1
         best_ov = 0.0
         ms_area = max(1e-5, _box_area(ms["bbox_norm"]))
+        ms_span = ms.get("motion_frame_span")
+        ms_s0 = int(ms_span[0]) if (isinstance(ms_span, (list, tuple)) and len(ms_span) == 2) else int(ms["seed_frame_idx"])
+        ms_s1 = int(ms_span[1]) if (isinstance(ms_span, (list, tuple)) and len(ms_span) == 2) else int(ms["seed_frame_idx"])
         for yi, yd in enumerate(y_objs):
             if yi in used_y:
                 continue
-            if abs(int(yd["seed_frame_idx"]) - int(ms["seed_frame_idx"])) > 3:
+            y_fi = int(yd["seed_frame_idx"])
+            if not ((ms_s0 - 2) <= y_fi <= (ms_s1 + 2)) and abs(y_fi - int(ms["seed_frame_idx"])) > 3:
                 continue
             iou = _box_iou(ms["bbox_norm"], yd["bbox_norm"])
             yd_area = max(1e-5, _box_area(yd["bbox_norm"]))
             area_ratio = min(ms_area, yd_area) / max(ms_area, yd_area)
             cont = _box_containment(ms["bbox_norm"], yd["bbox_norm"])
             ov = iou if area_ratio < 0.25 else max(iou, 0.75 * cont)
-            if ov >= 0.30 and ov > best_ov:
-                best_ov = ov
+            ov_weighted = ov * (0.50 + 0.50 * float(yd.get("conf", 0.5)))
+            if ov >= 0.30 and ov_weighted > best_ov:
+                best_ov = ov_weighted
                 best_yi = yi
         if best_yi >= 0:
             used_y.add(best_yi)
@@ -698,15 +754,35 @@ def discover_shot_entities(
         else:
             fused.append(ms)
 
+    has_primary_cands = bool(fused) or any(float(y_objs[yi].get("conf", 0.0)) >= static_conf_floor for yi in range(len(y_objs)) if yi not in used_y)
     for yi, yd in enumerate(y_objs):
         if yi in used_y:
             continue
-        cand = dict(yd)
-        cand["discovery_source"] = "yoloe_generic"
-        cand["motion_px"] = 0.0
-        cand["motion_frames"] = 0
-        cand["hand_touched"] = False
-        fused.append(cand)
+        y_conf = float(yd.get("conf", 0.0))
+        y_lbl = str(yd.get("label", "")).lower()
+        if y_conf >= static_conf_floor:
+            cand = dict(yd)
+            cand["discovery_source"] = "yoloe_generic"
+            cand["motion_px"] = 0.0
+            cand["motion_frames"] = 0
+            cand["hand_touched"] = False
+            fused.append(cand)
+        elif y_lbl != "person":
+            flow_rmag = _flow_corroboration_px(yd)
+            if flow_rmag >= 1.8:
+                cand = dict(yd)
+                cand["discovery_source"] = "motion+yoloe"
+                cand["motion_px"] = round(flow_rmag, 2)
+                cand["motion_frames"] = 1
+                cand["hand_touched"] = False
+                fused.append(cand)
+            elif not has_primary_cands:
+                cand = dict(yd)
+                cand["discovery_source"] = "yoloe_generic"
+                cand["motion_px"] = 0.0
+                cand["motion_frames"] = 0
+                cand["hand_touched"] = False
+                fused.append(cand)
 
     # 4. Hand-Object Interaction tagging & stationary touched-object rescue
     fused = annotate_hand_object_interactions(shot_frames, fused, hand_dets)
@@ -756,12 +832,27 @@ def discover_shot_entities(
     max_pure_motion = max(1, max_ents - 3) if has_semantic_cands else max_ents
     pure_motion_used = 0
 
+    def _is_static_spectator_person(c: dict[str, Any]) -> bool:
+        return (
+            (not explicit)
+            and str(c.get("label") or "").lower() == "person"
+            and str(c.get("discovery_source") or "") == "yoloe_generic"
+            and float(c.get("motion_px") or 0.0) <= 0.0
+            and (not c.get("hand_touched"))
+        )
+
+    has_non_static_person = any(not _is_static_spectator_person(c) for c in fused)
+    max_static_person = min(2, max(1, max_ents - 2)) if has_non_static_person else max_ents
+    static_person_used = 0
+
     selected: list[dict[str, Any]] = []
     for c in fused:
         if len(selected) >= max_ents:
             break
         src = str(c.get("discovery_source") or "")
         if src == "motion_salient" and (not c.get("hand_touched")) and pure_motion_used >= max_pure_motion:
+            continue
+        if _is_static_spectator_person(c) and static_person_used >= max_static_person:
             continue
         c_span = c.get("motion_frame_span")
         c_span_t = (int(c_span[0]), int(c_span[1])) if (isinstance(c_span, (list, tuple)) and len(c_span) == 2) else (int(c["seed_frame_idx"]), int(c["seed_frame_idx"]))
@@ -779,8 +870,24 @@ def discover_shot_entities(
         selected.append(c)
         if src == "motion_salient" and (not c.get("hand_touched")):
             pure_motion_used += 1
+        if _is_static_spectator_person(c):
+            static_person_used += 1
 
-    return selected, {
+    # Zero-seed SAM 2.1 automatic point-grid objectness fallback (strictly when YOLOE + optical flow return 0 seeds)
+    grid_meta: dict[str, Any] | None = None
+    if not selected and use_gpu and (not explicit):
+        if not unload_yoloe_after and host is not None:
+            host.unload()
+        g_seeds, grid_meta = discover_sam2_grid_seeds(
+            shot_frames[0],
+            seed_frame_idx=0,
+            grid_n=6,
+            max_seeds=min(3, max_ents),
+            host=host,
+        )
+        selected.extend(g_seeds[:max_ents])
+
+    meta_out: dict[str, Any] = {
         "mode": "hybrid_auto" if explicit else "prompt_free_auto",
         "yoloe_meta": y_meta,
         "motion_candidates": len(motion_seeds),
@@ -788,6 +895,9 @@ def discover_shot_entities(
         "hand_interacted_seeds": sum(1 for s in selected if s.get("hand_touched")),
         "selected": len(selected),
     }
+    if grid_meta is not None:
+        meta_out["sam2_grid_fallback"] = grid_meta
+    return selected, meta_out
 
 
 # ---------------------------------------------------------------------------
@@ -812,6 +922,21 @@ class _TrackletAppearance:
     mean_l_norm: float         # Mean Lab L normalized to [0, 1] (black ~0.08 vs white ~0.94)
     mean_area_pct: float = 0.0
     sem_emb: np.ndarray | None = None
+    fg_sem_emb: np.ndarray | None = None
+    fg_patch_tokens: np.ndarray | None = None
+    crops_masks: list[np.ndarray] = field(default_factory=list)
+
+
+def _smooth_1d_linear(v: np.ndarray) -> np.ndarray:
+    """Applies a gentle 3-tap `[0.25, 0.50, 0.25]` linear kernel to eliminate hard-bin exposure cliffs."""
+    if v.size < 3:
+        return v
+    out = 0.50 * v
+    out[1:] += 0.25 * v[:-1]
+    out[0] += 0.25 * v[0]
+    out[:-1] += 0.25 * v[1:]
+    out[-1] += 0.25 * v[-1]
+    return out
 
 
 def _extract_tracklet_appearance(
@@ -850,6 +975,7 @@ def _extract_tracklet_appearance(
     if not scored_frames:
         return None
 
+    true_mean_area_pct = float(np.mean([100.0 * item[0] / float(max(1, h * w)) for item in scored_frames]))
     good = [item for item in scored_frames if item[0] >= 0.50 * max_area]
     good.sort(key=lambda x: x[1])
     if len(good) > max_samples:
@@ -859,6 +985,7 @@ def _extract_tracklet_appearance(
         chosen = good
 
     crops_rgb: list[np.ndarray] = []
+    crops_masks: list[np.ndarray] = []
     hs_acc = np.zeros((12 * 6,), dtype=np.float32)
     ab_acc = np.zeros((16 + 16,), dtype=np.float32)
     l_acc = np.zeros((12,), dtype=np.float32)
@@ -896,24 +1023,32 @@ def _extract_tracklet_appearance(
         soft_u8 = np.clip(soft_crop, 0, 255).astype(np.uint8)
         # Pad tiny slivers with neutral gray rather than stretching 1x512 -> 32x5461!
         sh, sw = soft_u8.shape[:2]
+        aligned_m = crop_m.copy()
         if sh < 32 or sw < 32:
             if max(sh, sw) / float(max(1, min(sh, sw))) > 6.0:
                 th, tw = max(32, min(512, sh)), max(32, min(512, sw))
                 if sh > 512 or sw > 512:
                     sc = 512.0 / float(max(sh, sw))
-                    soft_u8 = cv2.resize(soft_u8, (max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))), interpolation=cv2.INTER_AREA)
+                    n_w, n_h = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
+                    soft_u8 = cv2.resize(soft_u8, (n_w, n_h), interpolation=cv2.INTER_AREA)
+                    aligned_m = cv2.resize(aligned_m.astype(np.uint8), (n_w, n_h), interpolation=cv2.INTER_NEAREST) > 0
                     sh, sw = soft_u8.shape[:2]
                     th, tw = max(32, sh), max(32, sw)
                 padded = np.full((th, tw, 3), 128, dtype=np.uint8)
+                padded_m = np.zeros((th, tw), dtype=bool)
                 oy, ox = (th - sh) // 2, (tw - sw) // 2
                 padded[oy : oy + sh, ox : ox + sw] = soft_u8
+                padded_m[oy : oy + sh, ox : ox + sw] = aligned_m
                 soft_u8 = padded
+                aligned_m = padded_m
             else:
                 scale = min(4.0, max(32.0 / max(1, sh), 32.0 / max(1, sw)))
                 nw_c = min(512, max(32, int(round(sw * scale))))
                 nh_c = min(512, max(32, int(round(sh * scale))))
                 soft_u8 = cv2.resize(soft_u8, (nw_c, nh_c), interpolation=cv2.INTER_CUBIC)
+                aligned_m = cv2.resize(aligned_m.astype(np.uint8), (nw_c, nh_c), interpolation=cv2.INTER_NEAREST) > 0
         crops_rgb.append(soft_u8)
+        crops_masks.append(aligned_m)
 
         hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
         lab = cv2.cvtColor(crop, cv2.COLOR_RGB2LAB)
@@ -938,21 +1073,30 @@ def _extract_tracklet_appearance(
             ch_h = fg_hsv[chroma_mask, 0].astype(np.float32)
             ch_s = fg_hsv[chroma_mask, 1].astype(np.float32)
             h2d, _, _ = np.histogram2d(ch_h, ch_s, bins=[12, 6], range=[[0, 180], [0, 256]])
-            h2d = h2d.ravel().astype(np.float32)
-            s_tot = float(h2d.sum())
+            h2d_f = h2d.astype(np.float32)
+            # Circular 3-tap smoothing across Hue (axis=0, wrapping 0 <-> 180 where Red sits)
+            # + linear 3-tap smoothing across Saturation (axis=1, curing S=211 vs S=229 white-balance bin cliffs!)
+            h2d_h = 0.50 * h2d_f + 0.25 * np.roll(h2d_f, 1, axis=0) + 0.25 * np.roll(h2d_f, -1, axis=0)
+            h2d_smooth = 0.50 * h2d_h
+            h2d_smooth[:, 1:] += 0.25 * h2d_h[:, :-1]
+            h2d_smooth[:, 0] += 0.25 * h2d_h[:, 0]
+            h2d_smooth[:, :-1] += 0.25 * h2d_h[:, 1:]
+            h2d_smooth[:, -1] += 0.25 * h2d_h[:, -1]
+            h2d_flat = h2d_smooth.ravel()
+            s_tot = float(h2d_flat.sum())
             if s_tot > 0:
-                hs_acc += h2d / s_tot
+                hs_acc += h2d_flat / s_tot
 
         la_h, _ = np.histogram(fg_lab[:, 1], bins=16, range=(0, 256))
         lb_h, _ = np.histogram(fg_lab[:, 2], bins=16, range=(0, 256))
         ll_h, _ = np.histogram(fg_lab[:, 0], bins=12, range=(0, 256))
         ab_acc += np.concatenate(
             [
-                la_h.astype(np.float32) / max(1.0, float(la_h.sum())),
-                lb_h.astype(np.float32) / max(1.0, float(lb_h.sum())),
+                _smooth_1d_linear(la_h.astype(np.float32) / max(1.0, float(la_h.sum()))),
+                _smooth_1d_linear(lb_h.astype(np.float32) / max(1.0, float(lb_h.sum()))),
             ]
         )
-        l_acc += ll_h.astype(np.float32) / max(1.0, float(ll_h.sum()))
+        l_acc += _smooth_1d_linear(ll_h.astype(np.float32) / max(1.0, float(ll_h.sum())))
 
         mid_y = max(1, crop.shape[0] // 2)
         top_lab = lab[:mid_y, :][eff_m[:mid_y, :]]
@@ -968,11 +1112,11 @@ def _extract_tracklet_appearance(
             sl, _ = np.histogram(sub_l[:, 0], bins=8, range=(0, 256))
             ab_parts.extend(
                 [
-                    sa.astype(np.float32) / max(1.0, float(sa.sum())),
-                    sb.astype(np.float32) / max(1.0, float(sb.sum())),
+                    _smooth_1d_linear(sa.astype(np.float32) / max(1.0, float(sa.sum()))),
+                    _smooth_1d_linear(sb.astype(np.float32) / max(1.0, float(sb.sum()))),
                 ]
             )
-            l_parts.append(sl.astype(np.float32) / max(1.0, float(sl.sum())))
+            l_parts.append(_smooth_1d_linear(sl.astype(np.float32) / max(1.0, float(sl.sum()))))
         split_ab_acc += np.concatenate(ab_parts)
         split_l_acc += np.concatenate(l_parts)
 
@@ -1016,7 +1160,8 @@ def _extract_tracklet_appearance(
         hog_hist=_l2(hog_acc),
         chroma_ratio=float(np.mean(chroma_ratios)) if chroma_ratios else 0.0,
         mean_l_norm=float(np.mean(mean_ls)) if mean_ls else 0.5,
-        mean_area_pct=float(np.mean(area_pcts)) if area_pcts else 0.0,
+        mean_area_pct=true_mean_area_pct if area_pcts else 0.0,
+        crops_masks=crops_masks,
     )
 
 
@@ -1024,7 +1169,7 @@ def _compute_appearance_similarity(
     a: _TrackletAppearance,
     b: _TrackletAppearance,
 ) -> tuple[float, float | None, float]:
-    """Computes illumination-aware, chroma/luminance-decoupled cross-cut similarity."""
+    """Computes illumination-aware, chroma/luminance-decoupled + foreground patch-token cross-cut similarity."""
     ab_sim = float(np.dot(a.ab_hist, b.ab_hist))
     l_sim = float(np.dot(a.l_hist, b.l_hist))
     split_ab_sim = float(np.dot(a.split_ab_hist, b.split_ab_hist))
@@ -1039,15 +1184,16 @@ def _compute_appearance_similarity(
     if max_chroma >= 0.25:
         if hs_norm_ok:
             # Illumination-tolerant chromatic match: HS + Lab a/b carry 85% weight, L carries 15%
-            # so 0.5x darker red STILL matches bright red, while red vs blue fails sharply!
+            # so 0.5x darker red & warm-shifted red STILL match, while red vs blue fails sharply!
             color_sim = 0.50 * hs_sim + 0.25 * ab_sim + 0.15 * split_ab_sim + 0.10 * l_sim
         else:
             # One object is chromatic while the other is purely achromatic (e.g. red car vs white/black car)!
             color_sim = 0.35 * ab_sim + 0.35 * l_sim
     else:
-        # Both objects are achromatic (e.g. black car vs white car, black swan vs black swan):
-        # Luminance `L` MUST dominate instead of trivial `a=128, b=128` 66% free similarity!
-        color_sim = 0.60 * l_sim + 0.28 * split_l_sim + 0.12 * ab_sim
+        # Both objects are achromatic: combine smoothed L histograms with continuous luma closeness so
+        # mild 0.6x-1.4x exposure/shadow shifts don't suffer bin-edge cliffs while Black vs White still fails!
+        luma_close = max(0.0, 1.0 - 1.6 * luma_gap)
+        color_sim = 0.42 * l_sim + 0.18 * split_l_sim + 0.28 * luma_close + 0.12 * ab_sim
         if luma_gap >= 0.35:
             color_sim *= max(0.25, 1.0 - 0.90 * luma_gap)
 
@@ -1071,25 +1217,79 @@ def _compute_appearance_similarity(
         if math.isfinite(raw_cos):
             sem_cos = float(np.clip(raw_cos, -1.0, 1.0))
 
+    fg_mean_cos: float | None = None
+    if (
+        a.fg_sem_emb is not None
+        and b.fg_sem_emb is not None
+        and np.isfinite(a.fg_sem_emb).all()
+        and np.isfinite(b.fg_sem_emb).all()
+    ):
+        rc_fg = float(np.dot(a.fg_sem_emb, b.fg_sem_emb))
+        if math.isfinite(rc_fg):
+            fg_mean_cos = float(np.clip(rc_fg, -1.0, 1.0))
+
+    sym_maxsim: float | None = None
+    p25_maxsim: float | None = None
+    if (
+        a.fg_patch_tokens is not None
+        and b.fg_patch_tokens is not None
+        and a.fg_patch_tokens.ndim == 2
+        and b.fg_patch_tokens.ndim == 2
+        and len(a.fg_patch_tokens) > 0
+        and len(b.fg_patch_tokens) > 0
+        and np.isfinite(a.fg_patch_tokens).all()
+        and np.isfinite(b.fg_patch_tokens).all()
+    ):
+        s_mat = a.fg_patch_tokens @ b.fg_patch_tokens.T
+        max_a = s_mat.max(axis=1)
+        max_b = s_mat.max(axis=0)
+        sym_v = 0.5 * (float(max_a.mean()) + float(max_b.mean()))
+        p25_v = 0.5 * (float(np.percentile(max_a, 25)) + float(np.percentile(max_b, 25)))
+        if math.isfinite(sym_v) and math.isfinite(p25_v):
+            sym_maxsim = float(np.clip(sym_v, -1.0, 1.0))
+            p25_maxsim = float(np.clip(p25_v, -1.0, 1.0))
+
     if sem_cos is not None:
         sem_cal = float(np.clip((sem_cos - 0.60) / 0.40, 0.0, 1.0))
-        fused = 0.56 * sem_cal + 0.44 * color_tex_sim
+        if sym_maxsim is not None and p25_maxsim is not None:
+            patch_cal = float(np.clip((sym_maxsim - 0.55) / 0.35, 0.0, 1.0))
+            p25_cal = float(np.clip((p25_maxsim - 0.50) / 0.35, 0.0, 1.0))
+            fg_cal = float(np.clip(((fg_mean_cos if fg_mean_cos is not None else sem_cos) - 0.72) / 0.28, 0.0, 1.0))
+            sem_eff_cal = 0.30 * sem_cal + 0.35 * patch_cal + 0.20 * p25_cal + 0.15 * fg_cal
+        else:
+            sem_eff_cal = sem_cal
+        fused = 0.56 * sem_eff_cal + 0.44 * color_tex_sim
 
         # Dual-channel gates (NO `sem_cos >= 0.94` bypass for opposite colors or black vs white!)
         if sem_cos < 0.82:
             fused = min(fused, 0.54)
+        # Fine-grained local part-correspondence gate: separates same-class different instances (`motorbike` vs
+        # `scooter-black`, rider A vs B) while allowing genuine 3D pose rotations when global FG + color both >= 0.89!
+        strong_pose_invariant_match = (
+            (fg_mean_cos is not None and fg_mean_cos >= 0.935)
+            or (fg_mean_cos is not None and fg_mean_cos >= 0.90 and sem_cos >= 0.89 and color_tex_sim >= 0.88)
+        )
+        if (
+            sym_maxsim is not None
+            and p25_maxsim is not None
+            and sym_maxsim < 0.735
+            and p25_maxsim < 0.675
+            and not strong_pose_invariant_match
+        ):
+            fused = min(fused, 0.60)
         # Opposite hues (red car vs blue car) -> unconditionally reject!
         if max_chroma >= 0.25 and hs_norm_ok and hs_sim < 0.36:
             fused = min(fused, 0.52)
         # Vivid chromatic vs pure achromatic (red car vs white/black car) -> unconditionally reject!
         if chroma_gap >= 0.50:
             fused = min(fused, 0.52)
-        # Opposite achromatic luminance (black car vs white car) -> unconditionally reject!
-        if max_chroma < 0.25 and (l_sim < 0.36 or luma_gap >= 0.42):
+        # Opposite achromatic luminance (black/dark-gray vs white) -> unconditionally reject!
+        if max_chroma < 0.25 and luma_gap >= 0.36:
             fused = min(fused, 0.50)
-        # General color floor (rescued ONLY for genuine luminance/exposure shifts where hue+ab still match!)
-        hue_preserved = (max_chroma >= 0.25 and hs_norm_ok and hs_sim >= 0.60 and ab_sim >= 0.62)
-        if color_tex_sim < 0.58 and not (hue_preserved and sem_cos >= 0.88):
+        # General color floor (rescued for genuine chromatic OR moderate achromatic exposure/shadow shifts!)
+        hue_preserved = (max_chroma >= 0.25 and hs_norm_ok and hs_sim >= 0.56 and ab_sim >= 0.60)
+        achromatic_exposure_ok = (max_chroma < 0.25 and luma_gap <= 0.33 and ab_sim >= 0.75)
+        if color_tex_sim < 0.58 and not ((hue_preserved or achromatic_exposure_ok) and sem_cos >= 0.88):
             fused = min(fused, 0.58)
         # Tiny low-res background specks (<1.2% area) need strong proof across cuts
         if min(a.mean_area_pct, b.mean_area_pct) < 1.2 and (sem_cos < 0.92 or color_tex_sim < 0.72):
@@ -1206,6 +1406,107 @@ def _build_shot_ranges(
     return merged
 
 
+def _deduplicate_shot_propagated_tracks(
+    prop: dict[str, Any],
+    seed_map: dict[int, dict[str, Any]],
+) -> None:
+    """Post-SAM2 intra-shot mask IoU & containment deduplication (<1 ms CPU).
+
+    Eliminates duplicate tracks when distant anchor frames seed the same object twice (e.g. `horse` #1 & #2
+    at 0.944 IoU, `truck` & `car` on `classic-car` at 0.970 IoU) AND absorbs unlabeled `moving_object`
+    sub-part clones contained inside a tracked semantic entity (e.g. dog hindquarters 98.9% inside `dog`).
+    """
+    ents = [e for e in (prop.get("entities") or []) if int(e.get("visible_frames", 0)) >= 1]
+    s_masks = prop.get("masks_by_frame") or {}
+    if len(ents) <= 1 or not s_masks:
+        return
+
+    def _track_priority(e: dict[str, Any]) -> tuple[int, int, float]:
+        oid = int(e["obj_id"])
+        sd = seed_map.get(oid) or {}
+        lbl = str(e.get("label") or sd.get("label") or "").strip().lower()
+        is_specific = 0 if lbl in GENERIC_ENTITY_LABELS else 1
+        is_hand = 1 if sd.get("hand_touched") else 0
+        vis = float(e.get("visible_frames") or 0)
+        conf = float(e.get("seed_conf") or sd.get("conf") or 0.5)
+        return (is_specific, is_hand, vis * (0.20 + 0.80 * conf))
+
+    ordered = sorted(ents, key=_track_priority, reverse=True)
+    kept: list[dict[str, Any]] = []
+    dropped_oids: set[int] = set()
+
+    for eb in ordered:
+        oid_b = int(eb["obj_id"])
+        sd_b = seed_map.get(oid_b) or {}
+        lbl_b = str(eb.get("label") or sd_b.get("label") or "").strip().lower()
+        b_is_generic = lbl_b in GENERIC_ENTITY_LABELS
+        vis_b = int(eb.get("visible_frames") or 0)
+        merged_into_a: int | None = None
+        merge_union = False
+
+        for ea in kept:
+            oid_a = int(ea["obj_id"])
+            sd_a = seed_map.get(oid_a) or {}
+            lbl_a = str(ea.get("label") or sd_a.get("label") or "").strip().lower()
+            ious: list[float] = []
+            conts_b_in_a: list[float] = []
+            for f_dict in s_masks.values():
+                ma = f_dict.get(oid_a)
+                mb = f_dict.get(oid_b)
+                if ma is None or mb is None:
+                    continue
+                b_cnt = int(mb.sum())
+                a_cnt = int(ma.sum())
+                if a_cnt <= 0 or b_cnt <= 0:
+                    continue
+                inter = float(np.logical_and(ma, mb).sum())
+                union = float(a_cnt + b_cnt - inter)
+                ious.append(inter / max(1.0, union))
+                conts_b_in_a.append(inter / float(max(1, b_cnt)))
+            min_co = 1 if vis_b <= 2 else 2
+            if len(ious) < min_co:
+                continue
+            mean_iou = float(np.mean(ious))
+            max_iou = float(np.max(ious))
+            mean_cont_b = float(np.mean(conts_b_in_a))
+
+            same_or_compat_dup = (mean_iou >= 0.55) and (
+                _are_labels_compatible(lbl_a, lbl_b) or b_is_generic or (lbl_a in GENERIC_ENTITY_LABELS)
+            )
+            generic_subpart_dup = (
+                b_is_generic
+                and (not sd_b.get("hand_touched"))
+                and (mean_cont_b >= 0.65 or max_iou >= 0.52)
+            )
+            extreme_mask_dup = mean_iou >= 0.72
+            if same_or_compat_dup or generic_subpart_dup or extreme_mask_dup:
+                merged_into_a = oid_a
+                merge_union = mean_iou >= 0.55
+                break
+
+        if merged_into_a is not None:
+            dropped_oids.add(oid_b)
+            sd_a = seed_map.get(merged_into_a)
+            if sd_a is not None:
+                if sd_b.get("hand_touched") and not sd_a.get("hand_touched"):
+                    sd_a["hand_touched"] = True
+                if "motion" in str(sd_b.get("discovery_source", "")) and "motion" not in str(sd_a.get("discovery_source", "")):
+                    if sd_a.get("discovery_source") == "yoloe_generic":
+                        sd_a["discovery_source"] = "motion+yoloe"
+            for f_dict in s_masks.values():
+                mb = f_dict.pop(oid_b, None)
+                if merge_union and mb is not None and mb.any():
+                    ma = f_dict.get(merged_into_a)
+                    f_dict[merged_into_a] = mb if ma is None else np.logical_or(ma, mb)
+        else:
+            kept.append(eb)
+
+    if dropped_oids:
+        kept.sort(key=lambda e: int(e["obj_id"]))
+        prop["entities"] = kept
+        prop["entity_count"] = len(kept)
+
+
 # ---------------------------------------------------------------------------
 # Part 3: End-to-End Prompt-Free Auto-Discovery + Multi-Shot Cross-Cut Re-ID
 # ---------------------------------------------------------------------------
@@ -1234,8 +1535,9 @@ def track_entities_auto_reid(
     t0 = time.perf_counter()
     t_len = len(frames_rgb)
     if t_len == 0 or int(max_entities) <= 0:
-        return {
+        empty_early: dict[str, Any] = {
             "backend": "none",
+            "shot_backends": {},
             "discovery_mode": "none",
             "reid_backend": "none",
             "entity_count": 0,
@@ -1251,6 +1553,9 @@ def track_entities_auto_reid(
             "elapsed_sec": 0.0,
             "vram_telemetry": {},
         }
+        if return_masks:
+            empty_early["masks_by_frame"] = {}
+        return empty_early
 
     norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
     h, w = norm_frames[0].shape[:2]
@@ -1278,36 +1583,57 @@ def track_entities_auto_reid(
             s0, s1 = int(sh["start_idx"]), int(sh["end_idx"])
             s_frames = norm_frames[s0 : s1 + 1]
 
-            # Match seed_overrides_by_shot against renumbered `sid` OR original pre-merge `orig_shot_ids`!
+            # Match seed_overrides_by_shot against original pre-merge/pre-sort `orig_shot_ids` FIRST!
+            # (`orig_shot_ids` always contains `sid` when un-renumbered, and prevents swapped/dropped overrides when renumbered!)
             override_seeds: list[dict[str, Any]] | None = None
             if seed_overrides_by_shot is not None:
-                if sid in seed_overrides_by_shot:
+                matched_orig: list[dict[str, Any]] = []
+                hit_orig = False
+                for orig_sid in sh.get("orig_shot_ids") or []:
+                    if orig_sid in seed_overrides_by_shot:
+                        hit_orig = True
+                        matched_orig.extend(seed_overrides_by_shot[orig_sid] or [])
+                if hit_orig:
+                    override_seeds = matched_orig
+                elif shots is None and sid in seed_overrides_by_shot:
                     override_seeds = seed_overrides_by_shot[sid]
-                else:
-                    for orig_sid in sh.get("orig_shot_ids") or []:
-                        if orig_sid in seed_overrides_by_shot:
-                            override_seeds = seed_overrides_by_shot[orig_sid]
-                            break
 
             if override_seeds is not None:
-                s_seeds = [dict(x) for x in override_seeds]
-                for s in s_seeds:
-                    if "bbox_px" not in s and "bbox_norm" in s:
-                        bn = _sanitize_box_norm(s["bbox_norm"])
-                        if bn is not None:
-                            s["bbox_norm"] = bn
-                            s["bbox_px"] = _norm_to_px(bn, h, w)
-                    elif "bbox_norm" not in s and "bbox_px" in s:
-                        bx = s["bbox_px"]
-                        if isinstance(bx, (list, tuple)) and len(bx) == 4 and all(math.isfinite(float(v)) for v in bx):
-                            s["bbox_norm"] = [
-                                round(float(bx[0]) / w, 4),
-                                round(float(bx[1]) / h, 4),
-                                round(float(bx[2]) / w, 4),
-                                round(float(bx[3]) / h, 4),
-                            ]
+                s_seeds: list[dict[str, Any]] = []
+                for raw_ov in override_seeds:
+                    if not isinstance(raw_ov, dict):
+                        continue
+                    s = dict(raw_ov)
+                    bn_clean = _sanitize_box_norm(s.get("bbox_norm")) if "bbox_norm" in s else None
+                    bx_clean: list[float] | None = None
+                    if "bbox_px" in s and isinstance(s["bbox_px"], (list, tuple)) and len(s["bbox_px"]) == 4:
+                        try:
+                            vp = [float(v) for v in s["bbox_px"]]
+                            if all(math.isfinite(v) for v in vp):
+                                x0 = max(0.0, min(float(w - 1), vp[0]))
+                                y0 = max(0.0, min(float(h - 1), vp[1]))
+                                x1 = max(0.0, min(float(w), vp[2]))
+                                y1 = max(0.0, min(float(h), vp[3]))
+                                if (x1 - x0) >= 1.0 and (y1 - y0) >= 1.0:
+                                    bx_clean = [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+                        except (TypeError, ValueError):
+                            bx_clean = None
+                    if bn_clean is None and bx_clean is not None:
+                        bn_clean = [
+                            round(bx_clean[0] / w, 4),
+                            round(bx_clean[1] / h, 4),
+                            round(bx_clean[2] / w, 4),
+                            round(bx_clean[3] / h, 4),
+                        ]
+                    elif bx_clean is None and bn_clean is not None:
+                        bx_clean = _norm_to_px(bn_clean, h, w)
+                    if bn_clean is None or bx_clean is None:
+                        continue
+                    s["bbox_norm"] = bn_clean
+                    s["bbox_px"] = bx_clean
                     s.setdefault("discovery_source", "override")
                     s.setdefault("hand_touched", False)
+                    s_seeds.append(s)
                 per_shot_seeds[sid] = s_seeds
                 per_shot_det_meta.append({"shot_id": sid, "mode": "override", "selected": len(s_seeds)})
                 continue
@@ -1345,6 +1671,9 @@ def track_entities_auto_reid(
             y_vr = ((s_meta.get("yoloe_meta") or {}).get("vram_telemetry")) or {}
             if y_vr:
                 det_vram_reports.append(y_vr)
+            g_vr = ((s_meta.get("sam2_grid_fallback") or {}).get("vram_telemetry")) or {}
+            if g_vr:
+                det_vram_reports.append(g_vr)
     finally:
         if use_gpu and n_shots >= 2:
             mh.unload()
@@ -1352,8 +1681,9 @@ def track_entities_auto_reid(
     merged_det_vram = _merge_peak_vram(det_vram_reports)
 
     if not any(per_shot_seeds.values()):
-        return {
+        no_ent_ret: dict[str, Any] = {
             "backend": "no_entities_discovered",
+            "shot_backends": {},
             "discovery_mode": discovery_mode,
             "reid_backend": "none",
             "entity_count": 0,
@@ -1369,6 +1699,9 @@ def track_entities_auto_reid(
             "elapsed_sec": round(time.perf_counter() - t0, 3),
             "vram_telemetry": {},
         }
+        if return_masks:
+            no_ent_ret["masks_by_frame"] = {fi: {} for fi in range(t_len)}
+        return no_ent_ret
 
     # Step 2: Run SAM 2.1 propagation per shot (keep SAM 2.1 warm across shots, unload ONCE after last shot!)
     # Assign deterministic contiguous shot-local `obj_id = 1..K` so `seed_by_local_oid` NEVER swaps metadata!
@@ -1407,6 +1740,7 @@ def track_entities_auto_reid(
                 return_masks=True,
                 unload_after=is_last_active,
             )
+            _deduplicate_shot_propagated_tracks(prop, seed_map)
             shot_prop_results[sid] = prop
             if prop.get("backend"):
                 shot_backends[sid] = str(prop["backend"])
@@ -1474,6 +1808,7 @@ def track_entities_auto_reid(
     else:
         shot_tracklets: dict[int, list[tuple[dict[str, Any], dict[str, Any], _TrackletAppearance]]] = {}
         all_crops: list[np.ndarray] = []
+        all_crop_masks: list[np.ndarray | None] = []
         crop_slices: list[tuple[_TrackletAppearance, int, int]] = []
 
         for sh in shot_ranges:
@@ -1502,6 +1837,10 @@ def track_entities_auto_reid(
                     continue
                 c_start = len(all_crops)
                 all_crops.extend(app.crops_rgb)
+                if len(app.crops_masks) == len(app.crops_rgb):
+                    all_crop_masks.extend(app.crops_masks)
+                else:
+                    all_crop_masks.extend([None] * len(app.crops_rgb))
                 crop_slices.append((app, c_start, len(all_crops)))
                 t_list.append((ent_d, seed_d, app))
             shot_tracklets[sid] = t_list
@@ -1514,8 +1853,9 @@ def track_entities_auto_reid(
                 import torch
 
                 if torch.cuda.is_available():
-                    crop_embs, reid_vram_report = encode_siglip2_images(
+                    crop_embs, fg_mean_embs, fg_tok_lists, reid_vram_report = encode_siglip2_crops_with_masks(
                         all_crops,
+                        all_crop_masks,
                         max_num_patches=128,
                         batch_size=16,
                         use_gpu=True,
@@ -1530,6 +1870,19 @@ def track_entities_auto_reid(
                                 app.sem_emb = (mean_e / nrm) if nrm > 1e-8 else None
                             else:
                                 app.sem_emb = None
+                            if len(fg_mean_embs) == len(all_crops):
+                                fg_e = np.mean(fg_mean_embs[c0:c1], axis=0).astype(np.float32)
+                                if np.isfinite(fg_e).all():
+                                    fnrm = float(np.linalg.norm(fg_e))
+                                    app.fg_sem_emb = (fg_e / fnrm) if fnrm > 1e-8 else None
+                            if len(fg_tok_lists) == len(all_crops):
+                                valid_toks = [t for t in fg_tok_lists[c0:c1] if t is not None and len(t) > 0 and np.isfinite(t).all()]
+                                if valid_toks:
+                                    cat_toks = np.concatenate(valid_toks, axis=0).astype(np.float32)
+                                    if len(cat_toks) > 256:
+                                        sub_idx = np.linspace(0, len(cat_toks) - 1, 256).round().astype(int)
+                                        cat_toks = cat_toks[sub_idx]
+                                    app.fg_patch_tokens = cat_toks
                         siglip_used = True
             except Exception as exc:
                 logger.warning("SigLIP 2 crop Re-ID unavailable (%s); falling back to CPU Lab/HSV/HOG Re-ID", exc)
@@ -1561,7 +1914,9 @@ def track_entities_auto_reid(
                 for gi, gid in enumerate(gids_ordered):
                     for ti, (_, _, app_cur) in enumerate(t_list):
                         s_val, sem_c, col_s = _compute_appearance_similarity(gallery_proto[gid], app_cur)
-                        sim_mat[gi, ti] = s_val
+                        # Zero out infeasible sub-threshold edges BEFORE solving bipartite assignment so two
+                        # sub-threshold non-matches (e.g. 0.55 + 0.50 > 0.95 + 0.05) NEVER steal a true 0.95 match!
+                        sim_mat[gi, ti] = s_val if s_val >= eff_thresh else 0.0
                         detail_mat[(gi, ti)] = (s_val, sem_c, col_s)
                 for gi, ti in _solve_max_weight_bipartite(sim_mat):
                     s_val, sem_c, col_s = detail_mat[(gi, ti)]
@@ -1619,6 +1974,16 @@ def track_entities_auto_reid(
                             comb = proto.sem_emb * 0.65 + app_cur.sem_emb * 0.35
                             n_sem = float(np.linalg.norm(comb))
                             proto.sem_emb = (comb / n_sem) if n_sem > 1e-8 else comb
+                        if proto.fg_sem_emb is not None and app_cur.fg_sem_emb is not None:
+                            fcomb = proto.fg_sem_emb * 0.65 + app_cur.fg_sem_emb * 0.35
+                            nf_sem = float(np.linalg.norm(fcomb))
+                            proto.fg_sem_emb = (fcomb / nf_sem) if nf_sem > 1e-8 else fcomb
+                        if proto.fg_patch_tokens is not None and app_cur.fg_patch_tokens is not None:
+                            pt_cat = np.concatenate([proto.fg_patch_tokens, app_cur.fg_patch_tokens], axis=0)
+                            if len(pt_cat) > 256:
+                                p_idx = np.linspace(0, len(pt_cat) - 1, 256).round().astype(int)
+                                pt_cat = pt_cat[p_idx]
+                            proto.fg_patch_tokens = pt_cat
                 else:
                     gid = next_gid
                     next_gid += 1

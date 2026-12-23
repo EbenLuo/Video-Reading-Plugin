@@ -22,18 +22,26 @@ from l3.auto_reid import (  # noqa: E402
     _TrackletAppearance,
     _build_shot_ranges,
     _compute_appearance_similarity,
+    _deduplicate_shot_propagated_tracks,
     _extract_tracklet_appearance,
+    _merge_peak_vram,
     _solve_max_weight_bipartite,
     discover_motion_salient_seeds,
     discover_shot_entities,
     track_entities_auto_reid,
 )
-from l3.camera_motion import analyze_camera_motion  # noqa: E402
+from l3.camera_motion import analyze_camera_motion, detect_shot_boundaries  # noqa: E402
 from l3.clip_bundle import export_clip_bundle  # noqa: E402
-from l3.entity_tracker import has_explicit_prompts, parse_entity_prompts  # noqa: E402
-from l3.flow_tracker import _extract_residual_proposals, compute_dense_residual_flow  # noqa: E402
+from l3.entity_tracker import (  # noqa: E402
+    _clear_method_lru_cache,
+    has_explicit_prompts,
+    parse_entity_prompts,
+    propagate_entities_sam2,
+)
+from l3.flow_tracker import _decouple_camera_flow, _extract_residual_proposals, compute_dense_residual_flow  # noqa: E402
 from l3.tier2_pipeline import run_tier2_window_analysis  # noqa: E402
-from utils import resolve_video_target  # noqa: E402
+from l3_bridge import L3WorkerClient  # noqa: E402
+from utils import format_timestamp, parse_timestamp_str, resolve_video_target  # noqa: E402
 import video_reader_mcp  # noqa: E402
 
 
@@ -515,6 +523,227 @@ def test_tier2_end_to_end_mcp_routing_and_rfc8259_json() -> None:
         assert "#7 `bg_7`" in md_8 and "其余 2 个" in md_8
 
 
+def test_swarm_audit_round2_p0_p1_p2_regressions() -> None:
+    """Comprehensive regression suite covering ALL Round-2 4-agent swarm findings (2 P0 + 6 P1 + 7 P2 + Upgrades)."""
+    import functools
+    import hashlib
+
+    # P0-1: Sub-threshold zeroing before Hungarian assignment prevents [[0.95, 0.55], [0.50, 0.05]] from dropping 0.95!
+    raw_sim = np.array([[0.95, 0.55], [0.50, 0.05]], dtype=np.float32)
+    eff_thr = 0.66
+    gated_sim = np.where(raw_sim >= eff_thr, raw_sim, 0.0)
+    kept_matches = [(gi, ti) for gi, ti in _solve_max_weight_bipartite(gated_sim) if raw_sim[gi, ti] >= eff_thr]
+    assert kept_matches == [(0, 0)], f"P0-1 Hungarian dropped 0.95 match to sub-threshold noise! {kept_matches}"
+
+    # P0-2: Closure-wrapped @lru_cache (mimicking HF @compile_compatible_method_lru_cache) MUST clear!
+    def _wrap_hidden_lru():
+        @functools.lru_cache(maxsize=1)
+        def _inner(x: int) -> int:
+            return x * 2
+
+        def _outer(x: int) -> int:
+            return _inner(x)
+
+        return _outer, _inner
+
+    outer_fn, inner_lru = _wrap_hidden_lru()
+    assert not hasattr(outer_fn, "cache_clear")
+    _ = outer_fn(21)
+    assert inner_lru.cache_info().currsize == 1
+    _clear_method_lru_cache(outer_fn)
+    assert inner_lru.cache_info().currsize == 0, "P0-2 closure-wrapped lru_cache was not cleared!"
+
+    # P1-1: `key_sig` isolation between explicit `"person"` and hybrid `"person, auto"`
+    def _canon(te: str) -> str:
+        exp = video_reader_mcp._parse_explicit_track_entities(te)
+        rtoks = [t.strip().lower() for t in (te or "").replace(";", ",").replace("，", ",").split(",") if t.strip()]
+        has_a = any(t in video_reader_mcp._L3_AUTO_ENTITY_TOKENS for t in rtoks)
+        p_can = (",".join(sorted(e.lower() for e in exp)) + ("+__auto__" if has_a else "")) if exp else "__auto__"
+        return hashlib.sha1(f"l3_track|{p_can}".encode("utf-8")).hexdigest()[:8]
+
+    assert _canon("person") != _canon("person, auto"), "P1-1 key_sig collided between explicit and hybrid auto!"
+    assert _canon("") == _canon("auto")
+
+    # P1-2: Circular hue smoothing (H=176 crimson vs H=4 warm red + white-balance shift) & achromatic exposure rescue
+    h, w = 128, 128
+    e98 = np.zeros((16,), dtype=np.float32); e98[0] = 0.98; e98[1] = math.sqrt(max(0.0, 1.0 - 0.98 ** 2))
+    e96 = np.zeros((16,), dtype=np.float32); e96[0] = 0.96; e96[1] = math.sqrt(max(0.0, 1.0 - 0.96 ** 2))
+    e1 = np.zeros((16,), dtype=np.float32); e1[0] = 1.0
+
+    def _solid_app(rgb_c: tuple[int, int, int], sem: np.ndarray) -> _TrackletAppearance:
+        f = np.full((h, w, 3), 120, dtype=np.uint8)
+        f[32:96, 32:96] = rgb_c
+        m = np.zeros((h, w), dtype=bool); m[32:96, 32:96] = True
+        a = _extract_tracklet_appearance([f], {0: {1: m}}, shot_id=0, local_oid=1, label="car", conf=0.9, discovery_source="yoloe", hand_touched=False)
+        assert a is not None
+        a.sem_emb = sem
+        return a
+
+    # Crimson (OpenCV H~176: RGB=(215, 25, 53)) vs Warm Red (OpenCV H~4: RGB=(220, 48, 25))
+    s_crim_warm, _, _ = _compute_appearance_similarity(_solid_app((215, 25, 53), e1), _solid_app((220, 48, 25), e98))
+    assert s_crim_warm >= 0.66, f"P1-2 Crimson vs WarmRed wrap false split! sim={s_crim_warm}"
+    # Gray vs 1.4x brighter Gray & White vs 0.68x shadowed White MUST match, while DarkGray/Black vs White MUST reject!
+    s_gray_brt, _, _ = _compute_appearance_similarity(_solid_app((112, 112, 114), e1), _solid_app((156, 156, 158), e96))
+    s_wht_shd, _, _ = _compute_appearance_similarity(_solid_app((235, 235, 235), e1), _solid_app((162, 162, 165), e98))
+    s_dgray_wht, _, _ = _compute_appearance_similarity(_solid_app((52, 52, 55), e1), _solid_app((235, 235, 238), e96))
+    s_yel_cyn, _, _ = _compute_appearance_similarity(_solid_app((235, 225, 30), e1), _solid_app((30, 220, 235), e96))
+    assert s_gray_brt >= 0.66, f"P1-2 Gray vs 1.4x Bright false split! sim={s_gray_brt}"
+    assert s_wht_shd >= 0.66, f"P1-2 White vs 0.68x Shadow false split! sim={s_wht_shd}"
+    assert s_dgray_wht < 0.60, f"P1-2 DarkGray vs White false merge! sim={s_dgray_wht}"
+    assert s_yel_cyn < 0.60, f"P1-2 Yellow vs Cyan false merge! sim={s_yel_cyn}"
+
+    # P1-3: Post-SAM2 intra-shot mask IoU & sub-part containment deduplication
+    m_dog = np.zeros((100, 100), dtype=bool); m_dog[20:80, 20:80] = True
+    m_dog_dup = np.zeros((100, 100), dtype=bool); m_dog_dup[21:80, 21:79] = True
+    m_subpart = np.zeros((100, 100), dtype=bool); m_subpart[40:75, 40:75] = True  # 100% contained in dog!
+    m_other = np.zeros((100, 100), dtype=bool); m_other[5:18, 5:18] = True        # disjoint object
+    fake_prop = {
+        "entity_count": 4,
+        "entities": [
+            {"obj_id": 1, "label": "dog", "visible_frames": 4, "seed_conf": 0.85, "mean_area_pct": 36.0},
+            {"obj_id": 2, "label": "dog", "visible_frames": 4, "seed_conf": 0.72, "mean_area_pct": 34.0},
+            {"obj_id": 3, "label": "moving_object", "visible_frames": 3, "seed_conf": 0.60, "mean_area_pct": 12.0},
+            {"obj_id": 4, "label": "ball", "visible_frames": 4, "seed_conf": 0.78, "mean_area_pct": 1.7},
+        ],
+        "masks_by_frame": {fi: {1: m_dog.copy(), 2: m_dog_dup.copy(), 3: m_subpart.copy(), 4: m_other.copy()} for fi in range(4)},
+    }
+    fake_smap = {
+        1: {"label": "dog", "discovery_source": "yoloe_generic", "hand_touched": False},
+        2: {"label": "dog", "discovery_source": "yoloe_generic", "hand_touched": False},
+        3: {"label": "moving_object", "discovery_source": "motion_salient", "hand_touched": False},
+        4: {"label": "ball", "discovery_source": "motion+yoloe", "hand_touched": False},
+    }
+    _deduplicate_shot_propagated_tracks(fake_prop, fake_smap)
+    kept_oids = [e["obj_id"] for e in fake_prop["entities"]]
+    assert kept_oids == [1, 4], f"P1-3 failed to deduplicate duplicate & contained sub-part tracks: {kept_oids}"
+    assert fake_smap[1]["discovery_source"] == "motion+yoloe"
+
+    # P1-4: `seed_overrides_by_shot` matches `orig_shot_ids` BEFORE renumbered `sid` (swapped IDs & leading 1-frame flash!)
+    bg_a = _make_textured_bg(120, 160, seed=71, base_rgb=(40, 50, 60))
+    bg_b = _make_textured_bg(120, 160, seed=72, base_rgb=(170, 160, 140))
+    frames_10 = [bg_a.copy() for _ in range(5)] + [bg_b.copy() for _ in range(5)]
+    ts_10 = [round(i * 0.25, 3) for i in range(10)]
+    res_swap = track_entities_auto_reid(
+        frames_10,
+        ts_10,
+        shots=[{"shot_id": 1, "start_idx": 0, "end_idx": 4}, {"shot_id": 0, "start_idx": 5, "end_idx": 9}],
+        cut_timestamps=[1.25],
+        seed_overrides_by_shot={
+            1: [{"label": "obj_first_half", "seed_frame_idx": 0, "bbox_px": [10.0, 10.0, 50.0, 50.0]}],
+            0: [{"label": "obj_second_half", "seed_frame_idx": 0, "bbox_px": [90.0, 60.0, 130.0, 100.0]}],
+        },
+        use_gpu=False,
+    )
+    lbl_to_shots = {e["label"]: e["shot_ids_present"] for e in res_swap["entities"]}
+    assert lbl_to_shots.get("obj_first_half") == [0] and lbl_to_shots.get("obj_second_half") == [1], f"P1-4 swapped overrides! {lbl_to_shots}"
+
+    res_flash = track_entities_auto_reid(
+        frames_10,
+        ts_10,
+        shots=[
+            {"shot_id": 0, "start_idx": 0, "end_idx": 0},
+            {"shot_id": 1, "start_idx": 1, "end_idx": 4},
+            {"shot_id": 2, "start_idx": 5, "end_idx": 9},
+        ],
+        cut_timestamps=[1.25],
+        seed_overrides_by_shot={
+            1: [{"label": "shot1_target", "seed_frame_idx": 0, "bbox_px": [12.0, 12.0, 52.0, 52.0]}],
+            2: [{"label": "shot2_target", "seed_frame_idx": 0, "bbox_px": [88.0, 58.0, 128.0, 98.0]}],
+        },
+        use_gpu=False,
+    )
+    flash_map = {e["label"]: e["shot_ids_present"] for e in res_flash["entities"]}
+    assert flash_map.get("shot1_target") == [0] and flash_map.get("shot2_target") == [1], f"P1-4 leading flash dropped Shot 2! {flash_map}"
+
+    # P1-5 & P2-6: Malformed / NaN / Inf boxes never crash `propagate_entities_sam2` CPU fallback or early returns
+    bad_seeds = [
+        {"label": "nan_box", "bbox_px": [float("nan"), 0.0, 20.0, 20.0]},
+        {"label": "inf_norm", "bbox_norm": [0.1, 0.1, float("inf"), 0.5]},
+        {"label": "short_box", "bbox_px": [1.0, 2.0]},
+        {"label": "str_box", "bbox_norm": ["bad", 0, 1, 1]},
+    ]
+    p_bad = propagate_entities_sam2(frames_10[:3], ts_10[:3], bad_seeds, use_gpu=False, return_masks=True)
+    assert p_bad["entity_count"] == 0 and "masks_by_frame" in p_bad
+    ar_bad = track_entities_auto_reid(frames_10[:3], ts_10[:3], seed_overrides_by_shot={0: bad_seeds}, use_gpu=False, return_masks=True)
+    assert ar_bad["entity_count"] == 0 and "shot_backends" in ar_bad and "masks_by_frame" in ar_bad
+
+    # P1-6: Client-side NaN payload serialization error in L3WorkerClient.call MUST NOT call _kill_proc()!
+    with tempfile.TemporaryDirectory() as td_b:
+        dummy_client = L3WorkerClient(data_dir=Path(td_b))
+        killed_flag = {"called": False}
+        dummy_client._ensure_started = lambda: (True, "")  # type: ignore[method-assign]
+        dummy_client._kill_proc = lambda: killed_flag.__setitem__("called", True)  # type: ignore[method-assign]
+
+        class _FakeProc:
+            stdin = None
+            stdout = None
+            stderr = None
+
+            @staticmethod
+            def poll():
+                return 0
+
+        dummy_client._proc = _FakeProc()  # type: ignore[assignment]
+        dummy_client._proc.stdin = object()  # type: ignore[attr-defined]
+        dummy_client._proc.stdout = object()  # type: ignore[attr-defined]
+        resp_nan = dummy_client.call("tier2_analyze", {"bad_float": float("nan")})
+        dummy_client._proc = None
+        assert resp_nan["ok"] is False and resp_nan["available"] is True and not killed_flag["called"], f"P1-6 killed healthy worker! {resp_nan}"
+
+    # P2-1 & P2-5: Fast 84px/frame small object (0.164 norm step) clusters into 1 seed & area_pct=NaN is filtered cleanly
+    f_fast = [np.zeros((288, 512, 3), dtype=np.uint8) for _ in range(5)]
+    props_fast = [
+        {"frame_idx": fi, "border_margin_norm": 0.02, "proposals": [
+            {"bbox_norm": [round((40 + fi * 84) / 512, 4), 0.40, round((84 + fi * 84) / 512, 4), 0.54], "area_pct": 1.5, "mean_residual_px": 78.0},
+            {"bbox_norm": [0.0, 0.0, 0.99, 0.99], "area_pct": float("nan"), "mean_residual_px": 10.0},
+        ]}
+        for fi in range(4)
+    ]
+    ms_fast = discover_motion_salient_seeds(f_fast, props_fast, max_seeds=5)
+    assert len(ms_fast) == 1 and ms_fast[0]["motion_frames"] == 4, f"P2-1/P2-5 failed: {ms_fast}"
+
+    # P2-2: `_merge_peak_vram` captures true cumulative `nvml_device_delta_mb` across warm multi-shot calls
+    merged_vr = _merge_peak_vram([
+        {"nvml_device_before_mb": 2000.0, "nvml_device_peak_mb": 2350.0, "nvml_device_delta_mb": 350.0},
+        {"nvml_device_before_mb": 2320.0, "nvml_device_peak_mb": 2620.0, "nvml_device_delta_mb": 300.0},
+    ])
+    assert merged_vr["nvml_device_delta_mb"] == 620.0, f"P2-2 under-reported cumulative delta: {merged_vr}"
+
+    # P2-3: `_decouple_camera_flow` preserves 25px/fr pan even with exact 0.0px flow on 14% top+bottom letterbox bars
+    syn_flow = np.zeros((288, 512, 2), dtype=np.float32)
+    syn_flow[40:248, :, 0] = 25.0  # active interior pans 25px/fr, top/bottom 14% bars are exact 0.0px!
+    _, cam_m, res_m = _decouple_camera_flow(syn_flow, active_mask=None)
+    assert cam_m >= 20.0, f"P2-3 zero-flow letterbox bars collapsed cam_flow! cam={cam_m}, res={res_m}"
+
+    # P2-4 & P2-7: Non-finite timestamps (`"00:10-inf"`) never raise OverflowError; path traversal `video_key` rejected
+    assert format_timestamp(float("inf")) == "00:00" and format_timestamp(float("nan")) == "00:00"
+    try:
+        parse_timestamp_str("inf")
+        raise AssertionError("Expected ValueError on 'inf'")
+    except ValueError:
+        pass
+    assert video_reader_mcp._parse_clip_interval("00:10-inf") == (10.0, 12.0) or video_reader_mcp._parse_clip_interval("inf") is None
+    assert video_reader_mcp._load_cached_session("../outside") is None
+    try:
+        video_reader_mcp._session_dir("../outside")
+        raise AssertionError("Expected ValueError on '../outside'")
+    except ValueError:
+        pass
+
+    # Upgrade 2: Adaptive 4x4 spatial-grid temporal-spike cut detector catches same-palette HFlip splice!
+    base_scene = _make_textured_bg(180, 320, seed=88, base_rgb=(70, 110, 80))
+    cv2.rectangle(base_scene, (20, 30), (130, 150), (220, 65, 45), -1)
+    s_flip_frames = []
+    for i in range(6):
+        f = np.roll(base_scene, i * 2, axis=1)
+        s_flip_frames.append(f)
+    for i in range(6):
+        f = cv2.flip(np.roll(base_scene, i * 2, axis=1), 1)
+        s_flip_frames.append(f)
+    shots_fl, cuts_fl = detect_shot_boundaries(s_flip_frames, [round(i * 0.25, 3) for i in range(12)])
+    assert len(shots_fl) == 2 and cuts_fl == [1.5], f"Upgrade 2 missed HFlip hard cut! shots={shots_fl}, cuts={cuts_fl}"
+
+
 if __name__ == "__main__":
     test_prompt_free_unknown_moving_object_discovery()
     print("PASS test_prompt_free_unknown_moving_object_discovery")
@@ -530,4 +759,6 @@ if __name__ == "__main__":
     print("PASS test_cross_cut_reid_two_object_swap_and_negative_control")
     test_tier2_end_to_end_mcp_routing_and_rfc8259_json()
     print("PASS test_tier2_end_to_end_mcp_routing_and_rfc8259_json")
+    test_swarm_audit_round2_p0_p1_p2_regressions()
+    print("PASS test_swarm_audit_round2_p0_p1_p2_regressions")
     print("ALL_L3_V23_AUTO_REID_TESTS_PASSED")

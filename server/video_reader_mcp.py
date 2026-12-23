@@ -123,14 +123,30 @@ mcp = MCPServer(
 )
 
 
+def _sanitize_video_key(video_key: str) -> str:
+    vk = (video_key or "").strip()
+    if not vk or ".." in vk or "/" in vk or "\\" in vk or ":" in vk or "\x00" in vk:
+        raise ValueError(f"Invalid video_key: {video_key!r}")
+    cache_root = (get_data_dir() / "cache").resolve()
+    cand = (cache_root / vk).resolve()
+    if cand == cache_root or not cand.is_relative_to(cache_root):
+        raise ValueError(f"Unsafe video_key outside cache root: {video_key!r}")
+    return vk
+
+
 def _session_dir(video_key: str) -> Path:
-    d = get_data_dir() / "cache" / video_key
+    vk = _sanitize_video_key(video_key)
+    d = get_data_dir() / "cache" / vk
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def _load_cached_session(video_key: str) -> dict[str, Any] | None:
-    sfile = get_data_dir() / "cache" / video_key / "session.json"
+    try:
+        vk = _sanitize_video_key(video_key)
+    except ValueError:
+        return None
+    sfile = get_data_dir() / "cache" / vk / "session.json"
     if not sfile.exists():
         return None
     try:
@@ -1116,11 +1132,11 @@ def read_video_segment(
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
-        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`、`"clip"`、`"motion"`、`"panorama"`、`"frames"`，以及可选 L3 GPU 模式 `"l3_track"`（支持无提示自动发现运动显著/被手触碰的未知物体 + 跨切镜视觉 Re-ID 保号 + SAM 2.1 跨遮挡追踪 + CoTracker3 长程点追踪 + 相机解耦光流 + 原生切片包）与 `"l3_bundle"`（快速导出带音轨 H.264/AAC + 0.25x 慢放 + 全跨度联系表 + Sidecar）
+        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`、`"clip"`、`"motion"`、`"panorama"`、`"frames"`，以及可选 L3 GPU 模式 `"l3_track"`（支持无提示自动发现运动显著/开放类别目标 + 跨切镜视觉 Re-ID 保号 + SAM 2.1 跨遮挡追踪 + CoTracker3 长程点追踪 + 相机解耦光流 + 原生切片包）与 `"l3_bundle"`（快速导出带音轨 H.264/AAC + 0.25x 慢放 + 全跨度联系表 + Sidecar）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
-        track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"hand, wrench"`）；留空或传入 `"auto"` 且 `zoom_mode="l3_track"` 时自动启用**无提示实体发现**（自动锁定运动显著与被手触碰的未知物体，并跨切镜 Re-ID 保号）；传入具体词表时自动拉起 L3 Tier-2 跨遮挡与跨切镜追踪（无 GPU Worker 时自动优雅回退至路线 A）
+        track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"cup, wrench"`）；留空或传入 `"auto"` 且 `zoom_mode="l3_track"` 时自动启用**无提示实体发现**（基于相机解耦运动显著性与通用超类自动锁定目标并跨切镜 Re-ID 保号；注：手物交互 HOI 为实验特性，实拍裸手视频主要依赖运动与通用语义发现）；传入具体词表时自动拉起 L3 Tier-2 跨遮挡与跨切镜追踪（无 GPU Worker 时自动优雅回退至路线 A）
         prediction: 可选，先猜后看（Predict–Verify）协议：在读取本段前写下你的 1~2 句预期，引擎将自动把它与本段实际发生的视觉事件、音画矛盾和代码变更做对照
     """
     session = _load_cached_session(video_key.strip())
@@ -1240,7 +1256,17 @@ def read_video_segment(
 
                 is_fast_bundle = (z_mode == "l3_bundle") and (not explicit_entities)
                 eff_action = "l3_bundle" if is_fast_bundle else "l3_track"
-                prompt_canon = ",".join(sorted(e.lower() for e in explicit_entities)) if explicit_entities else "__auto__"
+                raw_toks = [
+                    t.strip().lower()
+                    for t in (track_entities or "").replace(";", ",").replace("，", ",").split(",")
+                    if t.strip()
+                ]
+                has_auto_tok = any(t in _L3_AUTO_ENTITY_TOKENS for t in raw_toks)
+                prompt_canon = (
+                    ",".join(sorted(e.lower() for e in explicit_entities)) + ("+__auto__" if has_auto_tok else "")
+                    if explicit_entities
+                    else "__auto__"
+                )
                 key_sig = hashlib.sha1(f"{eff_action}|{prompt_canon}".encode("utf-8")).hexdigest()[:8]
                 t2_dir = sdir / "l3" / f"tier2_{int(round(c_st * 10))}_{int(round(c_en * 10))}_{key_sig}"
 

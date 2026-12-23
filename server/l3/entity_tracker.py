@@ -361,6 +361,28 @@ def _load_sam2_video_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str =
     return {"model": model, "processor": proc, "dtype": dtype, "device": device}
 
 
+def _clear_method_lru_cache(fn: Any) -> None:
+    """Clears both direct `@lru_cache` functions and HF `@compile_compatible_method_lru_cache` closures."""
+    if fn is None:
+        return
+    if hasattr(fn, "cache_clear"):
+        try:
+            fn.cache_clear()
+        except Exception:
+            pass
+        return
+    for cell in getattr(fn, "__closure__", None) or ():
+        try:
+            inner = cell.cell_contents
+        except ValueError:
+            continue
+        if hasattr(inner, "cache_clear"):
+            try:
+                inner.cache_clear()
+            except Exception:
+                pass
+
+
 def _cleanup_sam2_bundle(bundle: Any) -> None:
     """Releases SAM 2.1 GPU model weights AND clears HF transformers CUDA lru_cache position embeddings."""
     if isinstance(bundle, dict):
@@ -371,23 +393,202 @@ def _cleanup_sam2_bundle(bundle: Any) -> None:
             except Exception:
                 pass
         bundle.clear()
-    # Clear HF SAM 2.1 module-level @lru_cache CUDA sine position tables (~32.5 MB alloc / 48 MB reserved)
+    # Clear HF SAM 2.1 module-level @compile_compatible_method_lru_cache CUDA sine position tables (~32.5 MB alloc / 50 MB reserved)
     try:
         from transformers.models.sam2.modeling_sam2 import Sam2SinePositionEmbedding
 
-        fn = getattr(Sam2SinePositionEmbedding, "build_sine_position_embedding", None)
-        if fn is not None and hasattr(fn, "cache_clear"):
-            fn.cache_clear()
+        _clear_method_lru_cache(getattr(Sam2SinePositionEmbedding, "build_sine_position_embedding", None))
     except Exception:
         pass
     try:
         from transformers.models.sam2_video.modeling_sam2_video import Sam2VideoPositionEmbeddingSine
 
-        fn = getattr(Sam2VideoPositionEmbeddingSine, "build_sine_position_embedding", None)
-        if fn is not None and hasattr(fn, "cache_clear"):
-            fn.cache_clear()
+        _clear_method_lru_cache(getattr(Sam2VideoPositionEmbeddingSine, "build_sine_position_embedding", None))
     except Exception:
         pass
+
+
+def _load_sam2_image_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str = "cuda") -> dict[str, Any]:
+    import torch
+    from transformers import Sam2Model, Sam2Processor
+
+    paths = apply_l3_cache_env()
+    cache_dir = str(paths.hf_cache / "hub")
+    dtype = (
+        torch.bfloat16
+        if (device == "cuda" and torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        else (torch.float16 if (device == "cuda" and torch.cuda.is_available()) else torch.float32)
+    )
+    try:
+        proc = Sam2Processor.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
+        model = Sam2Model.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True, dtype=dtype).to(device).eval()
+    except Exception:
+        proc = Sam2Processor.from_pretrained(model_id, cache_dir=cache_dir)
+        model = Sam2Model.from_pretrained(model_id, cache_dir=cache_dir, dtype=dtype).to(device).eval()
+    return {"model": model, "processor": proc, "dtype": dtype, "device": device}
+
+
+def discover_sam2_grid_seeds(
+    frame_rgb: np.ndarray,
+    *,
+    seed_frame_idx: int = 0,
+    grid_n: int = 6,
+    extra_points_px: list[tuple[float, float]] | None = None,
+    max_seeds: int = 3,
+    model_id: str = DEFAULT_SAM2_MODEL_ID,
+    host: ModelHost | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Zero-new-weights SAM 2.1 point-grid objectness fallback when YOLOE + optical flow yield 0 seeds."""
+    import torch
+
+    if int(max_seeds) <= 0 or frame_rgb is None or frame_rgb.size == 0 or not torch.cuda.is_available():
+        return [], {"backend": "none", "candidates": 0}
+    t0 = time.perf_counter()
+    norm_rgb = _normalize_rgb_u8(frame_rgb)
+    h, w = norm_rgb.shape[:2]
+    mh = host or get_model_host()
+
+    gn = max(3, min(8, int(grid_n)))
+    xs = np.linspace(w * 0.08, w * 0.92, gn)
+    ys = np.linspace(h * 0.08, h * 0.92, gn)
+    pts: list[tuple[float, float]] = [(float(x), float(y)) for y in ys for x in xs]
+    if extra_points_px:
+        for px, py in extra_points_px[:6]:
+            if math.isfinite(px) and math.isfinite(py):
+                pts.append((max(0.0, min(w - 1.0, float(px))), max(0.0, min(h - 1.0, float(py)))))
+
+    pil_img = Image.fromarray(norm_rgb)
+    raw_cands: list[dict[str, Any]] = []
+    vram_rep: dict[str, Any] = {}
+    chunk_size = 16
+
+    try:
+        with mh.stage(
+            f"p2_sam2_grid_fallback_{gn}x{gn}",
+            f"{model_id}_img",
+            lambda: _load_sam2_image_bundle(model_id, device="cuda"),
+            on_gpu=True,
+            unload_after=True,
+            cleanup=_cleanup_sam2_bundle,
+        ) as (bundle, rep):
+            model = bundle["model"]
+            proc = bundle["processor"]
+            dtype = bundle["dtype"]
+            enc_in = pv = img_embs = p_enc = out = None
+            try:
+                with torch.inference_mode():
+                    enc_in = proc(images=pil_img, return_tensors="pt")
+                    orig_sizes = enc_in["original_sizes"]
+                    pv = enc_in["pixel_values"].to("cuda", dtype=dtype)
+                    img_embs = model.get_image_embeddings(pv)
+
+                    for ci in range(0, len(pts), chunk_size):
+                        chunk = pts[ci : ci + chunk_size]
+                        in_pts = [[[[px, py]] for px, py in chunk]]
+                        in_lbls = [[[1] for _ in chunk]]
+                        p_enc = proc(
+                            original_sizes=orig_sizes,
+                            input_points=in_pts,
+                            input_labels=in_lbls,
+                            return_tensors="pt",
+                        )
+                        out = model(
+                            image_embeddings=img_embs,
+                            input_points=p_enc["input_points"].to("cuda", dtype=dtype),
+                            input_labels=p_enc["input_labels"].to("cuda"),
+                            multimask_output=True,
+                        )
+                        iou_np = out.iou_scores[0].detach().float().cpu().numpy()
+                        logits_low = out.pred_masks[0].detach().float().cpu()
+                        hi_cnt = (logits_low > 1.0).sum(dim=(-2, -1)).float()
+                        lo_cnt = (logits_low > -1.0).sum(dim=(-2, -1)).float()
+                        stab_np = (hi_cnt / torch.clamp(lo_cnt, min=1.0)).numpy()
+                        for pi in range(len(chunk)):
+                            for mi in range(3):
+                                pred_iou = float(iou_np[pi, mi])
+                                stab = float(stab_np[pi, mi])
+                                if pred_iou < 0.74 or stab < 0.82:
+                                    continue
+                                low_m = (logits_low[pi, mi].numpy() > 0.0).astype(np.uint8)
+                                area_approx = 100.0 * float(low_m.mean())
+                                if area_approx < 0.25 or area_approx > 50.0:
+                                    continue
+                                m_hw = cv2.resize(low_m, (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                                area_pct = 100.0 * float(m_hw.mean())
+                                if area_pct < 0.25 or area_pct > 50.0:
+                                    continue
+                                ys_m, xs_m = np.where(m_hw)
+                                if ys_m.size < 16:
+                                    continue
+                                x0, y0 = int(xs_m.min()), int(ys_m.min())
+                                x1, y1 = int(xs_m.max()) + 1, int(ys_m.max()) + 1
+                                bn = [round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)]
+                                cx, cy = 0.5 * (bn[0] + bn[2]), 0.5 * (bn[1] + bn[3])
+                                center_w = max(0.35, 1.0 - 0.65 * math.hypot(cx - 0.5, cy - 0.5))
+                                b_touch = int(bn[0] <= 0.015) + int(bn[1] <= 0.015) + int(bn[2] >= 0.985) + int(bn[3] >= 0.985)
+                                if b_touch >= 3:
+                                    continue
+                                border_pen = 0.68 if b_touch == 2 else 1.0
+                                dil = cv2.dilate(m_hw.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+                                ring = dil & (~m_hw)
+                                if int(ring.sum()) >= 16:
+                                    c_fg = norm_rgb[m_hw].astype(np.float32).mean(axis=0)
+                                    c_bg = norm_rgb[ring].astype(np.float32).mean(axis=0)
+                                    contrast = float(np.linalg.norm(c_fg - c_bg)) / 120.0
+                                else:
+                                    contrast = 0.3
+                                size_w = 1.0 if 0.5 <= area_pct <= 28.0 else 0.75
+                                sal = (0.45 * pred_iou + 0.25 * stab + 0.30 * min(1.2, contrast)) * center_w * border_pen * size_w
+                                raw_cands.append(
+                                    {
+                                        "_mask": m_hw,
+                                        "_salience": sal,
+                                        "seed_frame_idx": int(seed_frame_idx),
+                                        "label": "sam2_auto_object",
+                                        "conf": round(pred_iou, 4),
+                                        "bbox_norm": bn,
+                                        "bbox_px": [float(x0), float(y0), float(x1), float(y1)],
+                                        "area_norm": round(area_pct / 100.0, 4),
+                                        "discovery_source": "sam2_grid_fallback",
+                                        "motion_px": 0.0,
+                                        "motion_frames": 0,
+                                        "hand_touched": False,
+                                    }
+                                )
+                        del p_enc, out
+                        p_enc = out = None
+                rep.extra.update({"grid_points": len(pts), "raw_masks": len(raw_cands)})
+                vram_rep = rep.to_dict()
+            finally:
+                del enc_in, pv, img_embs, p_enc, out, model, proc, bundle
+    except Exception as exc:
+        logger.warning("SAM 2.1 grid zero-seed fallback skipped (%s)", exc)
+        return [], {"backend": "failed", "error": str(exc)}
+
+    raw_cands.sort(key=lambda c: -float(c["_salience"]))
+    kept: list[dict[str, Any]] = []
+    for c in raw_cands:
+        if len(kept) >= int(max_seeds):
+            break
+        is_dup = False
+        for k in kept:
+            if _box_iou(c["bbox_norm"], k["bbox_norm"]) >= 0.48:
+                inter = float(np.logical_and(c["_mask"], k["_mask"]).sum())
+                union = float(np.logical_or(c["_mask"], k["_mask"]).sum())
+                if inter / max(1.0, union) >= 0.50:
+                    is_dup = True
+                    break
+        if not is_dup:
+            kept.append(c)
+
+    out_seeds = [{k: v for k, v in c.items() if not k.startswith("_")} for c in kept]
+    return out_seeds, {
+        "backend": "sam2_grid_6x6_bf16",
+        "candidates": len(raw_cands),
+        "selected": len(out_seeds),
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "vram_telemetry": vram_rep,
+    }
 
 
 def _render_entities_overlay(
@@ -559,7 +760,7 @@ def propagate_entities_sam2(
     t0 = time.perf_counter()
     t_len = len(frames_rgb)
     if t_len == 0 or not seeds:
-        return {
+        empty_ret: dict[str, Any] = {
             "backend": "none",
             "entity_count": 0,
             "entities": [],
@@ -568,41 +769,105 @@ def propagate_entities_sam2(
             "elapsed_sec": 0.0,
             "vram_telemetry": {},
         }
+        if return_masks:
+            empty_ret["masks_by_frame"] = {}
+        return empty_ret
 
     norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
     h, w = norm_frames[0].shape[:2]
+
+    def _sanitize_seed_boxes(seed_d: dict[str, Any]) -> tuple[list[float], list[float]] | None:
+        raw_px = seed_d.get("bbox_px")
+        raw_nm = seed_d.get("bbox_norm")
+        px_ok: list[float] | None = None
+        nm_ok: list[float] | None = None
+        if isinstance(raw_px, (list, tuple)) and len(raw_px) == 4:
+            try:
+                vp = [float(v) for v in raw_px]
+                if all(math.isfinite(v) for v in vp):
+                    x0 = max(0.0, min(float(w - 1), vp[0]))
+                    y0 = max(0.0, min(float(h - 1), vp[1]))
+                    x1 = max(0.0, min(float(w), vp[2]))
+                    y1 = max(0.0, min(float(h), vp[3]))
+                    if (x1 - x0) >= 1.0 and (y1 - y0) >= 1.0:
+                        px_ok = [x0, y0, x1, y1]
+            except (TypeError, ValueError):
+                px_ok = None
+        if isinstance(raw_nm, (list, tuple)) and len(raw_nm) == 4:
+            try:
+                vn = [float(v) for v in raw_nm]
+                if all(math.isfinite(v) for v in vn):
+                    nx0 = max(0.0, min(1.0, vn[0]))
+                    ny0 = max(0.0, min(1.0, vn[1]))
+                    nx1 = max(0.0, min(1.0, vn[2]))
+                    ny1 = max(0.0, min(1.0, vn[3]))
+                    if (nx1 - nx0) >= 1e-3 and (ny1 - ny0) >= 1e-3:
+                        nm_ok = [round(nx0, 4), round(ny0, 4), round(nx1, 4), round(ny1, 4)]
+            except (TypeError, ValueError):
+                nm_ok = None
+        if px_ok is None and nm_ok is not None:
+            px_ok = [nm_ok[0] * w, nm_ok[1] * h, nm_ok[2] * w, nm_ok[3] * h]
+        elif nm_ok is None and px_ok is not None:
+            nm_ok = [
+                round(px_ok[0] / w, 4),
+                round(px_ok[1] / h, 4),
+                round(px_ok[2] / w, 4),
+                round(px_ok[3] / h, 4),
+            ]
+        if px_ok is None or nm_ok is None:
+            return None
+        return px_ok, nm_ok
+
     id_to_seed: dict[int, dict[str, Any]] = {}
     id_to_label: dict[int, str] = {}
     used_ids: set[int] = set()
+    by_fi: dict[int, list[tuple[int, list[float]]]] = {}
+    seed_fi_by_oid: dict[int, int] = {}
     for idx, s in enumerate(seeds, start=1):
+        if not isinstance(s, dict):
+            continue
+        clean_boxes = _sanitize_seed_boxes(s)
+        if clean_boxes is None:
+            continue
+        px_ok, nm_ok = clean_boxes
         raw_oid = s.get("obj_id")
-        if raw_oid is not None and int(raw_oid) not in used_ids:
-            oid = int(raw_oid)
+        try:
+            cand_oid = int(raw_oid) if raw_oid is not None else None
+        except (TypeError, ValueError):
+            cand_oid = None
+        if cand_oid is not None and cand_oid not in used_ids:
+            oid = cand_oid
         else:
             oid = idx
             while oid in used_ids:
                 oid += 1
         used_ids.add(oid)
-        id_to_seed[oid] = s
-        id_to_label[oid] = str(s.get("label", f"obj_{oid}"))
+        s_clean = dict(s)
+        s_clean["bbox_px"] = px_ok
+        s_clean["bbox_norm"] = nm_ok
+        id_to_seed[oid] = s_clean
+        id_to_label[oid] = str(s_clean.get("label", f"obj_{oid}"))
+        fi = max(0, min(t_len - 1, int(s_clean.get("seed_frame_idx", 0))))
+        by_fi.setdefault(fi, []).append((oid, px_ok))
+        seed_fi_by_oid[oid] = fi
+
+    if not id_to_seed:
+        empty_ret = {
+            "backend": "none",
+            "entity_count": 0,
+            "entities": [],
+            "total_occlusion_reentries": 0,
+            "overlay_path": None,
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+            "vram_telemetry": {},
+        }
+        if return_masks:
+            empty_ret["masks_by_frame"] = {fi: {} for fi in range(t_len)}
+        return empty_ret
 
     masks_by_frame: dict[int, dict[int, np.ndarray]] = {fi: {} for fi in range(t_len)}
     backend = "cpu_bbox_fallback"
     vram_report: dict[str, Any] = {}
-
-    # Pre-validate seed boxes BEFORE loading SAM 2.1 onto GPU (never waste GPU load on empty-box shots!)
-    by_fi: dict[int, list[tuple[int, list[float]]]] = {}
-    seed_fi_by_oid: dict[int, int] = {}
-    for oid, s in id_to_seed.items():
-        fi = max(0, min(t_len - 1, int(s.get("seed_frame_idx", 0))))
-        bx = s.get("bbox_px")
-        if bx is None and s.get("bbox_norm") is not None:
-            bn = s["bbox_norm"]
-            if len(bn) == 4 and all(math.isfinite(float(v)) for v in bn):
-                bx = [float(bn[0]) * w, float(bn[1]) * h, float(bn[2]) * w, float(bn[3]) * h]
-        if bx is not None and len(bx) == 4 and all(math.isfinite(float(v)) for v in bx):
-            by_fi.setdefault(fi, []).append((oid, [float(v) for v in bx]))
-            seed_fi_by_oid[oid] = fi
 
     if use_gpu and by_fi:
         try:

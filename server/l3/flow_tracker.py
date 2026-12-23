@@ -118,7 +118,9 @@ def _decouple_camera_flow(
         cam_flow[..., 1] = med_v
 
     # Guard huge (>50% area) foreground inversion: if RANSAC latched onto a giant moving foreground
-    # while the outer perimeter band is genuinely static (<1.0 px median), treat camera as static!
+    # while >=3 of the 4 middle-edge perimeter segments are genuinely static (<1.0 px median), treat
+    # camera as static! Checking 4 separate edge segments avoids false zeroing when 2-sided pure-black
+    # letterbox/pillarbox bars have 0.0 px flow while the active interior pans strongly.
     b_t = max(4, int(round(0.08 * min(h, w))))
     perim_mask = np.zeros((h, w), dtype=bool)
     perim_mask[:b_t, :] = True
@@ -127,10 +129,24 @@ def _decouple_camera_flow(
     perim_mask[:, -b_t:] = True
     if active_mask is not None and active_mask.any():
         perim_mask &= active_mask
-    if int(perim_mask.sum()) >= 32:
-        perim_mag = float(np.median(np.hypot(flow_hw2[perim_mask, 0], flow_hw2[perim_mask, 1])))
+        if int(perim_mask.sum()) >= 32:
+            perim_mag = float(np.median(np.hypot(flow_hw2[perim_mask, 0], flow_hw2[perim_mask, 1])))
+            est_cam_mag = float(np.median(np.hypot(cam_flow[perim_mask, 0], cam_flow[perim_mask, 1])))
+            if perim_mag < 1.0 and est_cam_mag >= 2.5:
+                cam_flow = np.zeros_like(flow_hw2)
+    elif int(perim_mask.sum()) >= 32:
+        y_q0, y_q1 = int(round(0.22 * h)), max(int(round(0.22 * h)) + 1, int(round(0.78 * h)))
+        x_q0, x_q1 = int(round(0.22 * w)), max(int(round(0.22 * w)) + 1, int(round(0.78 * w)))
+        flow_mag_hw = np.hypot(flow_hw2[..., 0], flow_hw2[..., 1])
+        side_meds = [
+            float(np.median(flow_mag_hw[:b_t, x_q0:x_q1])),
+            float(np.median(flow_mag_hw[h - b_t :, x_q0:x_q1])),
+            float(np.median(flow_mag_hw[y_q0:y_q1, :b_t])),
+            float(np.median(flow_mag_hw[y_q0:y_q1, w - b_t :])),
+        ]
+        static_sides = sum(1 for m_val in side_meds if m_val < 1.0)
         est_cam_mag = float(np.median(np.hypot(cam_flow[perim_mask, 0], cam_flow[perim_mask, 1])))
-        if perim_mag < 1.0 and est_cam_mag >= 2.5:
+        if static_sides >= 3 and est_cam_mag >= 2.5:
             cam_flow = np.zeros_like(flow_hw2)
 
     resid = flow_hw2 - cam_flow

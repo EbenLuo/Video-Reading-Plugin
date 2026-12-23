@@ -566,6 +566,116 @@ def build_siglip2_index(
     return index, report.to_dict()
 
 
+def encode_siglip2_crops_with_masks(
+    images_rgb: list[np.ndarray],
+    masks_bool: list[np.ndarray | None] | None = None,
+    *,
+    model_id: str = DEFAULT_SIGLIP2_MODEL_ID,
+    max_num_patches: int = 128,
+    batch_size: int = 16,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+    unload_after: bool = True,
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], dict[str, Any]]:
+    """Encodes image crops into BOTH pooled embeddings AND mask-aligned foreground patch tokens
+    in a single `vision_model` forward pass (+0 MB extra VRAM, 0 new weights).
+
+    Returns `(pooled_embs (N,D), fg_mean_embs (N,D), fg_patch_tokens_list [(K_i,D), ...], vram_report)`.
+    """
+    import cv2
+    import torch
+
+    if not images_rgb:
+        z = np.zeros((0, 768), dtype=np.float32)
+        return z, z.copy(), [], {"backend": "none", "num_crops": 0}
+    mh = host or get_model_host()
+    on_gpu = bool(use_gpu and torch.cuda.is_available())
+    device = "cuda" if on_gpu else "cpu"
+    norm_rgbs = [_normalize_rgb_u8(img) for img in images_rgb]
+    pil_imgs = [Image.fromarray(arr) for arr in norm_rgbs]
+    bs = max(1, int(batch_size))
+
+    pooled_chunks: list[np.ndarray] = []
+    fg_mean_list: list[np.ndarray] = []
+    fg_tokens_list: list[np.ndarray] = []
+
+    with mh.stage(
+        "p2_siglip2_reid_crops",
+        model_id,
+        lambda: _load_siglip2_bundle(model_id, device=device),
+        on_gpu=on_gpu,
+        unload_after=unload_after,
+    ) as (bundle, report):
+        model = bundle["model"]
+        proc = bundle["processor"]
+        dtype = bundle["dtype"]
+        vis_model = getattr(model, "vision_model", None)
+        inputs = vis_out = feats = None
+        try:
+            with torch.inference_mode():
+                for i in range(0, len(pil_imgs), bs):
+                    batch = pil_imgs[i : i + bs]
+                    inputs = proc(images=batch, return_tensors="pt", max_num_patches=int(max_num_patches))
+                    sp_shapes = inputs.get("spatial_shapes")
+                    sp_np = sp_shapes.detach().cpu().numpy() if sp_shapes is not None else None
+                    inputs_dev = {k: v.to(device) for k, v in inputs.items()}
+                    if "pixel_values" in inputs_dev and on_gpu:
+                        inputs_dev["pixel_values"] = inputs_dev["pixel_values"].to(dtype)
+
+                    if vis_model is not None and "pixel_values" in inputs_dev:
+                        vis_out = vis_model(
+                            pixel_values=inputs_dev["pixel_values"],
+                            pixel_attention_mask=inputs_dev.get("pixel_attention_mask"),
+                            spatial_shapes=inputs_dev.get("spatial_shapes"),
+                            return_dict=True,
+                        )
+                        p_np = _l2_normalize_np(vis_out.pooler_output.detach().float().cpu().numpy()).astype(np.float32)
+                        t_np = vis_out.last_hidden_state.detach().float().cpu().numpy()
+                        pooled_chunks.append(p_np)
+                        for bi in range(len(batch)):
+                            ci = i + bi
+                            if sp_np is not None and bi < len(sp_np):
+                                hp, wp = max(1, int(sp_np[bi, 0])), max(1, int(sp_np[bi, 1]))
+                            else:
+                                n_tok = t_np.shape[1]
+                                hp = max(1, int(round(math.sqrt(n_tok))))
+                                wp = max(1, n_tok // hp)
+                            n_valid = min(hp * wp, t_np.shape[1])
+                            toks = _l2_normalize_np(t_np[bi, :n_valid]).astype(np.float32)
+                            cm = masks_bool[ci] if (masks_bool is not None and ci < len(masks_bool)) else None
+                            if cm is not None and cm.size > 0 and sp_np is not None:
+                                m_grid = cv2.resize(cm.astype(np.float32), (wp, hp), interpolation=cv2.INTER_AREA).ravel()[:n_valid]
+                                fg_idx = np.where(m_grid >= 0.35)[0]
+                                if len(fg_idx) < 3:
+                                    fg_idx = np.argsort(-m_grid)[: max(3, min(n_valid, 8))]
+                                fg_toks = toks[fg_idx]
+                            else:
+                                fg_toks = toks
+                            fg_mu = _l2_normalize_np(fg_toks.mean(axis=0, keepdims=True))[0].astype(np.float32)
+                            fg_tokens_list.append(fg_toks)
+                            fg_mean_list.append(fg_mu)
+                        del vis_out
+                        vis_out = None
+                    else:
+                        feats = _extract_feature_tensor(model.get_image_features(**inputs_dev))
+                        p_np = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float32)
+                        pooled_chunks.append(p_np)
+                        for bi in range(len(batch)):
+                            fg_mean_list.append(p_np[bi])
+                            fg_tokens_list.append(p_np[bi : bi + 1])
+                        del feats
+                        feats = None
+                    del inputs, inputs_dev
+                    inputs = None
+            report.extra.update({"num_crops": len(pil_imgs), "max_num_patches": int(max_num_patches), "patch_tokens": True})
+        finally:
+            del inputs, vis_out, feats, vis_model, model, proc, bundle
+
+    pooled_embs = np.concatenate(pooled_chunks, axis=0) if pooled_chunks else np.zeros((0, 768), dtype=np.float32)
+    fg_mean_embs = np.stack(fg_mean_list, axis=0) if fg_mean_list else np.zeros((0, 768), dtype=np.float32)
+    return pooled_embs, fg_mean_embs, fg_tokens_list, report.to_dict()
+
+
 def encode_siglip2_images(
     images_rgb: list[np.ndarray],
     *,

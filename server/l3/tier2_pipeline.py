@@ -95,6 +95,7 @@ def run_tier2_window_analysis(
 
     # Stage 2: P1 Tier-2 Dense Residual Optical Flow (RAFT-Small GPU -> unload)
     flow_res: dict[str, Any] = {}
+    (out_p / "flow_overlay.jpg").unlink(missing_ok=True)
     if run_flow and len(frames_rgb) >= 2:
         flow_res = compute_dense_residual_flow(
             frames_rgb,
@@ -170,6 +171,7 @@ def run_tier2_window_analysis(
 
     # Stage 4: P1 Tier-2 CoTracker3 Online Long-Range Point Tracking (BF16 -> unload)
     tracks_res: dict[str, Any] = {}
+    (out_p / "tracks_overlay.jpg").unlink(missing_ok=True)
     if run_cotracker and len(frames_rgb) >= 2:
         ct = track_points_cotracker3(
             frames_rgb,
