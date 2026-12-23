@@ -22,7 +22,7 @@ done
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON_BIN="$(command -v python3 || command -v python)"
 
-echo "==> Video-Reading-Plugin Global Installer (v2.2.0 Dual-Env Ready)"
+echo "==> Video-Reading-Plugin Global Installer (v2.3.0 Dual-Env Ready)"
 echo "    Source : ${SOURCE_ROOT}"
 echo "    Target : ${TARGET_DIR}"
 
