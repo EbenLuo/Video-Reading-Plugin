@@ -27,7 +27,7 @@ description: >-
 
 ## 阶段二：全片多模态采集 (Full-Video Multimodal Ingestion)
 
-调用 `prepare_full_video(url_or_id, part=..., include_visuals=True, enable_asr_fallback=True)`：
+调用 `prepare_full_video(url_or_id, part=..., include_visuals=True, enable_asr_fallback=True, goal="你的具体学习目标或待解问题")`：
 
 - **四级文稿保障**：自动按 `YouTube 原生字幕 API` -> `Bilibili CC/AI 字幕` -> `yt-dlp 多轨字幕解析与去重` -> `本地 faster-whisper 离线语音转写兜底` 的顺序获取 **00:00 至片尾** 的全量逐字稿。即便视频没有任何外挂字幕，也能通过音频转写完整读懂。
 - **登录态增强（可选）**：若 Bilibili 视频存在需登录才能下发的 AI 字幕或高清流，可提示用户支持传入 `cookie_file`（Netscape `cookies.txt`）或 `cookies_from_browser`（如 `"edge"` / `"firefox"`）。
@@ -46,7 +46,7 @@ description: >-
 2. **第二步：从头到尾读完全部文本分段 (`1..N`)（融入「先猜后看」预测—验证协议）**：
    - 若 `prepare_full_video` 已内联全部逐字稿（短片），直接精读；
    - 若分段数较多，按序调用 `read_video_segment(video_key, start_segment=1, end_segment=3)`、`(4, 6)`……直至读完第 `N` 段。
-   - **先猜后看（Predict–Verify）**：在读取每一批后续分段前，先在脑内/草稿中用 1~2 句写下预期（接下来会写什么代码、推导哪一步、或操作会出现什么结果）；读完后对照预期，**专门记录「偏差 / 意外」以及讲者自我纠正、音画不一致之处（带精确时间戳）**——预测落空的地方往往是全片最值钱的坑点与核心洞见。
+   - **先猜后看（Predict–Verify）**：在读取每一批后续分段前，将 1~2 句预期直接传入 `read_video_segment(..., prediction="我预计接下来会...")`；读完后对照引擎返回的预测对照块与 **v2.2 认知演化摘要（代码 `git-log`、音画数值矛盾、静默反例、UI 翻转与白板擦除时间线）**，**专门记录「偏差 / 意外」以及讲者自我纠正、音画不一致之处（带精确时间戳）**——预测落空的地方往往是全片最值钱的坑点与核心洞见。
    - **超长公开课（如 > 60 分钟或多P连读）加速技巧**：在读完目录与故事板后，也可使用 `invoke_subagent` 并行派发多个分析子智能体分别精读不同分段区间并汇报详细知识点与时间戳，再由你统一交叉核对与整合。
 
 3. **第三步：视觉放大镜、亚秒级高密连拍与 Attention Hints 逐条核验**：
@@ -69,7 +69,7 @@ description: >-
 ### 2. 模块化深度知识重构（音画融合 + 时间戳直达）
 - 打破口语讲述中的重复、寒暄与插叙，按**知识内在逻辑模块**重新组织。
 - 深入解释每个核心概念的 **Why（为什么需要） -> What（本质定义） -> How（推导/实现机制） -> Boundary（适用边界与常见误区）**。
-- **还原画面干货与代码实测对拍**：将你在关键帧中看到的 PPT 架构图要点、板书公式（使用 LaTeX `$$...$$` 规范排版）或演示代码整理进对应模块；对编程/算法/SQL 类视频中的核心代码与数值算例，优先调用 `verify_video_code(code=..., language=..., expected_output=..., video_key=..., timestamp=...)` 在本地受限沙箱中执行验证并对拍视频屏幕输出（若缺少 Blender `bpy` 等外部宿主运行时，可保留 `UNAVAILABLE_RUNTIME` 静态结论或传 `mock_setup` 标注为离线桩草案），把真实执行结论写入笔记。
+- **还原画面干货与代码实测对拍**：将你在关键帧中看到的 PPT 架构图要点、板书公式（使用 LaTeX `$$...$$` 规范排版）或演示代码整理进对应模块；对编程/算法/SQL 类视频中的核心代码与数值算例，优先调用 `verify_video_code(code=..., language=..., expected_output=..., video_key=..., timestamp=...)` 在本地受限沙箱中执行验证并对拍视频屏幕输出（若报错或输出不匹配，立即按其返回的**自动倒带放大建议**回查原帧修正代码；若缺少 Blender `bpy` 等外部宿主运行时，可保留 `UNAVAILABLE_RUNTIME` 静态结论或传 `mock_setup` 标注为离线桩草案），把真实执行结论写入笔记。
 - 每个关键论点与画面出处均附上可点击的时间戳跳转链接：`[MM:SS](直达URL)`。
 
 ### 3. 跨视频与既有知识体系缝合
@@ -87,8 +87,8 @@ description: >-
 
 ## 阶段五：沉淀归档与持续伴学 (Vault Archiving & Lint Gate)
 
-1. 完成复盘后，调用 `save_study_note(title=..., video_url=..., markdown_content=..., topic_tags=..., summary=..., video_key=...)` 将结构化笔记存入本地知识库，并检查其自动运行的 **规范门禁（Linter）** 结果：
-   - 确认所有 `[MM:SS](...t=SEC)` 秒数严格一致、包含 Mermaid 架构图、含 **3~5 道带「参考要点」与回看时间戳的费曼自测题**、含「实践行动项（Action Items）」；若触发任何门禁警告，必须修订后重新保存至零警告，并向用户提供本地文件链接。
+1. 完成复盘后，调用 `save_study_note(title=..., video_url=..., markdown_content=..., topic_tags=..., summary=..., video_key=...)` 将结构化笔记存入本地知识库，并检查其自动运行的 **规范门禁 + 证据内容门禁（Evidence Linter）** 结果：
+   - 确认所有 `[MM:SS](...t=SEC)` 秒数严格一致且未越界、引用的核心技术论断在对应时间点音画证据中有迹可循、包含 Mermaid 架构图、含 **3~5 道带「参考要点」与回看时间戳的费曼自测题**、含「实践行动项（Action Items）」；若触发任何门禁警告，必须修订后重新保存至零警告，并向用户提供本地文件链接。
 2. 告知用户随时可以针对视频任意细节继续追问（可用跨模态 `search_in_video` 同时检索逐字稿、全关键帧布局 OCR 文字、本地多语种 SigLIP2 视觉语义 `visual_query` 与非语音声学事件 `audio_query` / `use_l3="auto|on|off"`，或按 `event_type`/`state_id` 定向定位视觉事件与屏幕状态，再用 `read_video_segment(..., zoom_timestamps="MM:SS", zoom_mode="auto|diff|clip|l3_track|l3_bundle", track_entities=...)` 回看任意秒数高清画面、区域 Diff、原生短片或 L3 深度追踪包）。
 
 ---

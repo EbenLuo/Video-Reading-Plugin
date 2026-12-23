@@ -224,6 +224,7 @@ def compute_dense_residual_flow(
     *,
     max_width: int = 512,
     static_mask: np.ndarray | None = None,
+    cut_timestamps: list[float] | None = None,
     use_gpu: bool = True,
     host: ModelHost | None = None,
     overlay_path: str | Path | None = None,
@@ -326,7 +327,13 @@ def compute_dense_residual_flow(
     best_resid_flow: np.ndarray | None = None
     best_proposals: list[dict[str, Any]] = []
 
+    cuts = [float(c) for c in (cut_timestamps or [])]
+
+    def _straddles_cut(t0_p: float, t1_p: float) -> bool:
+        return any((t0_p - 0.05) <= ct <= (t1_p + 0.05) for ct in cuts)
+
     for k, fl in enumerate(flows):
+        is_cut_pair = _straddles_cut(float(timestamps[k]), float(timestamps[k + 1]))
         resid, c_mag, r_mag = _decouple_camera_flow(fl, active_mask=act_mask)
         rmag_hw = np.hypot(resid[..., 0], resid[..., 1])
         if act_mask is not None and act_mask.any():
@@ -336,12 +343,14 @@ def compute_dense_residual_flow(
             vals = rmag_hw.ravel()
         p95 = float(np.percentile(vals, 95)) if vals.size else 0.0
         area_pct = float(np.mean(vals >= 2.0) * 100.0) if vals.size else 0.0
-        cam_mags.append(c_mag)
-        resid_mags.append(r_mag)
-        resid_p95s.append(p95)
-        area_pcts.append(area_pct)
-        if p95 > best_p95:
-            best_p95 = p95
+        if not is_cut_pair:
+            cam_mags.append(c_mag)
+            resid_mags.append(r_mag)
+            resid_p95s.append(p95)
+            area_pcts.append(area_pct)
+        if (not is_cut_pair and p95 > best_p95) or best_resid_flow is None:
+            if not is_cut_pair:
+                best_p95 = p95
             best_idx = k
             best_resid_flow = resid
             best_proposals = _extract_residual_proposals(rmag_hw)
@@ -356,11 +365,11 @@ def compute_dense_residual_flow(
         "backend": backend,
         "resolution": [nw, nh],
         "pair_count": len(flows),
-        "mean_camera_flow_px": round(float(np.mean(cam_mags)), 3),
-        "mean_residual_flow_px": round(float(np.mean(resid_mags)), 3),
+        "mean_camera_flow_px": round(float(np.mean(cam_mags)) if cam_mags else 0.0, 3),
+        "mean_residual_flow_px": round(float(np.mean(resid_mags)) if resid_mags else 0.0, 3),
         "peak_residual_flow_px": round(float(max(resid_p95s, default=0.0)), 3),
         "peak_residual_t": round(float(timestamps[best_idx + 1]), 3),
-        "moving_area_pct_mean": round(float(np.mean(area_pcts)), 2),
+        "moving_area_pct_mean": round(float(np.mean(area_pcts)) if area_pcts else 0.0, 2),
         "proposals": best_proposals,
         "overlay_path": saved_overlay,
         "vram_telemetry": vram_report,

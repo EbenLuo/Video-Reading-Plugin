@@ -93,6 +93,88 @@ def lint_study_note_advisories(markdown_content: str, *, verified_code_count: in
     return advisories
 
 
+_TECH_CLAIM_TOK_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]{3,}|[0-9]+(?:\.[0-9]+)?)\b")
+_CLAIM_STOP_EN = {
+    "http", "https", "www", "youtube", "bilibili", "watch", "video", "true", "false",
+    "none", "this", "that", "with", "from", "into", "when", "then", "than", "also",
+    "note", "code", "step", "line", "frame", "time", "error", "pass", "fail", "test",
+}
+
+
+def lint_study_note_evidence(
+    markdown_content: str,
+    session: dict[str, Any] | None,
+    *,
+    window_sec: float = 20.0,
+) -> tuple[list[str], list[str]]:
+    """Content-level evidence gate (v2.2): verifies cited `[MM:SS](...t=SEC)` claims against actual session
+    duration, transcript cues, and layout OCR frames within `+-window_sec`.
+
+    Returns `(hard_warnings, evidence_advisories)`:
+    - `hard_warnings`: fabricated out-of-bounds timestamps (`t > duration_sec + 5`).
+    - `evidence_advisories`: lines citing specific code/numeric identifiers that have zero lexical overlap
+      with either transcript or screen OCR within `+-window_sec`.
+    """
+    if not session or not (markdown_content or "").strip():
+        return [], []
+
+    dur = float((session.get("metadata") or {}).get("duration_sec") or 0.0)
+    cues = session.get("cues") or []
+    ocr_items = ((session.get("ocr_index") or {}).get("items")) or []
+    hard_warnings: list[str] = []
+    advisories: list[str] = []
+    checked_lines = 0
+
+    for line in (markdown_content or "").splitlines():
+        matches = list(_TS_LINK_RE.finditer(line))
+        if not matches:
+            continue
+        # Strip URLs from the line before extracting technical claim tokens
+        claim_text = _TS_LINK_RE.sub(" ", line)
+        claim_text = re.sub(r"https?://\S+", " ", claim_text)
+        raw_toks = _TECH_CLAIM_TOK_RE.findall(claim_text)
+        tech_toks = []
+        for tk in raw_toks:
+            low = tk.lower()
+            if low in _CLAIM_STOP_EN:
+                continue
+            # Keep snake_case/CamelCase identifiers or numeric literals (high-signal factual claims)
+            if "_" in tk or any(c.isupper() for c in tk[1:]) or any(c.isdigit() for c in tk):
+                if low not in tech_toks:
+                    tech_toks.append(low)
+
+        for m in matches:
+            label, _url, sec_str = m.group(1), m.group(2), m.group(3)
+            sec = int(sec_str)
+            if dur > 0.0 and sec > dur + 5.0:
+                hard_warnings.append(
+                    f"时间戳越界：`[{label}]` (`t={sec}s`) 超出视频总时长 `{int(round(dur))}s`，请核实是否为笔误或编造。"
+                )
+                continue
+
+            if len(tech_toks) >= 2 and (cues or ocr_items) and checked_lines < 25:
+                checked_lines += 1
+                lo, hi = sec - window_sec, sec + window_sec
+                nearby_parts: list[str] = []
+                for c in cues:
+                    cs = float(c.get("start") or 0.0)
+                    ce = float(c.get("end") or cs)
+                    if ce >= lo and cs <= hi:
+                        nearby_parts.append(str(c.get("text") or ""))
+                for it in ocr_items:
+                    ts_o = float(it.get("timestamp") or 0.0)
+                    if lo <= ts_o <= hi:
+                        nearby_parts.append(str(it.get("text") or ""))
+                nearby_blob = " ".join(nearby_parts).lower()
+                if nearby_blob and not any(tk in nearby_blob for tk in tech_toks):
+                    sample = ", ".join(f"`{t}`" for t in tech_toks[:3])
+                    advisories.append(
+                        f"证据核验提醒：`[{label}]` 附近 ±{int(window_sec)}s 的逐字稿与画面 OCR 中均未检测到 {sample}，建议核对时间戳或抽帧复验。"
+                    )
+
+    return hard_warnings, advisories[:8]
+
+
 def _tokenize_query(text: str) -> list[str]:
     """Extracts English/numeric identifiers plus CJK 2-grams so Chinese queries work without spaces."""
     low = (text or "").strip().lower()

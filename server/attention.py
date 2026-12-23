@@ -49,6 +49,8 @@ def build_attention_hints(
     keyframes: list[dict[str, Any]] | None = None,
     total_duration: float = 0.0,
     max_hints: int = 8,
+    goal: str = "",
+    cognitive_hints: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Generates top-K ranked inspection hints with ready-to-paste `zoom_timestamps` specs.
 
@@ -283,11 +285,44 @@ def build_attention_hints(
                     }
                 )
 
+    # Optional v2.2 cognitive conflict candidates (AV contradictions, silent counterexamples, undo, erased elements)
+    for ch in cognitive_hints or []:
+        c_copy = dict(ch)
+        c_copy.setdefault("z_st", float(c_copy.get("start", 0.0)))
+        c_copy.setdefault("z_en", float(c_copy.get("end", c_copy["z_st"])))
+        c_copy.setdefault("family", "cognitive_conflict")
+        c_copy.setdefault("why", str(c_copy.get("reason") or ""))
+        c_copy.setdefault("zoom", str(c_copy.get("zoom_timestamps") or _fmt_sec(float(c_copy.get("start", 0.0)))))
+        candidates.append(c_copy)
+
+    # Goal-driven attention re-weighting (v2.2): adjust priorities based on user's stated learning goal
+    goal_low = (goal or "").strip().lower()
+    if goal_low:
+        is_code_goal = any(k in goal_low for k in ("reproduce", "code", "debug", "复现", "代码", "实操", "报错", "调试", "改错"))
+        is_exam_goal = any(k in goal_low for k in ("exam", "formula", "concept", "theory", "考试", "备考", "公式", "原理", "面试"))
+        is_overview_goal = any(k in goal_low for k in ("overview", "evaluate", "compare", "选型", "概览", "速览", "评估"))
+        goal_terms = [t for t in goal_low.replace(",", " ").split() if len(t) >= 2]
+        for cand in candidates:
+            fam = str(cand.get("family") or "")
+            knd = str(cand.get("kind") or "")
+            why_low = str(cand.get("why") or "").lower()
+            boost = 0.0
+            if is_code_goal and (fam in ("cognitive_conflict", "correction", "scroll", "silent_active") or "local" in knd):
+                boost += 0.12
+            if is_exam_goal and fam in ("emphasis", "uncovered_screen", "deictic", "cognitive_conflict"):
+                boost += 0.12
+            if is_overview_goal and fam in ("cognitive_conflict", "uncovered_screen", "emphasis"):
+                boost += 0.08
+            if any(term in why_low for term in goal_terms):
+                boost += 0.10
+            if boost > 0.0:
+                cand["score"] = round(min(0.99, float(cand.get("score", 0.5)) + boost), 3)
+
     # Zoom-window Temporal NMS + two-pass family diversity selection:
     # - Uses each hint's ACTUAL zoom range [z_st, z_en] for conflict detection so a 90s continuous_motion
     #   whose zoom only covers its first 9s NEVER silences corrections/deictics/blindspots later in that span.
-    # - Pass 1 guarantees top-1 from each available high-signal family (correction, silent_active, scroll,
-    #   uncovered_screen, deictic, continuous_motion) so no single category can monopolize all Top-K slots.
+    # - Pass 1 guarantees top-1 from each available high-signal family (cognitive_conflict, correction,
+    #   silent_active, scroll, uncovered_screen, deictic, continuous_motion) so no single category can monopolize Top-K.
     # - Pass 2 fills remaining slots by score (hard-capping uncovered_screen at 1 in Top-K).
     candidates.sort(key=lambda c: (-c["score"], c["start"]))
     limit = max(1, int(max_hints))
@@ -302,7 +337,7 @@ def build_attention_hints(
                 return True
         return False
 
-    priority_families = ("correction", "silent_active", "scroll", "uncovered_screen", "deictic", "continuous_motion")
+    priority_families = ("cognitive_conflict", "correction", "silent_active", "scroll", "uncovered_screen", "deictic", "continuous_motion")
     for fam in priority_families:
         if len(kept) >= limit:
             break

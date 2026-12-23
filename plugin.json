@@ -1,8 +1,8 @@
 {
   "name": "video-reading-plugin",
   "displayName": "Video Reading & Knowledge Synthesis",
-  "description": "面向技术教学与通用动态视频的双轨深度理解引擎（v2.1）：路线 A（纯 CPU Python 3.13）提供 YouTube/Bilibili 全量字幕与 Whisper 转写、自适应关键帧与分层时空索引、按需 PyAV HTTP-Range 1080p 抽帧与原生 MP4 切片、布局感知 RapidOCR + 本地 SigLIP2 ONNX 搜图、RGB/HSV 区域代码 Diff 与代码沙箱验证；可选路线 B（Plan-1 独立 Python 3.12 GPU Worker）按需提供相机解耦密集光流（RAFT-Small）、开放词汇实体与跨遮挡追踪（YOLOE + SAM 2.1）、长程点追踪（CoTracker3）、CED-Mini 非语音声学事件检索与 0.25x 慢放原生切片包。",
-  "version": "2.1.0",
+  "description": "面向技术教学与通用动态视频的双轨主动认知理解引擎（v2.2）：路线 A（纯 CPU Python 3.13）提供 YouTube/Bilibili 全量字幕与 Whisper 转写、自适应关键帧与微 UI 阶跃感知、按需 PyAV HTTP-Range 1080p 抽帧与原生 MP4 切片、布局感知 RapidOCR + 本地 SigLIP2 ONNX 搜图、RGB/HSV 区域代码 Diff 与悬停/点击光标追踪、毫秒级认知演化引擎（代码 git-log、中英音画矛盾与静默反例、UI 状态翻转与白板擦除时间线、goal 目标驱动、先猜后看协议、代码验证失败自动倒带与证据门禁）；可选路线 B（Plan-1 独立 Python 3.12 GPU Worker）按需提供切镜无关相机解耦光流（RAFT-Small）、多目标开放词汇实体与跨遮挡追踪（YOLOE + SAM 2.1）、长程点追踪（CoTracker3）、CED-Mini 非语音声学事件检索与 0.25x 慢放原生切片包。",
+  "version": "2.2.0",
   "author": {
     "name": "EbenLuo",
     "url": "https://github.com/EbenLuo"

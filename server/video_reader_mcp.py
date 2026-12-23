@@ -32,7 +32,17 @@ from attention import (
     render_interleaved_segment,
 )
 from code_verifier import format_verification_markdown, verify_code_snippet
-from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories
+from cognitive_loop import (
+    build_cognitive_attention_hints,
+    build_cognitive_summary,
+    format_cognitive_summary_markdown,
+)
+from knowledge_store import (
+    KnowledgeVault,
+    lint_study_note,
+    lint_study_note_advisories,
+    lint_study_note_evidence,
+)
 from l3_bridge import classify_video_routing, get_l3_client
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama
 from ocr_index import (
@@ -635,6 +645,7 @@ def prepare_full_video(
     cookies_from_browser: str = "",
     cookie_file: str = "",
     l3_mode: str = "auto",
+    goal: str = "",
 ) -> str:
     """一键完整预处理整个视频：提取 00:00 至片尾全量逐字稿（无字幕自动离线语音转写）+ 场景变化关键帧、分层时空索引与 3x3 故事板拼图。
 
@@ -655,6 +666,7 @@ def prepare_full_video(
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（如 "edge", "chrome"）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json` 中的 `cookie_file`）
         l3_mode: L3 通用动态视觉路由模式（默认 "auto"：屏幕/PPT/代码课保持纯 CPU 路线 A，实拍/3D/高动态视频自动调用独立 Python 3.12 GPU Worker；可选 "on" 强制开启或 "off" 禁用）
+        goal: 可选学习目标（如 `"reproduce_code"` / `"debug"` / `"exam"` / `"overview"` 或具体问题），用于动态调权 Attention Hints 并按需提前运行代码演进与音画矛盾检测
     """
     target = resolve_video_target(url_or_id, part=part)
     effective_cookie_file = _resolve_cookie_file(cookie_file)
@@ -919,7 +931,44 @@ def prepare_full_video(
         elif l3_note and (l3_mode or "").strip().lower() in ("on", "l3", "route_b", "b", "true", "1"):
             out.append(f"\n> L3 动态视觉提示：{l3_note}")
 
-    hints_md = format_attention_hints_markdown(session.get("attention_hints") or [])
+    # v2.2 Cognitive State & Evolution (code git-log, AV contradictions, silent counterexamples, UI timeline)
+    # Automatically runs whenever OCR index is already cached OR `goal` explicitly targets code/debug/verify.
+    goal_str = (goal or "").strip()
+    want_proactive_cog = bool(
+        goal_str
+        and any(k in goal_str.lower() for k in ("reproduce", "code", "debug", "verify", "audit", "复现", "代码", "报错", "核对", "反例"))
+    )
+    if want_proactive_cog and keyframes and not ((session.get("ocr_index") or {}).get("items")):
+        new_ocr = build_clean_deck_ocr_index(session, max_frames=min(45, len(keyframes)))
+        if new_ocr.get("items"):
+            session["ocr_index"] = new_ocr
+            _save_session_atomic(sdir, session)
+
+    cog_hints: list[dict[str, Any]] = []
+    if (session.get("ocr_index") or {}).get("items"):
+        cog_summary = build_cognitive_summary(session)
+        session["cognitive_summary"] = cog_summary
+        cog_hints = build_cognitive_attention_hints(cog_summary)
+        cog_md = format_cognitive_summary_markdown(cog_summary, target)
+        if cog_md:
+            out.append(cog_md)
+
+    eff_hints = session.get("attention_hints") or []
+    if goal_str or cog_hints:
+        dur_h = float(meta.get("duration_sec") or 0.0)
+        eff_hints = build_attention_hints(
+            session.get("audio_anchors") or [],
+            visual_events=session.get("visual_events") or [],
+            keyframes=keyframes,
+            total_duration=dur_h,
+            max_hints=recommended_attention_budget(dur_h),
+            goal=goal_str,
+            cognitive_hints=cog_hints,
+        )
+    if goal_str:
+        out.append(f"\n> 🎯 **目标驱动模式（Goal）**: `{goal_str}`（已按目标重排重点审看清单并开启针对性认知核查）")
+
+    hints_md = format_attention_hints_markdown(eff_hints)
     if hints_md:
         out.append("\n" + hints_md)
 
@@ -981,6 +1030,7 @@ def read_video_segment(
     cookies_from_browser: str = "",
     cookie_file: str = "",
     track_entities: str = "",
+    prediction: str = "",
 ) -> str:
     """按段落序号无损读取视频完整带时间戳逐字稿、视觉动态事件与关键画面帧路径，并支持按需抽取指定秒数高清放大帧、运动残影图、滚动全景拼接图及可选 L3 深度实体/长程点追踪与切片包。
 
@@ -999,6 +1049,7 @@ def read_video_segment(
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
         track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"hand, wrench"`），传入时配合 `zoom_timestamps` 自动拉起 L3 Tier-2 跨遮挡实体追踪（无 GPU Worker 时自动优雅回退至路线 A）
+        prediction: 可选，先猜后看（Predict–Verify）协议：在读取本段前写下你的 1~2 句预期，引擎将自动把它与本段实际发生的视觉事件、音画矛盾和代码变更做对照
     """
     session = _load_cached_session(video_key.strip())
     if not session:
@@ -1015,6 +1066,38 @@ def read_video_segment(
     out: list[str] = [
         f"# 视频精读分段：{session['metadata'].get('title')} (Segment {st_idx}..{et_idx} / 共 {total} 段)"
     ]
+
+    # v2.2 Predict-Verify Protocol: juxtapose caller's pre-reading prediction against actual segment events/conflicts
+    if (prediction or "").strip():
+        seg_lo = float(segments[st_idx - 1].get("start_time", 0.0))
+        seg_hi = float(segments[et_idx - 1].get("end_time", seg_lo))
+        pv_signals: list[str] = []
+        for ev in session.get("visual_events") or []:
+            es = float(ev.get("start", ev.get("t", -1.0)))
+            ee = float(ev.get("end", es))
+            if ee >= seg_lo and es <= seg_hi:
+                pv_signals.append(f"`{format_timestamp(es)}` 视觉事件 `{ev.get('type')}` ({ev.get('loc', '')})")
+        for anc in session.get("audio_anchors") or []:
+            at = float(anc.get("t", anc.get("start", -1.0)))
+            if seg_lo <= at <= seg_hi and anc.get("type") == "correction":
+                pv_signals.append(f"`{format_timestamp(at)}` 纠正/撤回信号「{anc.get('matched')}」")
+        cog = session.get("cognitive_summary") or {}
+        for nc in (cog.get("av_contradictions") or {}).get("numeric_contradictions") or []:
+            if seg_lo <= float(nc.get("t", -1.0)) <= seg_hi:
+                pv_signals.append(
+                    f"`{format_timestamp(float(nc['t']))}` ⚠️ 音画矛盾：`{nc['variable']}` 口述 `{nc['spoken_value']}` ≠ 画面 `{nc['screen_value']}`"
+                )
+        for ce in (cog.get("av_contradictions") or {}).get("silent_counterexamples") or []:
+            if seg_lo <= float(ce.get("t", -1.0)) <= seg_hi:
+                pv_signals.append(
+                    f"`{format_timestamp(float(ce['t']))}` ⚠️ 静默反例：画面出现 `{', '.join(ce.get('error_tokens') or [])}`"
+                )
+        out.append(
+            "\n## 预测—验证对照（Predict–Verify）\n"
+            f"- **读前预期**: {prediction.strip()}\n"
+            f"- **本段实际高信号事件**: {('；'.join(pv_signals[:6]) if pv_signals else '本段无显著视觉突变/纠正信号，请核对下方逐字稿与画面是否有认知偏差')}\n"
+            "> 提示：若实际结果与你的读前预期不同，请直接记入笔记的「意外与坑点（Prediction Errors）」章节。"
+        )
 
     if zoom_timestamps.strip():
         t_info = session["target"]
@@ -1249,6 +1332,12 @@ def read_video_segment(
                                 c_line += (
                                     f" | **疑似点击热点**: `{hs['loc']} {hs['pos']}` @ `{format_timestamp(hs['t'])}`"
                                     f"（随后触发 `{hs['triggered_ui_loc']}` 变化）→ `zoom_region=\"{hs['zoom_region']}\"`"
+                                )
+                            elif cursor_info.get("hover_hesitation"):
+                                hh = cursor_info["hover_hesitation"]
+                                c_line += (
+                                    f" | **悬停犹豫（未点击）**: `{hh['loc']} {hh['pos']}` 停留 `{hh['dwell_sec']}s`"
+                                    f"（`{format_timestamp(hh['start_t'])}→{format_timestamp(hh['end_t'])}`，未触发界面变化）"
                                 )
                             out.append(c_line)
 
@@ -1790,14 +1879,9 @@ def verify_video_code(
             existing_snips = [s for s in existing_snips if s.get("snippet_id") != snip_id]
             existing_snips.append(rec)
             session["verified_snippets"] = existing_snips[-30:]
-            try:
-                (_session_dir(vk) / "session.json").write_text(
-                    json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
-                )
-            except OSError:
-                pass
+            _save_session_atomic(_session_dir(vk), session)
 
-    return format_verification_markdown(
+    md_out = format_verification_markdown(
         result,
         title=title.strip(),
         video_key=vk,
@@ -1807,6 +1891,38 @@ def verify_video_code(
         keyframe_path=kf_path,
         nearby_ocr_text=nearby_ocr,
     )
+
+    # v2.2 Closed-Loop Code-Error Auto-Rewind: if verification failed/mismatched, search cached OCR for the
+    # failing identifier/line and suggest an exact timestamp + zoom_region to re-inspect the video!
+    fail_statuses = {"FAIL", "RUNTIME_ERROR", "SYNTAX_ERROR", "OUTPUT_MISMATCH", "TIMEOUT"}
+    if str(result.get("status") or "").upper() in fail_statuses and vk:
+        sess_rw = _load_cached_session(vk)
+        if sess_rw and ((sess_rw.get("ocr_index") or {}).get("items")):
+            import re as _re
+
+            # Extract distinctive identifiers from code & error output (skip Python traceback boilerplate)
+            tb_stop = {"traceback", "most", "recent", "call", "last", "file", "line", "module", "name", "defined", "error", "print", "return", "import", "from", "true", "false", "none"}
+            code_toks = [
+                t for t in _re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", f"{code}\n{result.get('stderr') or ''}")
+                if t.lower() not in tb_stop
+            ]
+            rw_hits: list[dict[str, Any]] = []
+            for tok in list(dict.fromkeys(code_toks))[:5]:
+                rw_hits = search_ocr_records(sess_rw.get("ocr_index"), tok, max_hits=3)
+                if rw_hits:
+                    break
+            if rw_hits:
+                top_rw = rw_hits[0]
+                t_rw = float(top_rw.get("anchor_t", 0.0))
+                z_reg = str(top_rw.get("zoom_region") or "")
+                reg_arg = f', zoom_region="{z_reg}"' if z_reg else ""
+                md_out += (
+                    "\n\n## 🔁 跑不通自动回看纠偏建议（Auto-Rewind Zoom）\n"
+                    f"- 沙箱执行未通过（`{result.get('status')}`），已自动反查画面 OCR 定位到相关代码帧：`{format_timestamp(t_rw)}`\n"
+                    f"- 建议立即放大复核原画面是否有抄录偏差或中途改写：\n"
+                    f"  `read_video_segment(video_key=\"{vk}\", start_segment=1, zoom_timestamps=\"{format_timestamp(t_rw)}\"{reg_arg})`"
+                )
+    return md_out
 
 
 @mcp.tool()
@@ -1832,11 +1948,16 @@ def save_study_note(
     tags = [t.strip() for t in topic_tags.split(",") if t.strip()]
     lint_warnings = lint_study_note(markdown_content)
     verified_count = 0
+    cached_s: dict[str, Any] | None = None
     if (video_key or "").strip():
         cached_s = _load_cached_session(video_key.strip())
         if cached_s:
             verified_count = len(cached_s.get("verified_snippets") or [])
     lint_advisories = lint_study_note_advisories(markdown_content, verified_code_count=verified_count)
+    if cached_s:
+        ev_warns, ev_tips = lint_study_note_evidence(markdown_content, cached_s)
+        lint_warnings.extend(ev_warns)
+        lint_advisories.extend(ev_tips)
     record = vault.save_note(
         title=title,
         video_url=video_url,

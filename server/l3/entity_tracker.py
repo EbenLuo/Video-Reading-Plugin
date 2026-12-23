@@ -517,13 +517,17 @@ def propagate_entities_sam2(
                                     seed_fi_by_oid[oid] = fi
 
                             for fi, pairs in sorted(by_fi.items()):
-                                for oid, bx in pairs:
-                                    proc.add_inputs_to_inference_session(
-                                        inference_session=session,
-                                        frame_idx=fi,
-                                        obj_ids=oid,
-                                        input_boxes=[[bx]],
-                                    )
+                                # Batch all objects seeded on the same frame_idx in a single call!
+                                # Calling add_inputs_to_inference_session repeatedly on the same frame
+                                # raises `maskmem_features in conditioning outputs cannot be empty` in HF SAM 2.1.
+                                batch_oids = [oid for oid, _ in pairs]
+                                batch_boxes = [[bx for _, bx in pairs]]
+                                proc.add_inputs_to_inference_session(
+                                    inference_session=session,
+                                    frame_idx=fi,
+                                    obj_ids=batch_oids,
+                                    input_boxes=batch_boxes,
+                                )
                                 _ = model(inference_session=session, frame_idx=fi)
 
                             # Forward propagation from earliest seed frame + reverse propagation from latest seed frame
