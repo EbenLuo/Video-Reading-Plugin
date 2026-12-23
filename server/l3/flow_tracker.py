@@ -710,17 +710,39 @@ def track_points_cotracker3(
             )
             for fi, xn, yn in query_points_norm
         ]
-        # Anchor background support grid at the earliest query frame (avoids Shot-0 cut destruction for Shot-1+ queries!)
-        bg_anchor_fi = min(fi for fi, _, _ in q_px)
-        bg_ys = np.linspace(nh * 0.08, nh * 0.92, 6)
-        bg_xs = np.linspace(nw * 0.08, nw * 0.92, 6)
+        # Partition timeline into shots via `cut_timestamps` so multi-shot queries anchor a fresh
+        # background support grid per shot (prevents Shot 0 hard cuts from destroying Shot 1+ camera compensation!)
+        ct_cuts_pre = [float(c) for c in (cut_timestamps or []) if math.isfinite(float(c))]
+        frame_shot_id = [0] * t_len
+        if ct_cuts_pre:
+            cur_s = 0
+            for ti in range(t_len - 1):
+                t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
+                if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in ct_cuts_pre):
+                    cur_s += 1
+                frame_shot_id[ti + 1] = cur_s
+
+        earliest_fi_by_shot: dict[int, int] = {}
+        for fi, _, _ in q_px:
+            sid_q = frame_shot_id[fi]
+            if sid_q not in earliest_fi_by_shot or fi < earliest_fi_by_shot[sid_q]:
+                earliest_fi_by_shot[sid_q] = fi
+
+        shot_anchors = [earliest_fi_by_shot[s] for s in sorted(earliest_fi_by_shot.keys())[:3]]
+        grid_side = 6 if len(shot_anchors) == 1 else 4
+        bg_ys = np.linspace(nh * 0.08, nh * 0.92, grid_side)
+        bg_xs = np.linspace(nw * 0.08, nw * 0.92, grid_side)
         min_sep = max(16.0, 0.06 * min(nw, nh))
-        bg_all = [(bg_anchor_fi, float(x), float(y)) for y in bg_ys for x in bg_xs]
-        bg_far = [
-            pt for pt in bg_all
-            if all(math.hypot(pt[1] - qx, pt[2] - qy) >= min_sep for _, qx, qy in q_px)
-        ]
-        bg_support = bg_far if len(bg_far) >= 8 else bg_all
+        bg_support: list[tuple[int, float, float]] = []
+        for anchor_fi in shot_anchors:
+            sid_a = frame_shot_id[anchor_fi]
+            shot_q_px = [(fi, qx, qy) for fi, qx, qy in q_px if frame_shot_id[fi] == sid_a]
+            bg_all = [(anchor_fi, float(x), float(y)) for y in bg_ys for x in bg_xs]
+            bg_far = [
+                pt for pt in bg_all
+                if all(math.hypot(pt[1] - qx, pt[2] - qy) >= min_sep for _, qx, qy in shot_q_px)
+            ]
+            bg_support.extend(bg_far if len(bg_far) >= 6 else bg_all)
         n_user_pts = len(q_px)
         all_q_px = q_px + bg_support
 

@@ -10,6 +10,7 @@ transformers==5.27.1
 huggingface_hub>=0.30.0
 sentencepiece==0.2.3
 ultralytics==8.4.250
+mediapipe>=1.5.0
 cotracker==3.0
 git+https://github.com/ultralytics/CLIP.git
 onnxruntime==1.32.0

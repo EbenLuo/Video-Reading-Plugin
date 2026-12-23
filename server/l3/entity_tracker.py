@@ -135,6 +135,637 @@ def parse_entity_prompts(prompts: str | list[str] | None) -> list[str]:
     return out or list(DEFAULT_OPEN_VOCAB_PROMPTS)
 
 
+def _cleanup_ultralytics_model(model: Any) -> None:
+    """Releases Ultralytics YOLO/YOLOE/Pose GPU tensors cleanly (moves weights to CPU & drops predictor/PE)."""
+    if model is None:
+        return
+    try:
+        inner = getattr(model, "model", None)
+        if inner is not None and hasattr(inner, "pe"):
+            inner.pe = None
+        if hasattr(model, "predictor"):
+            model.predictor = None
+        if hasattr(model, "to"):
+            model.to("cpu")
+        elif inner is not None and hasattr(inner, "to"):
+            inner.to("cpu")
+    except Exception:
+        pass
+
+
+def _find_yoloe_pf_weights() -> Path | None:
+    paths = apply_l3_cache_env()
+    for name in ("yoloe-26s-seg-pf.pt", "yoloe-11s-seg-pf.pt"):
+        p = paths.weights_dir / name
+        if p.is_file() and p.stat().st_size > 1_000_000:
+            return p
+    return None
+
+
+def _load_yoloe_pf_model(weights_path: Path) -> Any:
+    from ultralytics import YOLOE  # type: ignore[import-not-found]
+
+    with _CWD_LOCK:
+        old_cwd = os.getcwd()
+        os.chdir(str(weights_path.parent))
+        try:
+            return YOLOE(str(weights_path))
+        finally:
+            os.chdir(old_cwd)
+
+
+# Generic RAM++ full-scene / terrain / weather / abstract-verb tags that are NEVER trackable foreground objects
+_PF_SCENE_AND_VERB_STOPWORDS = {
+    "sky",
+    "cloud",
+    "clouds",
+    "sun",
+    "moon",
+    "rainbow",
+    "fog",
+    "mist",
+    "rain",
+    "snow",
+    "water",
+    "sea",
+    "ocean",
+    "river",
+    "lake",
+    "pond",
+    "pool",
+    "wave",
+    "waves",
+    "rapid",
+    "ice floe",
+    "caribbean",
+    "beach",
+    "sand",
+    "desert",
+    "ground",
+    "earth",
+    "dirt",
+    "mud",
+    "soil",
+    "grass",
+    "lawn",
+    "meadow",
+    "field",
+    "pasture",
+    "turf",
+    "road",
+    "street",
+    "highway",
+    "pavement",
+    "sidewalk",
+    "path",
+    "trail",
+    "track",
+    "runway",
+    "airport runway",
+    "airport",
+    "parking lot",
+    "courtyard",
+    "plaza",
+    "square",
+    "park",
+    "garden",
+    "forest",
+    "woods",
+    "jungle",
+    "nature",
+    "paradise",
+    "landscape",
+    "scenery",
+    "mountain",
+    "hill",
+    "cliff",
+    "rock",
+    "rocky",
+    "boulder",
+    "stone",
+    "wall",
+    "floor",
+    "ceiling",
+    "roof",
+    "building",
+    "house",
+    "structure",
+    "bridge",
+    "fence",
+    "railing",
+    "gate",
+    "door",
+    "window",
+    "window display",
+    "room",
+    "hallway",
+    "studio",
+    "television studio",
+    "stage",
+    "concert",
+    "rock concert",
+    "supermarket",
+    "store",
+    "shop",
+    "market",
+    "court",
+    "stadium",
+    "arena",
+    "neighborhood",
+    "residential neighborhood",
+    "city",
+    "town",
+    "village",
+    "tree",
+    "birch tree",
+    "pine tree",
+    "palm tree",
+    "redwood",
+    "bush",
+    "shrub",
+    "plant",
+    "leaf",
+    "leaves",
+    "foliage",
+    "branch",
+    "trunk",
+    "shadow",
+    "reflection",
+    "light",
+    "sunlight",
+    "background",
+    "blur",
+    "wide",
+    "close-up",
+    "remove",
+    "assemble",
+    "leak",
+    "call",
+    "carry",
+    "squeeze",
+    "massage",
+    "run",
+    "walk",
+    "jump",
+    "sit",
+    "stand",
+    "fly",
+    "swim",
+    "ride",
+    "drive",
+    "play",
+    "hold",
+    "throw",
+    "catch",
+    "kick",
+    "hit",
+    "push",
+    "pull",
+    "cut",
+    "open",
+    "close",
+    "compete",
+    "race",
+    "fight",
+    "practice",
+    "perform",
+    "exercise",
+    "stretch",
+    "aim",
+    "shoot",
+    "skate",
+    "surf",
+    "ski",
+    "climb",
+    "dive",
+    "dance",
+    "spin",
+    "twirl",
+    "reveal",
+    "air line",
+    "billboard",
+    "sign",
+    "signboard",
+    "banner",
+    "poster",
+    "bunker",
+    "igloo",
+    "cabana",
+    "chicken coop",
+    "loading dock",
+    "frame",
+    "picture",
+    "comet",
+    "ruffle",
+    "seawall",
+    "grove",
+    "fern",
+    "moss",
+    "weed",
+    "weeds",
+    "stump",
+    "duet",
+    "hill station",
+    "rodeo arena",
+    "office cubicle",
+    "cubicle",
+    "extrude",
+    "dry",
+    "lush",
+    "magic",
+    "plot",
+    "siding",
+    "blind",
+    "teal",
+    "obstacle course",
+    "art vector illustration",
+}
+
+# English head nouns (final word of multi-word RAM++ scene phrases like "desert road", "mountain landscape",
+# "asphalt road", "rodeo arena", "hill station", "office cubicle", "pine grove") that represent background
+# environments/terrain/flora rather than trackable foreground objects.
+_PF_SCENE_HEAD_NOUNS = {
+    "sky",
+    "cloud",
+    "clouds",
+    "fog",
+    "mist",
+    "event",
+    "illustration",
+    "course",
+    "water",
+    "sea",
+    "ocean",
+    "river",
+    "lake",
+    "pond",
+    "pool",
+    "wave",
+    "waves",
+    "beach",
+    "coast",
+    "shore",
+    "seawall",
+    "sand",
+    "desert",
+    "ground",
+    "earth",
+    "dirt",
+    "mud",
+    "soil",
+    "grass",
+    "lawn",
+    "meadow",
+    "field",
+    "pasture",
+    "turf",
+    "road",
+    "street",
+    "highway",
+    "pavement",
+    "sidewalk",
+    "avenue",
+    "boulevard",
+    "lane",
+    "alley",
+    "path",
+    "trail",
+    "runway",
+    "airport",
+    "lot",
+    "courtyard",
+    "plaza",
+    "square",
+    "park",
+    "garden",
+    "yard",
+    "forest",
+    "woods",
+    "jungle",
+    "grove",
+    "orchard",
+    "farm",
+    "ranch",
+    "plantation",
+    "vineyard",
+    "paddock",
+    "corral",
+    "embankment",
+    "hedge",
+    "hedgerow",
+    "bank",
+    "riverbank",
+    "canal",
+    "stream",
+    "creek",
+    "waterfall",
+    "marsh",
+    "swamp",
+    "wetland",
+    "prairie",
+    "savanna",
+    "terrain",
+    "countryside",
+    "wilderness",
+    "skyline",
+    "shoreline",
+    "waterfront",
+    "pathway",
+    "walkway",
+    "driveway",
+    "roadway",
+    "freeway",
+    "staircase",
+    "stairs",
+    "terrace",
+    "patio",
+    "balcony",
+    "nature",
+    "landscape",
+    "scenery",
+    "horizon",
+    "mountain",
+    "mountains",
+    "hill",
+    "hills",
+    "slope",
+    "cliff",
+    "valley",
+    "canyon",
+    "ridge",
+    "rock",
+    "boulder",
+    "stone",
+    "wall",
+    "floor",
+    "ceiling",
+    "roof",
+    "building",
+    "house",
+    "structure",
+    "bridge",
+    "pier",
+    "dock",
+    "fence",
+    "railing",
+    "gate",
+    "door",
+    "window",
+    "room",
+    "hall",
+    "hallway",
+    "atrium",
+    "lobby",
+    "aisle",
+    "corridor",
+    "warehouse",
+    "mall",
+    "foyer",
+    "gallery",
+    "interior",
+    "exterior",
+    "facade",
+    "studio",
+    "stage",
+    "cubicle",
+    "arena",
+    "stadium",
+    "court",
+    "station",
+    "neighborhood",
+    "city",
+    "town",
+    "village",
+    "tree",
+    "trees",
+    "bush",
+    "shrub",
+    "plant",
+    "fern",
+    "foliage",
+    "leaf",
+    "leaves",
+    "shadow",
+    "reflection",
+    "background",
+}
+
+
+def _is_pf_scene_or_verb_label(lbl: str) -> bool:
+    low = lbl.strip().lower()
+    if not low:
+        return True
+    if low in _PF_SCENE_AND_VERB_STOPWORDS:
+        return True
+    head = low.split()[-1]
+    return head in _PF_SCENE_HEAD_NOUNS
+
+
+def detect_entities_yoloe_pf(
+    frames_rgb: list[np.ndarray],
+    *,
+    anchor_indices: list[int] | None = None,
+    conf_thresh: float = 0.20,
+    max_entities: int = 12,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+    unload_after: bool = True,
+    return_masks: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Runs native 4,585-class Prompt-Free YOLOE (`yoloe-26s-seg-pf.pt`, zero MobileCLIP) with pixel masks.
+
+    Applies general geometric scene-slab rejection and universal scene/verb stopword filtering so
+    RAM++ full-frame place tags never crowd out real foreground objects. Returns `[]` cleanly with
+    `backend="yoloe_pf_unavailable"` if no `-pf.pt` weights are cached locally so callers can fall back.
+    """
+    t0 = time.perf_counter()
+    if not frames_rgb or int(max_entities) <= 0:
+        return [], {"backend": "none", "detections": 0, "elapsed_sec": 0.0, "vram_telemetry": {}}
+
+    pf_weights = _find_yoloe_pf_weights()
+    if pf_weights is None:
+        return [], {
+            "backend": "yoloe_pf_unavailable",
+            "detections": 0,
+            "elapsed_sec": 0.0,
+            "vram_telemetry": {},
+        }
+
+    norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
+    n_frames = len(norm_frames)
+    if anchor_indices is None:
+        cand_idxs = [0]
+        if n_frames >= 9:
+            cand_idxs.append(n_frames // 3)
+        if n_frames >= 15:
+            cand_idxs.append((2 * n_frames) // 3)
+        anchor_idxs = sorted(set(cand_idxs))
+    else:
+        anchor_idxs = sorted({max(0, min(n_frames - 1, int(i))) for i in anchor_indices})
+
+    raw_dets: list[dict[str, Any]] = []
+    vram_report: dict[str, Any] = {}
+    backend_tag = pf_weights.stem.replace("-", "_")
+
+    try:
+        import torch
+
+        dev_str = 0 if (use_gpu and torch.cuda.is_available()) else "cpu"
+        on_gpu = dev_str == 0
+        mh = host or get_model_host()
+
+        with mh.stage(
+            "p2_yoloe_pf_detect",
+            pf_weights.name,
+            lambda: _load_yoloe_pf_model(pf_weights),
+            on_gpu=on_gpu,
+            unload_after=unload_after,
+            cleanup=_cleanup_ultralytics_model,
+        ) as (model, rep):
+            names = getattr(model, "names", {}) or {}
+            preds = r0 = boxes = masks_obj = None
+            try:
+                for fi in anchor_idxs:
+                    rgb = norm_frames[fi]
+                    h, w = rgb.shape[:2]
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    preds = model.predict(bgr, device=dev_str, conf=float(conf_thresh), imgsz=640, verbose=False)
+                    if not preds:
+                        continue
+                    r0 = preds[0]
+                    boxes = getattr(r0, "boxes", None)
+                    if boxes is None or len(boxes) == 0:
+                        del preds, r0, boxes
+                        preds = r0 = boxes = None
+                        continue
+                    xyxy_all = boxes.xyxy.detach().float().cpu().numpy()
+                    confs = boxes.conf.detach().float().cpu().numpy()
+                    clss = boxes.cls.detach().int().cpu().numpy()
+                    masks_obj = getattr(r0, "masks", None)
+                    masks_np = masks_obj.data.detach().float().cpu().numpy() if (masks_obj is not None and masks_obj.data is not None) else None
+                    del preds, r0, boxes, masks_obj
+                    preds = r0 = boxes = masks_obj = None
+
+                    for bi in range(len(xyxy_all)):
+                        cid = int(clss[bi])
+                        lbl = str(names.get(cid, f"obj_{cid}")).strip()
+                        lbl_low = lbl.lower()
+                        cf = float(confs[bi])
+                        if _is_pf_scene_or_verb_label(lbl):
+                            continue
+
+                        x0, y0, x1, y1 = [float(v) for v in xyxy_all[bi]]
+                        x0 = max(0.0, min(float(w - 1), x0))
+                        y0 = max(0.0, min(float(h - 1), y0))
+                        x1 = max(x0 + 2.0, min(float(w), x1))
+                        y1 = max(y0 + 2.0, min(float(h), y1))
+                        bn = [round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)]
+                        box_area = ((x1 - x0) * (y1 - y0)) / max(1.0, float(w * h))
+
+                        # Allow tiny objects (>=0.03% area) like drones/rackets/pucks when conf >= 0.38!
+                        if box_area < 0.0003 or (box_area < 0.002 and cf < 0.38):
+                            continue
+
+                        b_sides = int(bn[0] <= 0.02) + int(bn[1] <= 0.02) + int(bn[2] >= 0.98) + int(bn[3] >= 0.98)
+                        pm_bool: np.ndarray | None = None
+                        mask_area = box_area
+                        if masks_np is not None and bi < len(masks_np):
+                            pm_bool = cv2.resize(masks_np[bi], (w, h), interpolation=cv2.INTER_NEAREST) > 0.5
+                            if pm_bool.any():
+                                mask_area = float(pm_bool.mean())
+                                if mask_area < 0.00025:
+                                    continue
+
+                        # Reject RAM++ full-frame scene / background slabs geometrically using exact pixel mask area
+                        # (preserves close-up foreground animals/objects like a koala hugging a branch where box > 0.58
+                        # but actual foreground pixel mask is 0.35-0.57 and touches <= 2 borders!)
+                        if (
+                            mask_area >= 0.62
+                            or (b_sides == 4 and mask_area >= 0.35)
+                            or (b_sides >= 3 and mask_area >= 0.45)
+                            or (pm_bool is None and box_area >= 0.72)
+                        ):
+                            continue
+
+                        det_d: dict[str, Any] = {
+                            "seed_frame_idx": int(fi),
+                            "label": lbl,
+                            "conf": round(cf, 4),
+                            "bbox_px": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+                            "bbox_norm": bn,
+                            "area_norm": round(mask_area, 4),
+                            "box_area_norm": round(box_area, 4),
+                            "border_sides": b_sides,
+                            "open_vocab_pf": True,
+                        }
+                        if return_masks and pm_bool is not None:
+                            det_d["_mask"] = pm_bool
+                        raw_dets.append(det_d)
+                rep.extra.update({"anchors": anchor_idxs, "raw_detections": len(raw_dets), "num_classes": len(names)})
+            finally:
+                del preds, r0, boxes, masks_obj, model
+        vram_report = rep.to_dict()
+    except Exception as exc:
+        logger.warning("YOLOE prompt-free detection failed (%s); falling back", exc)
+        return [], {
+            "backend": "yoloe_pf_failed",
+            "detections": 0,
+            "error": str(exc),
+            "elapsed_sec": round(time.perf_counter() - t0, 3),
+            "vram_telemetry": {},
+        }
+
+    # Round-robin across anchor frames with cross-class box/mask deduplication (higher conf beats duplicate RAM++ synonym)
+    by_fi: dict[int, list[dict[str, Any]]] = {}
+    for d in raw_dets:
+        by_fi.setdefault(int(d["seed_frame_idx"]), []).append(d)
+    for fi_k in by_fi:
+        by_fi[fi_k].sort(key=lambda d: -(float(d["conf"]) * math.sqrt(max(0.015, min(0.30, float(d["area_norm"]))))))
+
+    ordered: list[dict[str, Any]] = []
+    keys = sorted(by_fi.keys())
+    pos = 0
+    while True:
+        added = False
+        for k_fi in keys:
+            if pos < len(by_fi[k_fi]):
+                ordered.append(by_fi[k_fi][pos])
+                added = True
+        if not added:
+            break
+        pos += 1
+
+    picked: list[dict[str, Any]] = []
+    cap = int(max_entities)
+    for det in ordered:
+        if len(picked) >= cap:
+            break
+        dup = False
+        for s in picked:
+            dt = abs(int(s["seed_frame_idx"]) - int(det["seed_frame_idx"]))
+            iou = _box_iou(s["bbox_norm"], det["bbox_norm"])
+            if dt <= 6 and iou >= 0.58:
+                dup = True
+                break
+            if dt == 0 and "_mask" in s and "_mask" in det:
+                ms, md = s["_mask"], det["_mask"]
+                inter = float(np.logical_and(ms, md).sum())
+                union = float(np.logical_or(ms, md).sum())
+                if inter / max(1.0, union) >= 0.58:
+                    dup = True
+                    break
+        if not dup:
+            picked.append(det)
+
+    return picked, {
+        "backend": backend_tag,
+        "weights": pf_weights.name,
+        "detections": len(picked),
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "vram_telemetry": vram_report,
+    }
+
+
 def _load_yoloe_model() -> Any:
     from ultralytics import YOLOE  # type: ignore[import-not-found]
 
@@ -198,6 +829,7 @@ def detect_entities_yoloe(
             _load_yoloe_model,
             on_gpu=on_gpu,
             unload_after=unload_after,
+            cleanup=_cleanup_ultralytics_model,
         ) as (model, rep):
             pe = preds = r0 = boxes = None
             try:

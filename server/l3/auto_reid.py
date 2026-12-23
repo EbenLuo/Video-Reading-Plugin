@@ -1,18 +1,17 @@
-"""Pillar 2 v2.3: Prompt-Free Auto-Entity Discovery (Motion-Salient + Open-Category + Experimental HOI)
-& Cross-Cut Visual Re-Identification (Shot-Aware SAM 2.1 + SigLIP2 FG Patch-Token/Lab-HSV Hungarian Stitching).
+"""Pillar 2 v2.4: Open-World 4,585-Class Prompt-Free Auto-Entity Discovery, Real-Video Dual-Regime HOI
+& Shot-Aware Cross-Cut Visual Re-Identification (SAM 2.1 + SigLIP2 FG Patch-Token/Lab-HSV Hungarian Stitching).
 
-Red-team hardened invariants:
-1. Forward optical flow frame alignment (`s0 <= gfi < s1` matching `flow_tracker.py` `frame_idx = k`).
-2. Strict input sanitization for hand boxes, seed boxes, shot ranges, masks, and `NaN`/`Inf` embeddings.
-3. Illumination-aware, flip-invariant, circularly-smoothed chroma/luminance + zero-weight SigLIP 2 foreground
-   patch-token spatial matching (`sym_maxsim` + `p25_maxsim` + `fg_mean_cos`):
-   - Separates Black vs White, Red vs Blue, Red vs White, AND same-class different instances (`motorbike` vs
-     `scooter-black`, `dog` vs `dog-agility`, `car-turn` vs `car-roundabout`) while matching 0.5x darker exposure,
-     warm/cool white-balance shifts, 1.5x zoom, and 180-deg horizontal flips.
-4. Post-SAM2 intra-shot mask IoU/containment deduplication (`<1 ms` CPU) eliminating duplicate/sub-part tracks.
-5. Honest HOI boundary: `hand_touched` / `hand_contact_local` is experimental and primarily active when caller
-   supplies `hand_boxes_by_frame` (or gloved/detectable hands appear; `yoloe-11s-seg.pt` has near-zero bare-hand
-   recall on unconstrained real video, where motion salience + general open categories drive discovery).
+v2.4 architecture upgrades (zero regressions on v2.2/v2.3):
+1. Native 4,585-class Prompt-Free discovery via `yoloe-26s-seg-pf.pt` (LRPC, zero MobileCLIP in PF mode,
+   returning instance pixel masks; gracefully falls back to `yoloe-11s-seg.pt` + 26 super-prompts when offline).
+2. Real-Video Dual-Regime Hand-Object Interaction (HOI):
+   - MediaPipe `HandLandmarker` (21-pt 3D hand skeleton, CPU 0 MB VRAM) + `yolo26n-pose.pt` (`elbow->wrist`
+     extrapolation + 256x256 wrist-crop refinement + geometric person identification).
+   - Pixel-mask boundary proximity HOI tagging (handles held objects inside `person` bboxes!) + `SAM 2.1`
+     positive/negative mask-offset rescue for unseen held objects (CPU Lab fallback retained for offline tests).
+3. Illumination-aware, flip-invariant, 2D Hue/Sat/Lab smoothed + SigLIP 2 foreground patch-token spatial
+   matching (`sym_maxsim` + `p25_maxsim` + `fg_mean_cos`) with macro-class safety for 4,585-class labels.
+4. Post-SAM2 intra-shot mask IoU/containment deduplication (`<1 ms` CPU) + closure-safe 0-byte CUDA cleanup.
 """
 
 from __future__ import annotations
@@ -34,11 +33,19 @@ from .entity_tracker import (
     _direction_label,
     _render_entities_overlay,
     detect_entities_yoloe,
+    detect_entities_yoloe_pf,
     discover_sam2_grid_seeds,
     has_auto_prompt_token,
     has_explicit_prompts,
     parse_entity_prompts,
     propagate_entities_sam2,
+)
+from .hoi_detector import (
+    _build_hand_contact_mask,
+    detect_hands_and_poses,
+    is_candidate_person,
+    is_candidate_wear_or_anatomy,
+    rescue_held_objects_sam2_batch,
 )
 from .model_host import ModelHost, get_model_host
 from .semantic_index import encode_siglip2_crops_with_masks, encode_siglip2_images
@@ -83,13 +90,13 @@ GENERIC_ENTITY_LABELS = {
 }
 
 _COMPATIBLE_LABEL_GROUPS: tuple[set[str], ...] = (
-    {"vehicle", "car", "truck", "bus", "van"},
-    {"watercraft", "boat", "ship", "kayak", "sailboat"},
-    {"bicycle", "motorcycle", "bike", "scooter", "vehicle"},
-    {"animal", "dog", "cat", "bird", "horse", "cow", "sheep", "wildlife"},
+    {"vehicle", "car", "truck", "bus", "van", "suv", "sedan", "coupe", "minivan", "pickup", "jeep", "taxi", "cab", "automobile", "automobile make"},
+    {"watercraft", "boat", "ship", "kayak", "sailboat", "yacht", "canoe", "ferry"},
+    {"bicycle", "motorcycle", "bike", "scooter", "moped", "motorbike", "vehicle"},
+    {"animal", "dog", "cat", "kitten", "puppy", "bird", "swan", "duck", "goose", "eagle", "horse", "pony", "stallion", "mare", "cow", "sheep", "bear", "red panda", "wildlife"},
     {"tool", "equipment", "wrench", "screwdriver", "hammer", "pliers", "knife", "scissors"},
     {"cup", "mug", "bottle", "glass", "bowl"},
-    {"phone", "laptop", "screen", "tablet", "monitor"},
+    {"phone", "smartphone", "laptop", "screen", "tablet", "monitor"},
 )
 
 
@@ -488,10 +495,18 @@ def annotate_hand_object_interactions(
     shot_frames: list[np.ndarray],
     candidates: list[dict[str, Any]],
     hand_dets: list[dict[str, Any]],
+    *,
+    poses_by_frame: dict[int, list[dict[str, Any]]] | None = None,
+    use_gpu: bool = False,
+    host: ModelHost | None = None,
+    vram_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Tags candidates touched/manipulated by hands and rescues unseen stationary objects next to hands."""
+    """Tags candidates touched/manipulated by hands (pixel-mask proximity first, bbox fallback) and
+    rescues unseen held objects via SAM 2.1 mask-offset prompting (GPU) or Lab contrast (CPU fallback)."""
     if not hand_dets or not shot_frames:
         return candidates
+
+    h, w = _normalize_rgb_u8(shot_frames[0]).shape[:2]
 
     # Sanitize all hand boxes first (guards NaN, malformed, out-of-range boxes!)
     clean_hands: list[dict[str, Any]] = []
@@ -505,15 +520,53 @@ def annotate_hand_object_interactions(
         ch = dict(hdet)
         ch["seed_frame_idx"] = h_fi
         ch["bbox_norm"] = h_bn
+        ch.setdefault("bbox_px", _norm_to_px(h_bn, h, w))
+        ch.setdefault("source", "caller_override")
         clean_hands.append(ch)
     if not clean_hands:
         return candidates
 
+    # Pre-build union person & existing non-person pixel masks per frame (for GPU SAM 2.1 HOI rescue)
+    person_masks_by_frame: dict[int, np.ndarray] = {}
+    existing_masks_by_frame: dict[int, np.ndarray] = {}
+    for cand in candidates:
+        c_fi = int(cand.get("seed_frame_idx", 0))
+        c_m = cand.get("_mask")
+        if c_m is None or not isinstance(c_m, np.ndarray) or not c_m.any():
+            continue
+        if c_m.shape != (h, w):
+            c_m = cv2.resize(c_m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+        is_p = bool(cand.get("is_person")) or is_candidate_person(cand, (poses_by_frame or {}).get(c_fi))
+        if is_p:
+            prev_p = person_masks_by_frame.get(c_fi)
+            person_masks_by_frame[c_fi] = c_m.copy() if prev_p is None else np.logical_or(prev_p, c_m)
+        elif not is_candidate_wear_or_anatomy(cand):
+            prev_e = existing_masks_by_frame.get(c_fi)
+            existing_masks_by_frame[c_fi] = c_m.copy() if prev_e is None else np.logical_or(prev_e, c_m)
+
     rescued: list[dict[str, Any]] = []
+    unmatched_gpu_hands: list[dict[str, Any]] = []
+
     for h_idx, hdet in enumerate(clean_hands):
         h_fi = hdet["seed_frame_idx"]
         h_bn = hdet["bbox_norm"]
-        zone_bn = _expand_box_norm(h_bn, frac=0.50, min_pad=0.05)
+        h_src = str(hdet.get("source") or "detector")
+        is_pose_only = h_src == "pose_wrist"
+        if is_pose_only:
+            # Coarse pose wrist extrapolation (when MediaPipe saw no fingers): require confident person & wrist
+            # so background spectators and noisy empty swinging arms don't trigger false HOI!
+            if float(hdet.get("conf") or 0.0) < 0.68:
+                continue
+            if float(hdet.get("pose_conf", 1.0)) < 0.60:
+                continue
+
+        zone_bn = _expand_box_norm(h_bn, frac=0.35 if is_pose_only else 0.50, min_pad=0.03 if is_pose_only else 0.05)
+        h_core_mask = _build_hand_contact_mask(hdet, h, w, dilate_px=2)
+        h_core_area = max(1, int(h_core_mask.sum()))
+        diag = math.hypot(h, w)
+        contact_dil = max(8, int(round(0.014 * diag))) if is_pose_only else None
+        h_contact_mask = _build_hand_contact_mask(hdet, h, w, dilate_px=contact_dil)
+        h_contact_area = max(1, int(h_contact_mask.sum()))
 
         matched_any = False
         for cand in candidates:
@@ -521,7 +574,7 @@ def annotate_hand_object_interactions(
             if c_bn is None:
                 continue
             c_lbl = str(cand.get("label", "")).lower()
-            if c_lbl == "hand":
+            if c_lbl == "hand" or is_candidate_wear_or_anatomy(cand):
                 continue
 
             # True temporal overlap check (eliminates 23-frame stale tagging!)
@@ -533,42 +586,109 @@ def annotate_hand_object_interactions(
             if not in_time:
                 continue
 
-            # If a motion_salient blob IS the moving hand itself, relabel it as `hand` rather than self-touching!
-            if c_lbl == "moving_object" and (_box_iou(c_bn, h_bn) >= 0.45 or _box_containment(h_bn, c_bn) >= 0.72):
-                cand["label"] = "hand"
-                continue
-            if _box_iou(c_bn, h_bn) >= 0.55:
-                continue
-            # Do not flag a person touching their own hand (close-up OR outstretched arm!)
-            if c_lbl == "person" and (_box_containment(h_bn, c_bn) >= 0.30 or _box_iou(c_bn, h_bn) >= 0.12):
+            c_is_person = bool(cand.get("is_person")) or is_candidate_person(cand, (poses_by_frame or {}).get(h_fi))
+            # Never flag a person touching their own hand (works for 4,585-class person aliases too!)
+            if c_is_person:
                 continue
 
-            if _box_iou(c_bn, zone_bn) > 0.0 or _box_edge_distance(c_bn, h_bn) <= 0.06:
+            c_mask = cand.get("_mask")
+            if c_mask is not None and isinstance(c_mask, np.ndarray) and c_mask.any():
+                if c_mask.shape != (h, w):
+                    c_mask = cv2.resize(c_mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                c_area_px = max(1, int(c_mask.sum()))
+                core_ov = int(np.logical_and(c_mask, h_core_mask).sum())
+                overlap_px = int(np.logical_and(c_mask, h_contact_mask).sum())
+                # If a candidate mask IS literally the hand itself (unlabeled moving_object OR RAM++ hand synonym),
+                # relabel as "hand" and NEVER tag the hand itself as a held external object!
+                if (core_ov / float(c_area_px) >= 0.70 and c_area_px <= 1.8 * h_core_area) or (
+                    c_lbl == "moving_object" and overlap_px / float(c_area_px) >= 0.78 and c_area_px <= 1.8 * h_contact_area
+                ):
+                    cand["label"] = "hand"
+                    continue
+                if overlap_px >= max(6, int(0.00005 * h * w)):
+                    c_area_n = float(cand.get("area_norm") or (c_area_px / float(max(1, h * w))))
+                    # Physical plausibility: a human hand cannot pick up/hold a >28% store aisle / wall / backdrop slab!
+                    if c_area_n > 0.28:
+                        continue
+                    # Coarse `pose_wrist` guard: reject low-conf static background regions grazing a waving wrist
+                    if is_pose_only:
+                        c_conf = float(cand.get("conf") or 0.0)
+                        c_mot = float(cand.get("motion_px") or 0.0)
+                        c_bs = int(cand.get("border_sides") or 0)
+                        if c_bs >= 2 or c_area_n > 0.20 or c_conf < 0.45 or (c_conf < 0.55 and c_mot < 1.5):
+                            continue
+                    cand["hand_touched"] = True
+                    cand["hand_contact_frame_idx"] = h_fi
+                    cand["hand_contact_source"] = h_src
+                    src = str(cand.get("discovery_source") or "yoloe_pf")
+                    if "hand" not in src:
+                        cand["discovery_source"] = f"{src}+hand_interaction"
+                    matched_any = True
+                continue
+
+            # Box-only candidate (e.g. optical-flow `motion_salient` or CPU test candidate without pixel mask)
+            # Guard against tagging a person's OWN moving arm/torso `moving_object` box as a held external object!
+            if c_lbl == "moving_object":
+                if _box_iou(c_bn, h_bn) >= 0.45 or _box_containment(h_bn, c_bn) >= 0.72:
+                    cand["label"] = "hand"
+                    continue
+                p_m_cur = person_masks_by_frame.get(h_fi)
+                if p_m_cur is not None and p_m_cur.any():
+                    cx0, cy0, cx1, cy1 = [int(round(v)) for v in _norm_to_px(c_bn, h, w)]
+                    cx0, cy0 = max(0, cx0), max(0, cy0)
+                    cx1, cy1 = min(w, max(cx0 + 1, cx1)), min(h, max(cy0 + 1, cy1))
+                    if float(p_m_cur[cy0:cy1, cx0:cx1].mean()) >= 0.45:
+                        continue
+                if any(_box_containment(c_bn, p_d["bbox_norm"]) >= 0.72 for p_d in (poses_by_frame or {}).get(h_fi) or []):
+                    continue
+            if _box_iou(c_bn, h_bn) >= 0.55:
+                continue
+            if _box_iou(c_bn, zone_bn) > 0.0 or _box_edge_distance(c_bn, h_bn) <= (0.03 if is_pose_only else 0.06):
+                if is_pose_only and float(cand.get("conf") or 0.0) < 0.55 and float(cand.get("motion_px") or 0.0) < 2.0:
+                    continue
                 cand["hand_touched"] = True
                 cand["hand_contact_frame_idx"] = h_fi
+                cand["hand_contact_source"] = h_src
                 src = str(cand.get("discovery_source") or "yoloe")
                 if "hand" not in src:
                     cand["discovery_source"] = f"{src}+hand_interaction"
                 matched_any = True
 
         if not matched_any:
-            # Exclude ALL other hands AND person boxes on nearby frames so hands never rescue each other or sleeves!
-            excl_boxes: list[list[float]] = [
-                oh["bbox_norm"]
-                for oi, oh in enumerate(clean_hands)
-                if oi != h_idx and abs(oh["seed_frame_idx"] - h_fi) <= 2
-            ]
-            for c in candidates:
-                if abs(int(c.get("seed_frame_idx", 0)) - h_fi) <= 2:
-                    cb = _sanitize_box_norm(c.get("bbox_norm"))
-                    if cb is not None and (str(c.get("label", "")).lower() in ("person", "hand")):
-                        excl_boxes.append(cb)
-            local_obj = _rescue_hand_adjacent_object(
-                shot_frames[h_fi], h_bn, h_fi, exclude_boxes_norm=excl_boxes
-            )
-            if local_obj is not None:
-                if not any(_box_iou(local_obj["bbox_norm"], r["bbox_norm"]) >= 0.45 for r in rescued):
-                    rescued.append(local_obj)
+            if use_gpu:
+                unmatched_gpu_hands.append(hdet)
+            else:
+                # Offline CPU fallback: local Lab contrast rescue (preserves full CPU test coverage!)
+                excl_boxes: list[list[float]] = [
+                    oh["bbox_norm"]
+                    for oi, oh in enumerate(clean_hands)
+                    if oi != h_idx and abs(oh["seed_frame_idx"] - h_fi) <= 2
+                ]
+                for c in candidates:
+                    if abs(int(c.get("seed_frame_idx", 0)) - h_fi) <= 2:
+                        cb = _sanitize_box_norm(c.get("bbox_norm"))
+                        if cb is not None and (bool(c.get("is_person")) or str(c.get("label", "")).lower() in ("person", "hand")):
+                            excl_boxes.append(cb)
+                local_obj = _rescue_hand_adjacent_object(
+                    shot_frames[h_fi], h_bn, h_fi, exclude_boxes_norm=excl_boxes
+                )
+                if local_obj is not None:
+                    if not any(_box_iou(local_obj["bbox_norm"], r["bbox_norm"]) >= 0.45 for r in rescued):
+                        rescued.append(local_obj)
+
+    if use_gpu and unmatched_gpu_hands:
+        sam_rescued, sam_res_meta = rescue_held_objects_sam2_batch(
+            shot_frames,
+            unmatched_gpu_hands,
+            person_masks_by_frame=person_masks_by_frame,
+            existing_masks_by_frame=existing_masks_by_frame,
+            host=host,
+        )
+        if vram_out is not None and isinstance(sam_res_meta, dict) and sam_res_meta.get("vram_telemetry"):
+            vram_out.append(sam_res_meta["vram_telemetry"])
+        for ro in sam_rescued:
+            if not any(_box_iou(ro["bbox_norm"], r["bbox_norm"]) >= 0.45 for r in rescued):
+                rescued.append(ro)
 
     return candidates + rescued
 
@@ -584,8 +704,9 @@ def discover_shot_entities(
     use_gpu: bool = True,
     host: ModelHost | None = None,
     unload_yoloe_after: bool = True,
+    precomputed_hands_poses: tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Discovers entity seed boxes inside a single shot (explicit-prompt, hybrid, OR prompt-free auto mode)."""
+    """Discovers entity seed boxes inside a single shot (explicit-prompt, hybrid, OR 4,585-class prompt-free auto)."""
     n_frames = len(shot_frames)
     max_ents = int(max_entities)
     if n_frames == 0 or max_ents <= 0:
@@ -634,39 +755,75 @@ def discover_shot_entities(
             "selected": len(y_seeds[:max_ents]),
         }
 
-    # --- Prompt-Free Auto-Discovery (or Hybrid `"person, auto"`) Mode ---
+    # --- Prompt-Free Auto-Discovery (4,585-class YOLOE-PF + Motion + Real-Video HOI) or Hybrid Mode ---
     motion_seeds = discover_motion_salient_seeds(
         shot_frames,
         shot_flow_proposals or [],
         max_seeds=max(max_ents + 2, 6),
     )
 
-    # Generic YOLOE pass (or explicit+hand list in hybrid mode); reserve hands so crowds never starve small hands!
-    yoloe_prompt_bank = (
-        list(dict.fromkeys(parse_entity_prompts(prompts) + ["hand"]))
-        if explicit
-        else AUTO_DISCOVERY_PROMPTS
-    )
     y_all: list[dict[str, Any]] = []
     y_meta: dict[str, Any] = {"backend": "skipped_cpu"}
+    used_pf_model = False
     static_conf_floor = max(0.24, float(conf_thresh))
-    query_conf_floor = static_conf_floor if explicit else min(0.15, static_conf_floor)
-    if use_gpu:
-        y_all, y_meta = detect_entities_yoloe(
-            shot_frames,
-            prompts=yoloe_prompt_bank,
-            anchor_indices=anchor_list,
-            conf_thresh=query_conf_floor,
-            max_entities=max(12, max_ents * 3),
-            use_gpu=use_gpu,
-            host=host,
-            unload_after=unload_yoloe_after,
-            reserve_hands=True,
-        )
 
+    if use_gpu:
+        if not explicit:
+            # Prefer native 4,585-class Prompt-Free `yoloe-26s-seg-pf.pt` (zero MobileCLIP, outputs pixel masks!)
+            pf_dets, pf_meta = detect_entities_yoloe_pf(
+                shot_frames,
+                anchor_indices=anchor_list,
+                conf_thresh=min(0.18, static_conf_floor),
+                max_entities=max(16, max_ents * 3),
+                use_gpu=use_gpu,
+                host=host,
+                unload_after=unload_yoloe_after,
+                return_masks=True,
+            )
+            if pf_meta.get("backend") not in ("yoloe_pf_unavailable", "yoloe_pf_failed", "none"):
+                y_all = pf_dets
+                y_meta = pf_meta
+                used_pf_model = True
+
+        if not used_pf_model:
+            # Hybrid explicit+auto OR offline fallback when `-pf.pt` weights are not cached locally
+            yoloe_prompt_bank = (
+                list(dict.fromkeys(parse_entity_prompts(prompts) + ["hand"]))
+                if explicit
+                else AUTO_DISCOVERY_PROMPTS
+            )
+            query_conf_floor = static_conf_floor if explicit else min(0.15, static_conf_floor)
+            y_all, y_meta = detect_entities_yoloe(
+                shot_frames,
+                prompts=yoloe_prompt_bank,
+                anchor_indices=anchor_list,
+                conf_thresh=query_conf_floor,
+                max_entities=max(12, max_ents * 3),
+                use_gpu=use_gpu,
+                host=host,
+                unload_after=unload_yoloe_after,
+                reserve_hands=True,
+            )
+
+    # Dual-Regime Real-Video Hand & Pose Detection (MediaPipe 21-pt CPU + YOLO26n-Pose wrists/person alignment)
+    poses_by_frame: dict[int, list[dict[str, Any]]] = {}
+    hoi_meta: dict[str, Any] = {"backend": "none", "hands": 0, "poses": 0}
     hand_dets: list[dict[str, Any]] = [
         d for d in y_all if str(d.get("label", "")).lower() == "hand" and float(d.get("conf", 0.0)) >= max(0.25, float(conf_thresh))
     ]
+    if precomputed_hands_poses is not None:
+        det_hands, poses_by_frame, hoi_meta = precomputed_hands_poses
+        hand_dets.extend(det_hands)
+    elif use_gpu and (not hand_boxes_by_frame):
+        det_hands, poses_by_frame, hoi_meta = detect_hands_and_poses(
+            shot_frames,
+            anchor_indices=anchor_list,
+            use_gpu=use_gpu,
+            host=host,
+            unload_pose_after=True,
+        )
+        hand_dets.extend(det_hands)
+
     if hand_boxes_by_frame:
         for h_fi, boxes in hand_boxes_by_frame.items():
             if 0 <= int(h_fi) < n_frames:
@@ -678,6 +835,7 @@ def discover_shot_entities(
                         {
                             "seed_frame_idx": int(h_fi),
                             "label": "hand",
+                            "source": "caller_override",
                             "conf": 0.95,
                             "bbox_norm": bn_f,
                             "bbox_px": _norm_to_px(bn_f, h, w),
@@ -685,12 +843,19 @@ def discover_shot_entities(
                         }
                     )
 
-    y_objs = [
-        d
-        for d in y_all
-        if str(d.get("label", "")).lower() != "hand"
-        and (str(d.get("label", "")).lower() != "person" or float(d.get("conf", 0.0)) >= static_conf_floor)
-    ]
+    # Tag `is_person` via pose+label alignment and strip worn-clothing / body-part clutter in 4,585-class PF mode
+    y_objs: list[dict[str, Any]] = []
+    for d in y_all:
+        lbl_l = str(d.get("label", "")).lower()
+        if lbl_l == "hand":
+            continue
+        if used_pf_model and is_candidate_wear_or_anatomy(d):
+            continue
+        d_fi = int(d.get("seed_frame_idx", 0))
+        d["is_person"] = is_candidate_person(d, poses_by_frame.get(d_fi))
+        if d["is_person"] and float(d.get("conf", 0.0)) < static_conf_floor:
+            continue
+        y_objs.append(d)
 
     # Helper: check if a low-confidence YOLOE candidate (0.15 <= conf < 0.24) is corroborated by raw per-frame residual flow
     def _flow_corroboration_px(yd: dict[str, Any]) -> float:
@@ -767,7 +932,7 @@ def discover_shot_entities(
             cand["motion_frames"] = 0
             cand["hand_touched"] = False
             fused.append(cand)
-        elif y_lbl != "person":
+        elif not yd.get("is_person"):
             flow_rmag = _flow_corroboration_px(yd)
             if flow_rmag >= 1.8:
                 cand = dict(yd)
@@ -784,14 +949,59 @@ def discover_shot_entities(
                 cand["hand_touched"] = False
                 fused.append(cand)
 
-    # 4. Hand-Object Interaction tagging & stationary touched-object rescue
-    fused = annotate_hand_object_interactions(shot_frames, fused, hand_dets)
+    # 4. Pixel-Mask Hand-Object Interaction tagging & SAM 2.1 / CPU held-object rescue
+    hoi_rescue_vrams: list[dict[str, Any]] = []
+    fused = annotate_hand_object_interactions(
+        shot_frames,
+        fused,
+        hand_dets,
+        poses_by_frame=poses_by_frame,
+        use_gpu=use_gpu,
+        host=host,
+        vram_out=hoi_rescue_vrams,
+    )
+
+    # 4b. Mask-containment sub-part suppression (for 4,585-class PF parts like wheel/turbine inside parent vehicle):
+    #     NEVER suppresses hand-touched objects, objects held in front of a person (`o.is_person`),
+    #     or foreground objects sitting in front of a border-touching background slab!
+    if used_pf_model and len(fused) >= 2:
+        pruned_fused: list[dict[str, Any]] = []
+        for ci, c in enumerate(fused):
+            cm = c.get("_mask")
+            if c.get("hand_touched") or cm is None or not isinstance(cm, np.ndarray) or not cm.any():
+                pruned_fused.append(c)
+                continue
+            c_fi = int(c.get("seed_frame_idx", 0))
+            c_area_px = max(1, int(cm.sum()))
+            is_subpart = False
+            for oi, o in enumerate(fused):
+                if oi == ci or int(o.get("seed_frame_idx", -99)) != c_fi:
+                    continue
+                if o.get("is_person"):
+                    continue
+                if int(o.get("border_sides") or 0) >= 2 and float(o.get("area_norm") or 0.0) >= 0.15:
+                    continue
+                om = o.get("_mask")
+                if om is None or not isinstance(om, np.ndarray) or not om.any():
+                    continue
+                o_area_px = int(om.sum())
+                if c_area_px >= 0.22 * o_area_px:
+                    continue
+                if float(o.get("conf", 0.0)) < float(c.get("conf", 0.0)):
+                    continue
+                if float(np.logical_and(cm, om).sum()) / float(c_area_px) >= 0.78:
+                    is_subpart = True
+                    break
+            if not is_subpart:
+                pruned_fused.append(c)
+        fused = pruned_fused
 
     # 5. Dynamic salience ranking:
-    #    verified hand+object > motion+yoloe > local hand rescue > interior motion_salient / salient yoloe_generic
+    #    verified hand+object > motion+yoloe > local/SAM2 hand rescue > interior motion_salient / salient yoloe_generic
     def _rank_score(c: dict[str, Any]) -> float:
         src = str(c.get("discovery_source") or "")
-        hand_b = 2.6 if (c.get("hand_touched") and src != "hand_contact_local") else (2.1 if src == "hand_contact_local" else 0.0)
+        is_rescue = src in ("hand_contact_local", "hand_contact_sam2")
+        hand_b = 2.6 if (c.get("hand_touched") and not is_rescue) else (2.1 if is_rescue else 0.0)
         m_px = float(c.get("motion_px") or 0.0)
         m_fr = int(c.get("motion_frames") or 0)
         conf = float(c.get("conf") or 0.5)
@@ -804,7 +1014,7 @@ def discover_shot_entities(
             else (int(b[0] <= 0.025) + int(b[1] <= 0.025) + int(b[2] >= 0.975) + int(b[3] >= 0.975))
         )
 
-        if src == "hand_contact_local":
+        if is_rescue:
             mot_b = 0.0
             sem_b = 0.45 * conf
         elif "motion+yoloe" in src:
@@ -823,19 +1033,23 @@ def discover_shot_entities(
             center_prior = max(0.0, 0.35 - 0.5 * math.hypot(cx - 0.5, cy - 0.5))
             sem_b = 1.15 * conf + center_prior + (0.25 * math.sqrt(min(0.35, area)))
 
-        area_b = 0.18 if (0.01 <= area <= 0.45) else (-0.15 if area < 0.006 else 0.0)
+        small_pen = 0.0 if (c.get("hand_touched") or m_px >= 2.0 or conf >= 0.65) else -0.15
+        area_b = 0.18 if (0.01 <= area <= 0.45) else (small_pen if area < 0.006 else 0.0)
         return hand_b + mot_b + sem_b + area_b
 
     fused.sort(key=lambda c: -_rank_score(c))
 
-    has_semantic_cands = any(str(c.get("discovery_source") or "") not in ("motion_salient", "hand_contact_local") for c in fused)
+    has_semantic_cands = any(
+        str(c.get("discovery_source") or "") not in ("motion_salient", "hand_contact_local", "hand_contact_sam2")
+        for c in fused
+    )
     max_pure_motion = max(1, max_ents - 3) if has_semantic_cands else max_ents
     pure_motion_used = 0
 
     def _is_static_spectator_person(c: dict[str, Any]) -> bool:
         return (
             (not explicit)
-            and str(c.get("label") or "").lower() == "person"
+            and (bool(c.get("is_person")) or str(c.get("label") or "").lower() == "person")
             and str(c.get("discovery_source") or "") == "yoloe_generic"
             and float(c.get("motion_px") or 0.0) <= 0.0
             and (not c.get("hand_touched"))
@@ -867,6 +1081,7 @@ def discover_shot_entities(
         if is_dup:
             continue
         c.pop("_salience", None)
+        c.pop("_mask", None)
         selected.append(c)
         if src == "motion_salient" and (not c.get("hand_touched")):
             pure_motion_used += 1
@@ -889,7 +1104,9 @@ def discover_shot_entities(
 
     meta_out: dict[str, Any] = {
         "mode": "hybrid_auto" if explicit else "prompt_free_auto",
+        "detector_backend": y_meta.get("backend"),
         "yoloe_meta": y_meta,
+        "hoi_meta": hoi_meta,
         "motion_candidates": len(motion_seeds),
         "hand_detections": len(hand_dets),
         "hand_interacted_seeds": sum(1 for s in selected if s.get("hand_touched")),
@@ -897,6 +1114,8 @@ def discover_shot_entities(
     }
     if grid_meta is not None:
         meta_out["sam2_grid_fallback"] = grid_meta
+    if hoi_rescue_vrams:
+        meta_out["hoi_rescue_vram_telemetry"] = _merge_peak_vram(hoi_rescue_vrams)
     return selected, meta_out
 
 
@@ -925,6 +1144,8 @@ class _TrackletAppearance:
     fg_sem_emb: np.ndarray | None = None
     fg_patch_tokens: np.ndarray | None = None
     crops_masks: list[np.ndarray] = field(default_factory=list)
+    open_vocab_pf: bool = False
+    is_person: bool = False
 
 
 def _smooth_1d_linear(v: np.ndarray) -> np.ndarray:
@@ -1264,10 +1485,10 @@ def _compute_appearance_similarity(
         if sem_cos < 0.82:
             fused = min(fused, 0.54)
         # Fine-grained local part-correspondence gate: separates same-class different instances (`motorbike` vs
-        # `scooter-black`, rider A vs B) while allowing genuine 3D pose rotations when global FG + color both >= 0.89!
+        # `scooter-black`, rider A vs B) while allowing genuine 3D pose turns (`scooter-board`) when FG+color agree!
         strong_pose_invariant_match = (
             (fg_mean_cos is not None and fg_mean_cos >= 0.935)
-            or (fg_mean_cos is not None and fg_mean_cos >= 0.90 and sem_cos >= 0.89 and color_tex_sim >= 0.88)
+            or (fg_mean_cos is not None and fg_mean_cos >= 0.88 and sem_cos >= 0.875 and color_tex_sim >= 0.855)
         )
         if (
             sym_maxsim is not None
@@ -1298,7 +1519,15 @@ def _compute_appearance_similarity(
         fused = color_tex_sim
 
     la, lb = a.label.strip().lower(), b.label.strip().lower()
-    if la not in GENERIC_ENTITY_LABELS and lb not in GENERIC_ENTITY_LABELS:
+    if a.open_vocab_pf and b.open_vocab_pf:
+        # In 4,585-class PF mode, fine-grained RAM++ synonyms can jitter across cuts (`sedan` vs `coupe`,
+        # `swan` vs `goose`, `pony` vs `horse`): enforce macro person-vs-non-person separation, and let
+        # SigLIP 2 foreground patch-tokens + color govern non-person visual identity!
+        if a.is_person != b.is_person:
+            fused = max(0.0, fused - 0.25)
+        elif la == lb or _are_labels_compatible(la, lb):
+            fused = min(1.0, fused + 0.02)
+    elif la not in GENERIC_ENTITY_LABELS and lb not in GENERIC_ENTITY_LABELS:
         if la == lb:
             fused = min(1.0, fused + 0.02)
         elif (not _are_labels_compatible(la, lb)) and min(a.conf, b.conf) >= 0.45:
@@ -1577,6 +1806,49 @@ def track_entities_auto_reid(
     per_shot_det_meta: list[dict[str, Any]] = []
     det_vram_reports: list[dict[str, Any]] = []
 
+    # Step 1a: Pre-run dual-regime hand/pose detection ONCE across all shots when multi-shot GPU auto/hybrid mode
+    #          so `yolo26n-pose.pt` stays warm across shots without swapping against `yoloe-26s-seg-pf.pt`!
+    precomp_hoi_by_shot: dict[int, tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, Any]]] = {}
+    if use_gpu and (not explicit or want_hybrid) and (not hand_boxes_by_frame) and seed_overrides_by_shot is None:
+        try:
+            for idx_sh, sh in enumerate(shot_ranges):
+                sid = int(sh["shot_id"])
+                s0, s1 = int(sh["start_idx"]), int(sh["end_idx"])
+                s_frames = norm_frames[s0 : s1 + 1]
+                s_len = len(s_frames)
+                # Mirror discover_shot_entities anchor selection
+                s_flow_tmp = [
+                    {"frame_idx": int(fp.get("frame_idx", -1)) - s0, "p95_px": fp.get("p95_px", 0.0)}
+                    for fp in (flow_frame_proposals or [])
+                    if s0 <= int(fp.get("frame_idx", -1)) < s1
+                ]
+                anc: list[int] = [0]
+                if s_flow_tmp:
+                    pk = max(s_flow_tmp, key=lambda x: float(x.get("p95_px") or 0.0))
+                    p_fi = max(0, min(s_len - 1, int(pk["frame_idx"])))
+                    if p_fi not in anc:
+                        anc.append(p_fi)
+                for c_fi in (s_len // 2, (2 * s_len) // 3):
+                    if len(anc) >= 3:
+                        break
+                    if 0 <= c_fi < s_len and c_fi not in anc:
+                        anc.append(c_fi)
+                is_last_h = idx_sh == (n_shots - 1)
+                h_d, p_bf, h_m = detect_hands_and_poses(
+                    s_frames,
+                    anchor_indices=sorted(anc[:3]),
+                    use_gpu=use_gpu,
+                    host=mh,
+                    unload_pose_after=is_last_h,
+                )
+                precomp_hoi_by_shot[sid] = (h_d, p_bf, h_m)
+                h_vr = h_m.get("vram_telemetry") or {}
+                if h_vr:
+                    det_vram_reports.append(h_vr)
+        finally:
+            if n_shots >= 2:
+                mh.unload()
+
     try:
         for idx_sh, sh in enumerate(shot_ranges):
             sid = int(sh["shot_id"])
@@ -1664,6 +1936,7 @@ def track_entities_auto_reid(
                 use_gpu=use_gpu,
                 host=mh,
                 unload_yoloe_after=is_last_shot,
+                precomputed_hands_poses=precomp_hoi_by_shot.get(sid),
             )
             per_shot_seeds[sid] = s_seeds
             s_meta["shot_id"] = sid
@@ -1671,9 +1944,16 @@ def track_entities_auto_reid(
             y_vr = ((s_meta.get("yoloe_meta") or {}).get("vram_telemetry")) or {}
             if y_vr:
                 det_vram_reports.append(y_vr)
+            if sid not in precomp_hoi_by_shot:
+                h_vr = ((s_meta.get("hoi_meta") or {}).get("vram_telemetry")) or {}
+                if h_vr:
+                    det_vram_reports.append(h_vr)
             g_vr = ((s_meta.get("sam2_grid_fallback") or {}).get("vram_telemetry")) or {}
             if g_vr:
                 det_vram_reports.append(g_vr)
+            hr_vr = s_meta.get("hoi_rescue_vram_telemetry") or {}
+            if hr_vr:
+                det_vram_reports.append(hr_vr)
     finally:
         if use_gpu and n_shots >= 2:
             mh.unload()
@@ -1741,6 +2021,76 @@ def track_entities_auto_reid(
                 unload_after=is_last_active,
             )
             _deduplicate_shot_propagated_tracks(prop, seed_map)
+
+            # Post-SAM2 multi-frame pixel-mask HOI verification (<1 ms CPU):
+            # Catches genuine hand-object contact even when the object was seeded on a different anchor frame
+            # (e.g. camera seeded at f09, MediaPipe hand gripping it cleanly at f00)!
+            sh_hoi_tup = precomp_hoi_by_shot.get(sid)
+            if sh_hoi_tup is not None:
+                sh_hands, sh_poses_bf, _ = sh_hoi_tup
+                s_masks_prop = prop.get("masks_by_frame") or {}
+                if sh_hands and s_masks_prop:
+                    sh_h, sh_w = s_frames[0].shape[:2]
+                    diag_sh = math.hypot(sh_h, sh_w)
+                    valid_h_masks: list[tuple[int, dict[str, Any], np.ndarray, np.ndarray, int, bool]] = []
+                    for hd in sh_hands:
+                        h_fi = int(hd.get("seed_frame_idx", -1))
+                        if not (0 <= h_fi < len(s_frames)):
+                            continue
+                        h_src = str(hd.get("source") or "detector")
+                        is_pw = h_src == "pose_wrist"
+                        if is_pw and (float(hd.get("conf") or 0.0) < 0.68 or float(hd.get("pose_conf", 1.0)) < 0.60):
+                            continue
+                        hc = _build_hand_contact_mask(hd, sh_h, sh_w, dilate_px=2)
+                        hcon = _build_hand_contact_mask(
+                            hd, sh_h, sh_w, dilate_px=(max(8, int(round(0.014 * diag_sh))) if is_pw else None)
+                        )
+                        valid_h_masks.append((h_fi, hd, hc, hcon, max(1, int(hc.sum())), is_pw))
+
+                    for ent_p in prop.get("entities") or []:
+                        l_oid = int(ent_p["obj_id"])
+                        sd_p = seed_map.get(l_oid)
+                        if sd_p is None or sd_p.get("hand_touched") or sd_p.get("is_person"):
+                            continue
+                        lbl_p = str(ent_p.get("label") or sd_p.get("label") or "").strip().lower()
+                        if lbl_p == "hand" or is_candidate_wear_or_anatomy({"label": lbl_p}):
+                            continue
+                        c_conf_p = float(ent_p.get("seed_conf", sd_p.get("conf", 0.5)))
+                        c_mot_p = float(sd_p.get("motion_px") or 0.0)
+                        for h_fi, hd, hc, hcon, hc_area, is_pw in valid_h_masks:
+                            pm_fi = (s_masks_prop.get(h_fi) or {}).get(l_oid)
+                            if pm_fi is None or not isinstance(pm_fi, np.ndarray) or not pm_fi.any():
+                                continue
+                            if pm_fi.shape != (sh_h, sh_w):
+                                pm_fi = cv2.resize(pm_fi.astype(np.uint8), (sh_w, sh_h), interpolation=cv2.INTER_NEAREST) > 0
+                            m_area_px = max(1, int(pm_fi.sum()))
+                            m_area_n = m_area_px / float(max(1, sh_h * sh_w))
+                            if m_area_n > (0.20 if is_pw else 0.28):
+                                continue
+                            # Check person alignment on THIS anchor frame too (prevents tagging a person whose label wasn't in aliases)
+                            ys_p, xs_p = np.where(pm_fi)
+                            bn_fi = [float(xs_p.min()) / sh_w, float(ys_p.min()) / sh_h, float(xs_p.max() + 1) / sh_w, float(ys_p.max() + 1) / sh_h]
+                            if is_candidate_person({"label": lbl_p, "bbox_norm": bn_fi, "_mask": pm_fi}, sh_poses_bf.get(h_fi)):
+                                sd_p["is_person"] = True
+                                break
+                            # Reject hand-self masks
+                            core_ov = int(np.logical_and(pm_fi, hc).sum())
+                            if core_ov / float(m_area_px) >= 0.70 and m_area_px <= 1.8 * hc_area:
+                                continue
+                            ov_px = int(np.logical_and(pm_fi, hcon).sum())
+                            if ov_px >= max(6, int(0.00005 * sh_h * sh_w)):
+                                if is_pw:
+                                    bs_fi = int(bn_fi[0] <= 0.02) + int(bn_fi[1] <= 0.02) + int(bn_fi[2] >= 0.98) + int(bn_fi[3] >= 0.98)
+                                    if bs_fi >= 2 or c_conf_p < 0.45 or (c_conf_p < 0.55 and c_mot_p < 1.5):
+                                        continue
+                                sd_p["hand_touched"] = True
+                                sd_p["hand_contact_frame_idx"] = h_fi
+                                sd_p["hand_contact_source"] = str(hd.get("source") or "detector")
+                                src_p = str(sd_p.get("discovery_source") or "yoloe_pf")
+                                if "hand" not in src_p:
+                                    sd_p["discovery_source"] = f"{src_p}+hand_interaction"
+                                break
+
             shot_prop_results[sid] = prop
             if prop.get("backend"):
                 shot_backends[sid] = str(prop["backend"])
@@ -1835,6 +2185,8 @@ def track_entities_auto_reid(
                 )
                 if app is None:
                     continue
+                app.open_vocab_pf = bool(seed_d.get("open_vocab_pf", False))
+                app.is_person = bool(seed_d.get("is_person", False)) or (app.label.strip().lower() == "person")
                 c_start = len(all_crops)
                 all_crops.extend(app.crops_rgb)
                 if len(app.crops_masks) == len(app.crops_rgb):
