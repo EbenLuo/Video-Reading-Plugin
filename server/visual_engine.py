@@ -1605,8 +1605,14 @@ def select_keyframes_by_surprise(
                     prior[idx] += 0.18
                     reason_tag[idx] = "deictic"
             elif atype == "correction":
-                for target_t in (max(0.0, at - 1.5), min(dur, at + 3.0)):
-                    idx = _best_settled_in(max(0.0, target_t - 1.0), min(dur, target_t + 1.0))
+                # Sample before (at-1.5s), during (at+1.0s — captures the mistaken/undone state on screen),
+                # and after (at+3.0s — captures the restored/corrected state) the spoken correction cue.
+                for target_t, half_w in (
+                    (max(0.0, at - 1.5), 1.0),
+                    (min(dur, at + 1.0), 0.75),
+                    (min(dur, at + 3.0), 1.0),
+                ):
+                    idx = _best_settled_in(max(0.0, target_t - half_w), min(dur, target_t + half_w))
                     if idx is not None:
                         prior[idx] += 0.15
                         reason_tag[idx] = "correction"
@@ -1680,7 +1686,8 @@ def select_keyframes_by_surprise(
         oh = dhashes[open_idx]
         min_hdist = np.minimum(min_hdist, np.fromiter((dhash_distance(oh, h) for h in dhashes), dtype=np.int32, count=n))
     dt_nearest = np.minimum(dt_nearest, np.abs(t_arr - t_arr[open_idx]))
-    blocked |= np.abs(t_arr - t_arr[open_idx]) < min_gap
+    blocked |= (np.abs(t_arr - t_arr[open_idx]) < min_gap) & (~is_correction_arr)
+    blocked |= (np.abs(t_arr - t_arr[open_idx]) < 2.0) & is_correction_arr
 
     # Steps 1..max_keyframes-1
     for _ in range(1, max(1, int(max_keyframes))):
@@ -1734,7 +1741,12 @@ def select_keyframes_by_surprise(
             )
         dt_nearest = np.minimum(dt_nearest, np.abs(t_arr - t_arr[best]))
         gap_use = max(min_gap, 10.0) if best_rsn == "transient" else min_gap
-        blocked |= np.abs(t_arr - t_arr[best]) < gap_use
+        # Keep paired spoken `correction` anchors (placed at at-1.5s and at+3.0s) from being
+        # suppressed by long min_gap or a nearby 10s transient popup cooldown.
+        blocked |= (np.abs(t_arr - t_arr[best]) < min_gap) & (~is_correction_arr)
+        blocked |= (np.abs(t_arr - t_arr[best]) < 2.0) & is_correction_arr
+        if gap_use > min_gap:
+            blocked |= (np.abs(t_arr - t_arr[best]) < gap_use) & (~is_correction_arr) & (~is_micro_ui_arr)
 
     selected_indices.sort(key=lambda item: ts[item[0]])
     return [

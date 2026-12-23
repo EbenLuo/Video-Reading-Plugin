@@ -21,7 +21,9 @@
    - **Tier 4**: **离线 `faster-whisper` 自适应语音转写自动兜底（`whisper_model="auto"`）** —— 英文视频自动选用 `base.en`、10 分钟内中文视频选用 `small`、长视频选用 `base` 并结合强化简体中文提示词，即使无外挂字幕也能在本地完成全片高精度词级时间戳转写。
    - 按章节/时间窗口切分为无损段落（`1..N`），确保数小时公开课也能 **100% 完整精读**。
 
-3. **v2.0 屏幕与技术教学视频深度理解引擎（按需 Range 流 + 全帧布局 OCR + SigLIP2 语义搜图 + 结构化区域 Diff + 长视频分层索引）**
+3. **v2.2 双轨主动认知与通用动态视觉引擎（认知演化闭环 + 微 UI 阶跃感知 + 布局 OCR / SigLIP2 + 区域 Diff + 可选 L3 GPU Worker）**
+   - **毫秒级认知演化引擎（`cognitive_loop`）**：纯 CPU 离线自动抽取视频动态演变——① **代码演变 `git-log` 与撤销回滚检测**（追踪变量值时序变化及犹豫撤销）；② **中英双语音画矛盾与静默反例自动报警**（对比口述参数与屏幕 OCR 数值，检测“嘴上安抚但屏幕报错”的静默反例并置顶至 `Attention Hints`）；③ **微 UI 阶跃感知与白板/GUI 时间线**（5 帧 RGB 阶跃检测捕捉静默勾选框与下拉菜单切换，结合模糊 OCR 容错还原 `OFF -> ON` / `JSON -> CSV` 顺序、白板节点绘制先后及同画布被擦除错边）；④ **光标悬停犹豫检测**（区分真点击 `click_hotspot` 与悬停未点 `hover_hesitation`）。
+   - **目标驱动与先猜后看行动闭环**：`prepare_full_video(..., goal="...")` 按学习目标动态加权注意力提示；`read_video_segment(..., prediction="...")` 支持在读片前显式记录预期并与真实音画对照；`verify_video_code` 运行/对拍失败时自动生成精准倒带放大建议；`save_study_note` 新增**证据内容门禁（Evidence Linter）**，自动拦截越界捏造时间戳并提示缺乏音画支撑的技术论断。
    - **按需 1080p HTTP-Range 定点抽帧与原生 MP4 短视频切片直通（零整片 1080p 重下）**：`extract_precision_frames` 采用「本地 1080p → PyAV 原生 HTTP-Range 1080p 定点拉取 → 本地 720p 秒级兜底」三级零整片下载策略（38 分钟视频定点抽 5 帧仅传 `~2 MB`、`0.85s`，无需外部 `ffmpeg`）；`read_video_segment` 新增 `zoom_mode="clip"`，可导出 `1–20s` 原生 H.264 `.mp4` 动态短视频切片供支持原生视频输入的宿主 VLM 直看。
    - **全关键帧 ONNX 提速布局感知 OCR + 本地多语种 SigLIP2 视觉语义搜图**：`search_in_video` 全面升级——① 调优 ONNX CPU 内存池与线程数 + 跨帧静态文本框复用（单帧提速 `2.3×–2.7×`），覆盖全关键帧并保留归一化坐标与 `zoom_region` 推荐，内置 `l/1`、`O/0`、`rn/m` 形近折叠与模糊容错；② 新增 `visual_query` 本地量化 **SigLIP 2 ONNX** 中英文视觉语义搜图（零 PyTorch，帧向量 `.npz` 仅 `~46 KB`，重复查询 `<30ms`），可按视觉概念直搜无文字图表、3D 线框、棋盘格贴图或红色报错弹窗，且在逐字稿与 OCR 零命中时自动离线兜底。
    - **全分辨率 RGB/HSV 结构化区域代码/UI 文本 Diff 与光标点击追踪**：`read_video_segment` 新增 `zoom_mode="diff"`（且 `auto` 模式对 2 帧局部对比自动触发），直接在 720p/1080p 全分辨率 RGB + HSV 上捕捉单字符改动（`- → +`、`k=60 → 10`）与等亮度红绿状态灯/高亮变化，仅对局部变化裁片跑 OCR 输出标准 `unified diff` 与前后放大对照图；并在静态屏幕连拍中追踪光标轨迹与因果点击热点。
@@ -106,11 +108,11 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 | :--- | :--- |
 | `search_videos` | 在 Bilibili、YouTube 或双平台同时搜索教程与公开课视频 |
 | `get_video_overview` | 查看视频详情、B站分P合集目录（`pages`）、章节时间轴与可用字幕轨 |
-| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动词级时间戳 Whisper 转写）+ 自适应预算关键帧、分层时空导航、屏幕世界模型（`S1..SK`）、差异框 `3x3` 故事板与自适应 `Attention Hints`；支持 `l3_mode="auto" \| "on" \| "off"` 智能分流至可选 L3 GPU Worker |
-| `read_video_segment` | 按段落无损读取**音画交织稿**与本段状态/重点审看，支持 PyAV HTTP-Range 1080p `zoom_timestamps`、`zoom_region` 空间放大，以及 `zoom_mode="auto" \| "diff" \| "clip" \| "motion" \| "panorama" \| "frames" \| "l3_track" \| "l3_bundle"` 与 `track_entities` 开放词表跨遮挡追踪 |
+| `prepare_full_video` | 一键拉取全片 `00:00~结尾` 逐字稿（无字幕自动词级时间戳 Whisper 转写）+ 自适应预算关键帧（含微 UI 阶跃感知）、分层时空导航、屏幕世界模型（`S1..SK`）、认知演化摘要（代码 `git-log` / 音画矛盾 / UI 与白板时间线）、差异框 `3x3` 故事板与自适应 `Attention Hints`；支持 `goal` 学习目标加权与 `l3_mode="auto" \| "on" \| "off"` 智能分流至可选 L3 GPU Worker |
+| `read_video_segment` | 按段落无损读取**音画交织稿**与本段状态/重点审看，支持 `prediction` 先猜后看对照、PyAV HTTP-Range 1080p `zoom_timestamps`、`zoom_region` 空间放大、悬停犹豫/点击热点追踪，以及 `zoom_mode="auto" \| "diff" \| "clip" \| "motion" \| "panorama" \| "frames" \| "l3_track" \| "l3_bundle"` 与 `track_entities` 多目标开放词表跨遮挡追踪 |
 | `search_in_video` | 跨模态视频内检索：同时搜索语音逐字稿、全关键帧布局感知离线 OCR（含形近/模糊容错与 `zoom_region` 定位）、本地多语种 **SigLIP2** 视觉语义搜图（`visual_query`）、可选 L3 非语音声学事件检索（`audio_query`）与多模态 RRF 融合（`use_l3`），以及 `event_type` / `state_id` 定向定位 |
-| `verify_video_code` | 在受限本地沙箱（AST + 内核级权限钩子）中校验并运行从视频提取的 `python` / `sql` / `javascript` 代码，与画面输出做精确或数值容差对拍，诚实处理缺失外部 SDK（支持 `mock_setup` 离线草案） |
-| `save_study_note` | 将复盘整合后的结构化学习笔记归档至 `Knowledge Vault`，并自动运行时间戳/结构确定性规范门禁与代码验证提示 |
+| `verify_video_code` | 在受限本地沙箱（AST + 内核级权限钩子）中校验并运行从视频提取的 `python` / `sql` / `javascript` 代码，与画面输出做精确或数值容差对拍，失败时自动生成倒带放大核验指令，诚实处理缺失外部 SDK（支持 `mock_setup` 离线草案） |
+| `save_study_note` | 将复盘整合后的结构化学习笔记归档至 `Knowledge Vault`，并自动运行时间戳/结构确定性规范门禁与**证据内容门禁（Evidence Linter）** |
 | `query_study_vault` | 检索或读取历史视频学习笔记，支持中文 2-gram 模糊搜索与跨视频对比复盘 |
 
 ---

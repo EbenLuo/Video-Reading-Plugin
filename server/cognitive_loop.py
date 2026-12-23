@@ -475,6 +475,13 @@ def build_ui_and_whiteboard_timeline(ocr_items: list[dict[str, Any]]) -> dict[st
             # Ignore code assignment edits (already captured in code_evolution)
             if _ASSIGN_RE.search(orig):
                 continue
+            # Ignore OCR spelling/punctuation jitter when a high-similarity replacement token exists in `cur_toks`
+            norm_nt_compact = re.sub(r"\s+", "", nt)
+            if len(norm_nt_compact) >= 6 and any(
+                difflib.SequenceMatcher(None, norm_nt_compact, re.sub(r"\s+", "", cur_s)).ratio() >= 0.65
+                for cur_s in cur_toks
+            ):
+                continue
             t_app = first_seen[nt][0] if nt in first_seen else t_prev
             # Also confirm it doesn't just flicker back on the very next frame
             reappears_next = (fi + 1 < len(frame_token_sets)) and (nt in frame_token_sets[fi + 1][1])

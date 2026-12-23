@@ -59,10 +59,10 @@ def test_av_contradictions_bilingual_and_silent_counterexample() -> None:
 
 def test_ui_timeline_state_flips_and_same_canvas_erasure() -> None:
     ocr_items = [
-        {"timestamp": 2.0, "text": "Settings | Enable Cache: OFF | Include Logs: OFF | Format: JSON"},
-        {"timestamp": 7.0, "text": "Settings | Enable Cache: ON | Include Logs: OFF | Format: JSON | TEMP_WARN"},
-        {"timestamp": 12.0, "text": "Settings | Enable Cache: ON | Include Logs: ON | Format: JSON"},
-        {"timestamp": 17.0, "text": "Settings | Enable Cache: ON | Include Logs: ON | Format: CSV"},
+        {"timestamp": 2.0, "text": "Settings | Enable Cache: OFF | Include Logs: OFF | Format: JSON | IarsiurrmerWhiteboard"},
+        {"timestamp": 7.0, "text": "Settings | Enable Cache: ON | Include Logs: OFF | Format: JSON | TransformerWhiteboard | TEMP_WARN"},
+        {"timestamp": 12.0, "text": "Settings | Enable Cache: ON | Include Logs: ON | Format: JSON | TransformerWhiteboard"},
+        {"timestamp": 17.0, "text": "Settings | Enable Cache: ON | Include Logs: ON | Format: CSV | TransformerWhiteboard"},
         # Full scene cut to completely unrelated Python file -> must NOT trigger false erasures!
         {"timestamp": 24.0, "text": "def train_model(): | import torch | return loss"},
     ]
@@ -75,6 +75,7 @@ def test_ui_timeline_state_flips_and_same_canvas_erasure() -> None:
     ], f"Bad UI flip order: {flips}"
     erased_toks = [e["token"] for e in tl["erased_elements"]]
     assert "TEMP_WARN" in erased_toks, f"Missed same-canvas erased element: {tl['erased_elements']}"
+    assert "IarsiurrmerWhiteboard" not in erased_toks, f"OCR spelling jitter falsely flagged as erasure: {tl['erased_elements']}"
     assert "Settings" not in erased_toks, f"Full scene cut falsely flagged as erasure: {tl['erased_elements']}"
 
 
