@@ -178,6 +178,7 @@ def export_clip_bundle(
     audio_events: list[dict[str, Any]] | None = None,
     semantic_hits: list[dict[str, Any]] | None = None,
     entities: list[dict[str, Any]] | None = None,
+    entities_meta: dict[str, Any] | None = None,
     tracks_summary: dict[str, Any] | None = None,
     transcript_excerpt: list[dict[str, Any]] | None = None,
     max_height: int = 720,
@@ -286,6 +287,7 @@ def export_clip_bundle(
         "audio_events": audio_events or [],
         "semantic_hits": semantic_hits or [],
         "entities": entities or [],
+        "entities_meta": entities_meta or {},
         "tracks_summary": tracks_summary or {},
         "transcript_excerpt": transcript_excerpt or [],
     }

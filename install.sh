@@ -64,13 +64,18 @@ if [[ "${ENABLE_L3}" -eq 1 || -n "${L3_PYTHON}" ]]; then
   fi
 
   if [[ -n "${RESOLVED_L3}" ]]; then
-    if [[ "${ENABLE_L3}" -eq 1 && "${SKIP_L3_PIP}" -eq 0 && ! -f "$(dirname "$(dirname "${RESOLVED_L3}")")/pyvenv.cfg" ]]; then
-      VENV_DIR="${TARGET_DIR}/.venv-l3"
-      if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-        "${RESOLVED_L3}" -m venv "${VENV_DIR}"
+    if [[ "${ENABLE_L3}" -eq 1 && "${SKIP_L3_PIP}" -eq 0 ]]; then
+      if [[ ! -f "$(dirname "$(dirname "${RESOLVED_L3}")")/pyvenv.cfg" ]]; then
+        VENV_DIR="${TARGET_DIR}/.venv-l3"
+        if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+          "${RESOLVED_L3}" -m venv "${VENV_DIR}"
+        fi
+        RESOLVED_L3="${VENV_DIR}/bin/python"
       fi
-      RESOLVED_L3="${VENV_DIR}/bin/python"
-      "${RESOLVED_L3}" -m pip install -r "${SOURCE_ROOT}/requirements-l3.txt"
+      if ! "${RESOLVED_L3}" -c "import torch, av, transformers, mediapipe, ultralytics" >/dev/null 2>&1; then
+        "${RESOLVED_L3}" -m pip install -r "${SOURCE_ROOT}/requirements-l3.txt"
+      fi
+      PYTHONPATH="${TARGET_DIR}/server" "${RESOLVED_L3}" -m l3.weights_fetch || true
     fi
     mkdir -p "${DATA_DIR}"
     "${PYTHON_BIN}" -c "import json,sys; open(sys.argv[1],'w',encoding='utf-8').write(json.dumps({'enabled':True,'python_exe':sys.argv[2],'note':'Plan-1 decoupled L3 GPU worker'},indent=2))" "${DATA_DIR}/l3_config.json" "${RESOLVED_L3}"

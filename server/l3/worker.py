@@ -102,6 +102,14 @@ def _cmd_health(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
     except Exception:
         pass
 
+    mp_ok = False
+    try:
+        import mediapipe  # noqa: F401
+
+        mp_ok = True
+    except Exception:
+        pass
+
     snap = host.snapshot_memory()
     hf_hub = paths.hf_cache / "hub"
     cached_models = {
@@ -110,6 +118,10 @@ def _cmd_health(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
         "sam2_1_tiny": any(hf_hub.glob("models--facebook--sam2.1-hiera-tiny*")) if hf_hub.exists() else False,
         "cotracker3_online": any(hf_hub.glob("models--facebook--cotracker3*")) if hf_hub.exists() else False,
         "yoloe_11s_seg": (paths.weights_dir / "yoloe-11s-seg.pt").exists(),
+        "yoloe_26s_seg_pf": (paths.weights_dir / "yoloe-26s-seg-pf.pt").exists(),
+        "yolo26n_pose": (paths.weights_dir / "yolo26n-pose.pt").exists(),
+        "hand_landmarker_task": (paths.weights_dir / "hand_landmarker.task").exists(),
+        "mediapipe": mp_ok,
         "raft_small": any((paths.torch_cache / "hub" / "checkpoints").glob("raft_small*.pth"))
         if (paths.torch_cache / "hub" / "checkpoints").exists()
         else False,
@@ -426,6 +438,12 @@ def _run_stdio_loop(idle_timeout: float) -> int:
             if should_stop:
                 return 0
     finally:
+        try:
+            from l3.hoi_detector import close_mediapipe_landmarkers
+
+            close_mediapipe_landmarkers()
+        except Exception:
+            pass
         try:
             host.unload(drop_cpu_cache=True)
         except Exception:

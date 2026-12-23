@@ -51,13 +51,8 @@ function Resolve-PluginPython {
 function Test-IsVenvOrL3Ready {
     param([string]$PyPath)
     if (-not (Test-Path $PyPath)) { return $false }
-    $scriptsDir = Split-Path -Parent $PyPath
-    $envRoot = Split-Path -Parent $scriptsDir
-    if (Test-Path (Join-Path $envRoot "pyvenv.cfg")) {
-        return $true
-    }
     try {
-        & $PyPath -c "import torch, av, transformers" 2>$null
+        & $PyPath -c "import torch, av, transformers, mediapipe, ultralytics" 2>$null
         if ($LASTEXITCODE -eq 0) { return $true }
     } catch {}
     return $false
@@ -161,24 +156,36 @@ if ($EnableL3 -or $L3Python) {
             } else {
                 $venvDir = Join-Path $TargetDir ".venv-l3"
                 $venvPy = Join-Path $venvDir "Scripts\python.exe"
-                if (-not (Test-Path $venvPy)) {
-                    Write-Host "    Creating isolated Python 3.12 venv at $venvDir..." -ForegroundColor Yellow
-                    & $ResolvedL3 -m venv $venvDir
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Failed to create L3 virtual environment at $venvDir (exit code $LASTEXITCODE)."
+                $scriptsDir = Split-Path -Parent $ResolvedL3
+                $existingEnvRoot = Split-Path -Parent $scriptsDir
+                if (Test-Path (Join-Path $existingEnvRoot "pyvenv.cfg")) {
+                    Write-Host "    Upgrading existing L3 virtual environment ($ResolvedL3) with requirements-l3.txt..." -ForegroundColor Yellow
+                } else {
+                    if (-not (Test-Path $venvPy)) {
+                        Write-Host "    Creating isolated Python 3.12 venv at $venvDir..." -ForegroundColor Yellow
+                        & $ResolvedL3 -m venv $venvDir
+                        if ($LASTEXITCODE -ne 0) {
+                            throw "Failed to create L3 virtual environment at $venvDir (exit code $LASTEXITCODE)."
+                        }
                     }
-                }
-                $ResolvedL3 = $venvPy
-                Write-Host "    Installing PyTorch cu130 + L3 dependencies into $venvDir..." -ForegroundColor Yellow
-                & $ResolvedL3 -m pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 torchvision==0.29.1+cu130
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Failed to install PyTorch CUDA 13.0 into $venvDir (exit code $LASTEXITCODE)."
+                    $ResolvedL3 = $venvPy
+                    Write-Host "    Installing PyTorch cu130 into $venvDir..." -ForegroundColor Yellow
+                    & $ResolvedL3 -m pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 torchvision==0.29.1+cu130
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Failed to install PyTorch CUDA 13.0 into $venvDir (exit code $LASTEXITCODE)."
+                    }
                 }
                 & $ResolvedL3 -m pip install -r (Join-Path $SourceRoot "requirements-l3.txt")
                 if ($LASTEXITCODE -ne 0) {
-                    throw "Failed to install requirements-l3.txt into $venvDir (exit code $LASTEXITCODE)."
+                    throw "Failed to install requirements-l3.txt into $ResolvedL3 (exit code $LASTEXITCODE)."
                 }
             }
+        }
+        if ($EnableL3 -and (-not $SkipL3Pip) -and $shouldRegister) {
+            Write-Host "    Ensuring v2.4 open-world & HOI weights (~55.7 MB, optional offline-safe)..." -ForegroundColor Yellow
+            $env:PYTHONPATH = Join-Path $TargetDir "server"
+            & $ResolvedL3 -m l3.weights_fetch
+            Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue
         }
 
         if ($shouldRegister) {

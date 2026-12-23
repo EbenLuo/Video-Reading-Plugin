@@ -701,6 +701,18 @@ def track_points_cotracker3(
     q_px: list[tuple[int, float, float]] | None = None
     all_q_px: list[tuple[int, float, float]] | None = None
     n_user_pts: int | None = None
+    bg_shot_ids: list[int] = []
+    # Partition timeline into shots via `cut_timestamps` (shared by per-shot support anchoring & cam_shift masking)
+    ct_cuts_pre = [float(c) for c in (cut_timestamps or []) if math.isfinite(float(c))]
+    frame_shot_id = [0] * t_len
+    if ct_cuts_pre:
+        cur_s = 0
+        for ti in range(t_len - 1):
+            t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
+            if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in ct_cuts_pre):
+                cur_s += 1
+            frame_shot_id[ti + 1] = cur_s
+
     if query_points_norm:
         q_px = [
             (
@@ -710,26 +722,15 @@ def track_points_cotracker3(
             )
             for fi, xn, yn in query_points_norm
         ]
-        # Partition timeline into shots via `cut_timestamps` so multi-shot queries anchor a fresh
-        # background support grid per shot (prevents Shot 0 hard cuts from destroying Shot 1+ camera compensation!)
-        ct_cuts_pre = [float(c) for c in (cut_timestamps or []) if math.isfinite(float(c))]
-        frame_shot_id = [0] * t_len
-        if ct_cuts_pre:
-            cur_s = 0
-            for ti in range(t_len - 1):
-                t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
-                if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in ct_cuts_pre):
-                    cur_s += 1
-                frame_shot_id[ti + 1] = cur_s
-
+        # Anchor a fresh background support grid in EVERY shot containing user queries (no [:3] cap!)
         earliest_fi_by_shot: dict[int, int] = {}
         for fi, _, _ in q_px:
             sid_q = frame_shot_id[fi]
             if sid_q not in earliest_fi_by_shot or fi < earliest_fi_by_shot[sid_q]:
                 earliest_fi_by_shot[sid_q] = fi
 
-        shot_anchors = [earliest_fi_by_shot[s] for s in sorted(earliest_fi_by_shot.keys())[:3]]
-        grid_side = 6 if len(shot_anchors) == 1 else 4
+        shot_anchors = [earliest_fi_by_shot[s] for s in sorted(earliest_fi_by_shot.keys())]
+        grid_side = 6 if len(shot_anchors) == 1 else (4 if len(shot_anchors) <= 3 else 3)
         bg_ys = np.linspace(nh * 0.08, nh * 0.92, grid_side)
         bg_xs = np.linspace(nw * 0.08, nw * 0.92, grid_side)
         min_sep = max(16.0, 0.06 * min(nw, nh))
@@ -742,7 +743,9 @@ def track_points_cotracker3(
                 pt for pt in bg_all
                 if all(math.hypot(pt[1] - qx, pt[2] - qy) >= min_sep for _, qx, qy in shot_q_px)
             ]
-            bg_support.extend(bg_far if len(bg_far) >= 6 else bg_all)
+            chosen_bg = bg_far if len(bg_far) >= min(6, len(bg_all)) else bg_all
+            bg_support.extend(chosen_bg)
+            bg_shot_ids.extend([sid_a] * len(chosen_bg))
         n_user_pts = len(q_px)
         all_q_px = q_px + bg_support
 
@@ -879,11 +882,18 @@ def track_points_cotracker3(
                 full_step_vis[ti, :] = False
     dts = np.maximum(0.01, np.diff(np.asarray(timestamps, dtype=np.float32)))  # (T-1,)
 
-    # Estimate per-step background camera shift strictly from background support tracks
-    # when custom foreground queries were supplied (prevents cancelling foreground entity motion!).
+    # Estimate per-step background camera shift strictly from IN-SHOT background support tracks
+    # (prevents Shot 0/1 background tracks from contaminating Shot 1/2/3+ camera compensation!)
     if n_user_pts is not None and tracks_xy.shape[1] > n_user_pts:
         bg_vecs = full_step_vecs[:, n_user_pts:, :]
-        bg_vis = full_step_vis[:, n_user_pts:]
+        bg_vis = full_step_vis[:, n_user_pts:].copy()
+        if len(bg_shot_ids) == bg_vis.shape[1]:
+            bg_sid_arr = np.asarray(bg_shot_ids, dtype=np.int32)
+            for ti in range(t_len - 1):
+                if frame_shot_id[ti] == frame_shot_id[ti + 1]:
+                    bg_vis[ti, bg_sid_arr != frame_shot_id[ti]] = False
+                else:
+                    bg_vis[ti, :] = False
     else:
         bg_vecs = full_step_vecs
         bg_vis = full_step_vis

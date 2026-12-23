@@ -610,7 +610,7 @@ def encode_siglip2_crops_with_masks(
         proc = bundle["processor"]
         dtype = bundle["dtype"]
         vis_model = getattr(model, "vision_model", None)
-        inputs = vis_out = feats = None
+        inputs = inputs_dev = vis_out = feats = None
         try:
             with torch.inference_mode():
                 for i in range(0, len(pil_imgs), bs):
@@ -666,10 +666,10 @@ def encode_siglip2_crops_with_masks(
                         del feats
                         feats = None
                     del inputs, inputs_dev
-                    inputs = None
+                    inputs = inputs_dev = None
             report.extra.update({"num_crops": len(pil_imgs), "max_num_patches": int(max_num_patches), "patch_tokens": True})
         finally:
-            del inputs, vis_out, feats, vis_model, model, proc, bundle
+            del inputs, inputs_dev, vis_out, feats, vis_model, model, proc, bundle
 
     pooled_embs = np.concatenate(pooled_chunks, axis=0) if pooled_chunks else np.zeros((0, 768), dtype=np.float32)
     fg_mean_embs = np.stack(fg_mean_list, axis=0) if fg_mean_list else np.zeros((0, 768), dtype=np.float32)

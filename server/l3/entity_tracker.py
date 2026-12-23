@@ -174,7 +174,9 @@ def _load_yoloe_pf_model(weights_path: Path) -> Any:
             os.chdir(old_cwd)
 
 
-# Generic RAM++ full-scene / terrain / weather / abstract-verb tags that are NEVER trackable foreground objects
+# Universal RAM++ background-scene / terrain / weather / abstract-verb tags that are NEVER trackable foreground objects.
+# Deliberately excludes ambiguous nouns (`bank`, `water`, `house`, `tree`, `door`, `station`, `plant`, `frame`, `picture`,
+# `sign`, `poster`, `banner`, `light`, `rock`, `stone`, `track`, `ski`, `skate`, `surf`, `blind`) to avoid deleting real objects.
 _PF_SCENE_AND_VERB_STOPWORDS = {
     "sky",
     "cloud",
@@ -186,7 +188,6 @@ _PF_SCENE_AND_VERB_STOPWORDS = {
     "mist",
     "rain",
     "snow",
-    "water",
     "sea",
     "ocean",
     "river",
@@ -195,9 +196,6 @@ _PF_SCENE_AND_VERB_STOPWORDS = {
     "pool",
     "wave",
     "waves",
-    "rapid",
-    "ice floe",
-    "caribbean",
     "beach",
     "sand",
     "desert",
@@ -219,14 +217,11 @@ _PF_SCENE_AND_VERB_STOPWORDS = {
     "sidewalk",
     "path",
     "trail",
-    "track",
     "runway",
-    "airport runway",
     "airport",
     "parking lot",
     "courtyard",
     "plaza",
-    "square",
     "park",
     "garden",
     "forest",
@@ -239,31 +234,23 @@ _PF_SCENE_AND_VERB_STOPWORDS = {
     "mountain",
     "hill",
     "cliff",
-    "rock",
-    "rocky",
     "boulder",
-    "stone",
     "wall",
     "floor",
     "ceiling",
     "roof",
     "building",
-    "house",
     "structure",
     "bridge",
     "fence",
     "railing",
     "gate",
-    "door",
     "window",
-    "window display",
     "room",
     "hallway",
     "studio",
-    "television studio",
     "stage",
     "concert",
-    "rock concert",
     "supermarket",
     "store",
     "shop",
@@ -272,27 +259,14 @@ _PF_SCENE_AND_VERB_STOPWORDS = {
     "stadium",
     "arena",
     "neighborhood",
-    "residential neighborhood",
     "city",
     "town",
     "village",
-    "tree",
-    "birch tree",
-    "pine tree",
-    "palm tree",
-    "redwood",
     "bush",
     "shrub",
-    "plant",
-    "leaf",
-    "leaves",
     "foliage",
-    "branch",
-    "trunk",
-    "shadow",
-    "reflection",
-    "light",
     "sunlight",
+    "reflection",
     "background",
     "blur",
     "wide",
@@ -333,83 +307,34 @@ _PF_SCENE_AND_VERB_STOPWORDS = {
     "stretch",
     "aim",
     "shoot",
-    "skate",
-    "surf",
-    "ski",
     "climb",
     "dive",
     "dance",
     "spin",
     "twirl",
-    "reveal",
-    "air line",
-    "billboard",
-    "sign",
-    "signboard",
-    "banner",
-    "poster",
-    "bunker",
-    "igloo",
-    "cabana",
-    "chicken coop",
-    "loading dock",
-    "frame",
-    "picture",
-    "comet",
-    "ruffle",
-    "seawall",
-    "grove",
-    "fern",
-    "moss",
-    "weed",
-    "weeds",
-    "stump",
-    "duet",
-    "hill station",
-    "rodeo arena",
-    "office cubicle",
-    "cubicle",
-    "extrude",
-    "dry",
-    "lush",
-    "magic",
-    "plot",
-    "siding",
-    "blind",
-    "teal",
-    "obstacle course",
-    "art vector illustration",
+    "laugh",
+    "smile",
 }
 
-# English head nouns (final word of multi-word RAM++ scene phrases like "desert road", "mountain landscape",
-# "asphalt road", "rodeo arena", "hill station", "office cubicle", "pine grove") that represent background
-# environments/terrain/flora rather than trackable foreground objects.
+# Unambiguous English environment/terrain/architecture head nouns (final token of multi-word scene phrases
+# like "desert road", "mountain landscape", "city street", "pine forest") — excludes ambiguous object head nouns!
 _PF_SCENE_HEAD_NOUNS = {
     "sky",
     "cloud",
     "clouds",
     "fog",
     "mist",
-    "event",
-    "illustration",
-    "course",
-    "water",
     "sea",
     "ocean",
     "river",
     "lake",
     "pond",
-    "pool",
-    "wave",
-    "waves",
     "beach",
     "coast",
     "shore",
-    "seawall",
     "sand",
     "desert",
     "ground",
-    "earth",
     "dirt",
     "mud",
     "soil",
@@ -428,14 +353,11 @@ _PF_SCENE_HEAD_NOUNS = {
     "boulevard",
     "lane",
     "alley",
-    "path",
     "trail",
     "runway",
     "airport",
-    "lot",
     "courtyard",
     "plaza",
-    "square",
     "park",
     "garden",
     "yard",
@@ -448,12 +370,7 @@ _PF_SCENE_HEAD_NOUNS = {
     "ranch",
     "plantation",
     "vineyard",
-    "paddock",
-    "corral",
     "embankment",
-    "hedge",
-    "hedgerow",
-    "bank",
     "riverbank",
     "canal",
     "stream",
@@ -493,60 +410,33 @@ _PF_SCENE_HEAD_NOUNS = {
     "valley",
     "canyon",
     "ridge",
-    "rock",
-    "boulder",
-    "stone",
     "wall",
     "floor",
     "ceiling",
     "roof",
     "building",
-    "house",
-    "structure",
     "bridge",
-    "pier",
-    "dock",
     "fence",
     "railing",
-    "gate",
-    "door",
-    "window",
     "room",
-    "hall",
     "hallway",
-    "atrium",
     "lobby",
     "aisle",
     "corridor",
     "warehouse",
-    "mall",
     "foyer",
-    "gallery",
     "interior",
     "exterior",
     "facade",
     "studio",
-    "stage",
-    "cubicle",
     "arena",
     "stadium",
     "court",
-    "station",
     "neighborhood",
     "city",
     "town",
     "village",
-    "tree",
-    "trees",
-    "bush",
-    "shrub",
-    "plant",
-    "fern",
     "foliage",
-    "leaf",
-    "leaves",
-    "shadow",
-    "reflection",
     "background",
 }
 
@@ -607,6 +497,7 @@ def detect_entities_yoloe_pf(
     vram_report: dict[str, Any] = {}
     backend_tag = pf_weights.stem.replace("-", "_")
 
+    pf_err: str | None = None
     try:
         import torch
 
@@ -629,7 +520,10 @@ def detect_entities_yoloe_pf(
                     rgb = norm_frames[fi]
                     h, w = rgb.shape[:2]
                     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                    preds = model.predict(bgr, device=dev_str, conf=float(conf_thresh), imgsz=640, verbose=False)
+                    # `retina_masks=True` un-letterboxes segmentation masks directly to exact `(h, w)` pixel coordinates!
+                    preds = model.predict(
+                        bgr, device=dev_str, conf=float(conf_thresh), imgsz=640, retina_masks=True, verbose=False
+                    )
                     if not preds:
                         continue
                     r0 = preds[0]
@@ -649,16 +543,15 @@ def detect_entities_yoloe_pf(
                     for bi in range(len(xyxy_all)):
                         cid = int(clss[bi])
                         lbl = str(names.get(cid, f"obj_{cid}")).strip()
-                        lbl_low = lbl.lower()
                         cf = float(confs[bi])
                         if _is_pf_scene_or_verb_label(lbl):
                             continue
 
                         x0, y0, x1, y1 = [float(v) for v in xyxy_all[bi]]
-                        x0 = max(0.0, min(float(w - 1), x0))
-                        y0 = max(0.0, min(float(h - 1), y0))
-                        x1 = max(x0 + 2.0, min(float(w), x1))
-                        y1 = max(y0 + 2.0, min(float(h), y1))
+                        x0 = max(0.0, min(float(max(0, w - 2)), x0))
+                        y0 = max(0.0, min(float(max(0, h - 2)), y0))
+                        x1 = min(float(w), max(x0 + 2.0, x1))
+                        y1 = min(float(h), max(y0 + 2.0, y1))
                         bn = [round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)]
                         box_area = ((x1 - x0) * (y1 - y0)) / max(1.0, float(w * h))
 
@@ -670,19 +563,26 @@ def detect_entities_yoloe_pf(
                         pm_bool: np.ndarray | None = None
                         mask_area = box_area
                         if masks_np is not None and bi < len(masks_np):
-                            pm_bool = cv2.resize(masks_np[bi], (w, h), interpolation=cv2.INTER_NEAREST) > 0.5
-                            if pm_bool.any():
-                                mask_area = float(pm_bool.mean())
-                                if mask_area < 0.00025:
-                                    continue
+                            raw_m = masks_np[bi]
+                            if raw_m.shape != (h, w):
+                                pm_bool = cv2.resize(raw_m, (w, h), interpolation=cv2.INTER_NEAREST) > 0.5
+                            else:
+                                pm_bool = raw_m > 0.5
+                            if not pm_bool.any():
+                                continue
+                            mask_area = float(pm_bool.mean())
+                            if mask_area < 0.00025:
+                                continue
 
-                        # Reject RAM++ full-frame scene / background slabs geometrically using exact pixel mask area
-                        # (preserves close-up foreground animals/objects like a koala hugging a branch where box > 0.58
-                        # but actual foreground pixel mask is 0.35-0.57 and touches <= 2 borders!)
+                        # Reject full-frame background slabs geometrically using exact pixel mask area & border span
+                        # (preserves close-up foreground subjects like koala whose box > 0.58 while b_sides <= 2)
+                        bw_n = bn[2] - bn[0]
+                        bh_n = bn[3] - bn[1]
                         if (
                             mask_area >= 0.62
                             or (b_sides == 4 and mask_area >= 0.35)
                             or (b_sides >= 3 and mask_area >= 0.45)
+                            or (b_sides >= 3 and (bw_n >= 0.92 or bh_n >= 0.92) and box_area >= 0.50)
                             or (pm_bool is None and box_area >= 0.72)
                         ):
                             continue
@@ -706,11 +606,25 @@ def detect_entities_yoloe_pf(
                 del preds, r0, boxes, masks_obj, model
         vram_report = rep.to_dict()
     except Exception as exc:
-        logger.warning("YOLOE prompt-free detection failed (%s); falling back", exc)
+        pf_err = str(exc)
+        logger.warning("YOLOE prompt-free detection failed (%s); falling back", pf_err)
+
+    if pf_err is not None:
+        # Flush AFTER exiting `except:` so `exc.__traceback__` frames holding GPU tensors are already released!
+        import gc
+
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
         return [], {
             "backend": "yoloe_pf_failed",
             "detections": 0,
-            "error": str(exc),
+            "error": pf_err,
             "elapsed_sec": round(time.perf_counter() - t0, 3),
             "vram_telemetry": {},
         }
@@ -792,6 +706,7 @@ def detect_entities_yoloe(
     host: ModelHost | None = None,
     unload_after: bool = True,
     reserve_hands: bool = False,
+    return_masks: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Runs open-vocabulary YOLOE detection on anchor frames and returns deduplicated seed boxes."""
     t0 = time.perf_counter()
@@ -831,7 +746,7 @@ def detect_entities_yoloe(
             unload_after=unload_after,
             cleanup=_cleanup_ultralytics_model,
         ) as (model, rep):
-            pe = preds = r0 = boxes = None
+            pe = preds = r0 = boxes = masks_obj = None
             try:
                 # Scope process-global os.chdir strictly to MobileCLIP text-embedding lookup
                 with _CWD_LOCK:
@@ -846,9 +761,11 @@ def detect_entities_yoloe(
                 for fi in anchor_idxs:
                     rgb = norm_frames[fi]
                     h, w = rgb.shape[:2]
-                    # Ultralytics expects BGR numpy arrays
+                    # Ultralytics expects BGR numpy arrays; use retina_masks when pixel masks are requested
                     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                    preds = model.predict(bgr, device=dev_str, conf=float(conf_thresh), verbose=False)
+                    preds = model.predict(
+                        bgr, device=dev_str, conf=float(conf_thresh), retina_masks=bool(return_masks), verbose=False
+                    )
                     if not preds:
                         continue
                     r0 = preds[0]
@@ -860,34 +777,45 @@ def detect_entities_yoloe(
                     xyxy_all = boxes.xyxy.detach().float().cpu().numpy()
                     confs = boxes.conf.detach().float().cpu().numpy()
                     clss = boxes.cls.detach().int().cpu().numpy()
-                    del preds, r0, boxes
-                    preds = r0 = boxes = None
+                    masks_obj = getattr(r0, "masks", None) if return_masks else None
+                    masks_np = (
+                        masks_obj.data.detach().float().cpu().numpy()
+                        if (masks_obj is not None and masks_obj.data is not None)
+                        else None
+                    )
+                    del preds, r0, boxes, masks_obj
+                    preds = r0 = boxes = masks_obj = None
                     for bi in range(len(xyxy_all)):
                         x0, y0, x1, y1 = [float(v) for v in xyxy_all[bi]]
-                        x0 = max(0.0, min(float(w - 1), x0))
-                        y0 = max(0.0, min(float(h - 1), y0))
-                        x1 = max(x0 + 2.0, min(float(w), x1))
-                        y1 = max(y0 + 2.0, min(float(h), y1))
+                        x0 = max(0.0, min(float(max(0, w - 2)), x0))
+                        y0 = max(0.0, min(float(max(0, h - 2)), y0))
+                        x1 = min(float(w), max(x0 + 2.0, x1))
+                        y1 = min(float(h), max(y0 + 2.0, y1))
                         area_norm = ((x1 - x0) * (y1 - y0)) / max(1.0, float(w * h))
                         if area_norm < 0.002:
                             continue
                         cid = int(clss[bi])
                         lbl = prompt_list[cid] if 0 <= cid < len(prompt_list) else f"obj_{cid}"
-                        raw_dets.append(
-                            {
-                                "seed_frame_idx": int(fi),
-                                "label": lbl,
-                                "conf": round(float(confs[bi]), 4),
-                                "bbox_px": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
-                                "bbox_norm": [
-                                    round(x0 / w, 4),
-                                    round(y0 / h, 4),
-                                    round(x1 / w, 4),
-                                    round(y1 / h, 4),
-                                ],
-                                "area_norm": round(area_norm, 4),
-                            }
-                        )
+                        det_row: dict[str, Any] = {
+                            "seed_frame_idx": int(fi),
+                            "label": lbl,
+                            "conf": round(float(confs[bi]), 4),
+                            "bbox_px": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+                            "bbox_norm": [
+                                round(x0 / w, 4),
+                                round(y0 / h, 4),
+                                round(x1 / w, 4),
+                                round(y1 / h, 4),
+                            ],
+                            "area_norm": round(area_norm, 4),
+                        }
+                        if return_masks and masks_np is not None and bi < len(masks_np):
+                            rm = masks_np[bi]
+                            pm = (cv2.resize(rm, (w, h), interpolation=cv2.INTER_NEAREST) > 0.5) if rm.shape != (h, w) else (rm > 0.5)
+                            if pm.any():
+                                det_row["_mask"] = pm
+                                det_row["area_norm"] = round(float(pm.mean()), 4)
+                        raw_dets.append(det_row)
                 rep.extra.update({"prompts": prompt_list, "anchors": anchor_idxs, "raw_detections": len(raw_dets)})
             finally:
                 # Release GPU prompt embeddings and mask tensors BEFORE ModelHost.stage exits
@@ -897,7 +825,7 @@ def detect_entities_yoloe(
                         inner.pe = None
                     except Exception:
                         pass
-                del pe, preds, r0, boxes, model
+                del pe, preds, r0, boxes, masks_obj, model
         vram_report = rep.to_dict()
     except Exception as exc:
         logger.warning("YOLOE open-vocab detection unavailable (%s); returning empty seeds", exc)
@@ -1190,9 +1118,9 @@ def discover_sam2_grid_seeds(
                         del p_enc, out
                         p_enc = out = None
                 rep.extra.update({"grid_points": len(pts), "raw_masks": len(raw_cands)})
-                vram_rep = rep.to_dict()
             finally:
                 del enc_in, pv, img_embs, p_enc, out, model, proc, bundle
+        vram_rep = rep.to_dict()
     except Exception as exc:
         logger.warning("SAM 2.1 grid zero-seed fallback skipped (%s)", exc)
         return [], {"backend": "failed", "error": str(exc)}
@@ -1544,7 +1472,7 @@ def propagate_entities_sam2(
                                     obj_ids=batch_oids,
                                     input_boxes=batch_boxes,
                                 )
-                                _ = model(inference_session=session, frame_idx=fi)
+                                model(inference_session=session, frame_idx=fi)
 
                             # Forward propagation from earliest seed frame + reverse propagation from latest seed frame
                             # so late-seeded objects (e.g. frame n//3 when obj #1 was at frame 0) also get full history!

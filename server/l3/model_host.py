@@ -462,12 +462,12 @@ class ModelHost:
                 self._gpu_stage_model = model_name
 
             model: Any = None
-            failed_exc: BaseException | None = None
+            had_error = False
             try:
                 model = self.acquire(model_name, loader, on_gpu=on_gpu, cleanup=cleanup)
                 yield model, report
             except BaseException as exc:
-                failed_exc = exc
+                had_error = True
                 report.extra["status"] = "error"
                 report.extra["error"] = f"{type(exc).__name__}: {exc}"
                 raise
@@ -500,7 +500,7 @@ class ModelHost:
                 )
                 report.torch_peak_alloc_mb = max(report.torch_peak_alloc_mb, t_peak_alloc)
                 report.torch_peak_reserved_mb = max(report.torch_peak_reserved_mb, t_peak_res)
-                if failed_exc is None:
+                if not had_error:
                     report.extra.setdefault("status", "ok")
                 self._append_history(report)
 
@@ -514,12 +514,12 @@ class ModelHost:
                 model = None
 
                 if not on_gpu:
-                    if cpu_model_to_clean is not None and (unload_after or failed_exc is not None):
+                    if cpu_model_to_clean is not None and (unload_after or had_error):
                         try:
                             cleanup(cpu_model_to_clean)  # type: ignore[misc]
                         except Exception as exc:
                             logger.debug("CPU ModelHost cleanup for %s failed: %s", model_name, exc)
-                elif not is_nested_same and (unload_after or failed_exc is not None):
+                elif not is_nested_same and (unload_after or had_error):
                     self.unload()
 
 

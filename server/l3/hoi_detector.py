@@ -11,9 +11,8 @@ Solves BOTH real-video HOI failures uncovered by the v2.3 empirical audit:
    - Replaces coarse bbox overlap (which failed whenever a held object sat inside a `person` bbox)
      with exact pixel-mask boundary proximity against non-person, non-clothing instance masks.
    - Replaces brittle Lab-contrast rescue on GPU with `Sam2Model` positive/negative point prompting
-     (`+1` at fingertip/grip contact zone, `0` on wrist/palm/person torso mask), guarded against
-     empty-hand false positives (`walking` / `lady-running`) via strict IoU, stability, person-overlap,
-     border, and contrast gates.
+     (`+1` at fingertip/grip contact zone, `0` on wrist/palm/person torso mask), with CPU pre-filtering
+     and strict anti-empty-hand quality gates (pred_iou, stability, person-overlap, border, Lab contrast).
    - Gracefully degrades to caller-supplied `hand_boxes_by_frame` + CPU Lab fallback when offline or
      when `mediapipe` / pose weights are not installed.
 """
@@ -22,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -47,7 +47,8 @@ logger = logging.getLogger("video_reader.l3.hoi_detector")
 _MP_LOCK = threading.Lock()
 _MP_LANDMARKER_CACHE: dict[str, Any] = {}
 
-# Universal person / human-role nouns emitted by 4,585-class RAM++ / YOLOE-PF
+# Universal human / collective-people nouns (rely on geometric pose alignment in `is_candidate_person`
+# rather than enumerating fine-grained 4,585-class role labels!).
 PERSON_ALIAS_LABELS = {
     "person",
     "man",
@@ -69,17 +70,12 @@ PERSON_ALIAS_LABELS = {
     "soldier",
     "worker",
     "artist",
-    "folk artist",
-    "folk rock artist",
-    "jazz artist",
     "musician",
     "singer",
     "dancer",
     "actor",
     "actress",
     "professional",
-    "duchess",
-    "duke",
     "chef",
     "doctor",
     "nurse",
@@ -88,6 +84,12 @@ PERSON_ALIAS_LABELS = {
     "pedestrian",
     "spectator",
     "crowd",
+    "community",
+    "audience",
+    "group",
+    "team",
+    "family",
+    "couple",
     "lady",
     "gentleman",
     "teenager",
@@ -95,35 +97,23 @@ PERSON_ALIAS_LABELS = {
     "swimmer",
     "driver",
     "pilot",
-    "worker",
-    "guard",
     "referee",
     "coach",
-    "community",
-    "audience",
-    "group",
-    "team",
-    "family",
-    "couple",
-    "explorer",
-    "figure skater",
-    "craftsman",
-    "airman",
-    "avatar",
 }
 
-# Body parts & worn clothing/accessories that must NEVER be tagged as held/manipulated external objects
+# Unambiguous body anatomy & worn garments — used strictly to prevent HOI false positives & suppress
+# clothing sub-parts ON a detected person (NEVER globally deletes standalone objects from discovery!).
+# Deliberately excludes ambiguous object nouns (`cap`, `pad`, `head`, `watch`, `belt`, `collar`, `sock`,
+# `ring`, `mask`, `badge`, `label`, `button`, `zipper`) so standalone objects remain discoverable.
 BODY_WEAR_NON_HOI_LABELS = {
     "hand",
     "arm",
     "leg",
     "foot",
     "feet",
-    "head",
     "face",
     "neck",
     "shoulder",
-    "back",
     "chest",
     "waist",
     "finger",
@@ -143,6 +133,13 @@ BODY_WEAR_NON_HOI_LABELS = {
     "lip",
     "skin",
     "muscle",
+    "eyebrow",
+    "eyelash",
+    "eyelashes",
+    "fingernail",
+    "bangs",
+    "braid",
+    "ponytail",
     "shirt",
     "t-shirt",
     "blouse",
@@ -150,22 +147,44 @@ BODY_WEAR_NON_HOI_LABELS = {
     "hoodie",
     "jacket",
     "coat",
+    "overcoat",
+    "raincoat",
+    "parka",
+    "poncho",
+    "cardigan",
+    "blazer",
     "vest",
     "suit",
     "dress",
+    "gown",
     "skirt",
+    "miniskirt",
+    "kilt",
+    "leotard",
+    "bodysuit",
     "pants",
     "trousers",
     "jeans",
     "shorts",
     "leggings",
+    "tights",
     "uniform",
     "clothing",
     "clothes",
     "apparel",
     "outfit",
+    "jersey",
+    "tank top",
+    "tunic",
+    "robe",
+    "bathrobe",
+    "kimono",
+    "sari",
+    "swimsuit",
+    "bikini",
+    "wetsuit",
+    "apron",
     "sleeve",
-    "collar",
     "pocket",
     "shoe",
     "shoes",
@@ -174,122 +193,45 @@ BODY_WEAR_NON_HOI_LABELS = {
     "sneaker",
     "sneakers",
     "sandal",
-    "sock",
-    "socks",
-    "hat",
-    "cap",
-    "beanie",
-    "helmet",
-    "visor",
-    "hood",
-    "bandanna",
-    "paisley bandanna",
-    "scarf",
-    "tie",
-    "belt",
-    "glove",
-    "gloves",
-    "boxing glove",
-    "baseball glove",
-    "mitten",
-    "armband",
-    "wristband",
-    "glasses",
-    "sunglasses",
-    "goggles",
-    "eye mask",
-    "mask",
-    "earring",
-    "necklace",
-    "bracelet",
-    "ring",
-    "watch",
-    "wristwatch",
-    "badge",
-    "button",
-    "zipper",
-    "tag",
-    "label",
-    "logo",
-    "tattoo",
-    "lipstick",
-    "makeup",
-    "mascara",
-    "eyeliner",
-    "eyebrow",
-    "eyelash",
-    "eyelashes",
-    "fingernail",
-    "nail",
-    "nail polish",
-    "gown",
-    "blouse",
-    "cardigan",
-    "blazer",
-    "overcoat",
-    "raincoat",
-    "parka",
-    "poncho",
-    "apron",
-    "bib",
-    "swimsuit",
-    "bikini",
-    "wetsuit",
-    "jersey",
-    "tank top",
-    "tunic",
-    "robe",
-    "bathrobe",
-    "kimono",
-    "sari",
-    "tights",
-    "stocking",
-    "stockings",
     "sandals",
     "slipper",
     "slippers",
-    "loafer",
-    "heels",
-    "high heels",
     "footwear",
-    "headband",
-    "hairpin",
-    "wig",
-    "turban",
-    "beret",
-    "fedora",
-    "sombrero",
-    "crown",
-    "tiara",
+    "hat",
+    "beanie",
+    "helmet",
+    "visor",
+    "bandanna",
+    "scarf",
+    "necktie",
     "bowtie",
     "bow tie",
-    "necktie",
-    "suspenders",
+    "glove",
+    "gloves",
+    "mitten",
+    "armband",
+    "wristband",
+    "sunglasses",
+    "goggles",
+    "earring",
     "earrings",
-    "pendant",
-    "brooch",
-    "cuff",
-    "collar",
-    "pain",
-    "gesture",
-    "pose",
-    "smile",
-    "expression",
-    "leotard",
-    "bodysuit",
-    "kilt",
-    "miniskirt",
+    "necklace",
+    "bracelet",
+    "wristwatch",
     "knee pad",
     "elbow pad",
     "shin guard",
     "roller skates",
     "ice skates",
-    "bangs",
-    "braid",
-    "ponytail",
+    "tattoo",
+    "lipstick",
+    "makeup",
+    "mascara",
+    "eyeliner",
 }
 
-# English head nouns (final word of multi-word RAM++ phrases like "lace dress", "denim jacket", "leather boot")
+# Unambiguous English garment/anatomy head nouns (handles compound RAM++ phrases like "lace dress",
+# "denim jacket", "leather boot", "sun-glasses" without touching "bottle cap", "mouse pad", "pocket watch").
 _WEAR_ANATOMY_HEAD_NOUNS = {
     "dress",
     "gown",
@@ -297,11 +239,6 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
     "bodysuit",
     "kilt",
     "miniskirt",
-    "pad",
-    "pads",
-    "kneepad",
-    "skates",
-    "bangs",
     "shirt",
     "t-shirt",
     "blouse",
@@ -310,6 +247,7 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
     "jacket",
     "coat",
     "overcoat",
+    "raincoat",
     "vest",
     "suit",
     "skirt",
@@ -326,7 +264,6 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
     "jersey",
     "robe",
     "sleeve",
-    "collar",
     "shoe",
     "shoes",
     "boot",
@@ -335,30 +272,24 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
     "sneakers",
     "sandal",
     "sandals",
-    "sock",
-    "socks",
     "footwear",
     "hat",
-    "cap",
     "beanie",
     "helmet",
     "bandanna",
     "scarf",
-    "tie",
-    "belt",
+    "necktie",
     "glove",
     "gloves",
     "mitten",
     "armband",
     "wristband",
-    "glasses",
     "sunglasses",
     "goggles",
     "earring",
     "earrings",
     "necklace",
     "bracelet",
-    "watch",
     "wristwatch",
     "hair",
     "hairstyle",
@@ -372,7 +303,6 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
     "foot",
     "feet",
     "face",
-    "head",
     "neck",
     "shoulder",
     "finger",
@@ -427,10 +357,30 @@ def _get_mediapipe_landmarker(task_path: Path) -> Any | None:
             return None
 
 
+def close_mediapipe_landmarkers() -> None:
+    """Explicitly closes and clears cached MediaPipe HandLandmarker C++ instances (called on worker shutdown)."""
+    with _MP_LOCK:
+        for det in list(_MP_LANDMARKER_CACHE.values()):
+            try:
+                if hasattr(det, "close"):
+                    det.close()
+            except Exception:
+                pass
+        _MP_LANDMARKER_CACHE.clear()
+
+
 def _load_pose_model(weights_path: Path) -> Any:
     from ultralytics import YOLO  # type: ignore[import-not-found]
 
     return YOLO(str(weights_path))
+
+
+def _safe_finite_float(val: Any, default: float | None = None) -> float | None:
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _landmarks_to_hand_dict(
@@ -443,10 +393,18 @@ def _landmarks_to_hand_dict(
     conf: float,
     person_bbox_norm: list[float] | None = None,
 ) -> dict[str, Any] | None:
-    if len(lms_px) < 21:
+    if len(lms_px) < 21 or h < 4 or w < 4:
         return None
-    xs = [max(0.0, min(float(w - 1), float(pt[0]))) for pt in lms_px]
-    ys = [max(0.0, min(float(h - 1), float(pt[1]))) for pt in lms_px]
+    xs: list[float] = []
+    ys: list[float] = []
+    for pt in lms_px:
+        fx = _safe_finite_float(pt[0])
+        fy = _safe_finite_float(pt[1])
+        if fx is None or fy is None:
+            return None
+        xs.append(max(0.0, min(float(w - 1), fx)))
+        ys.append(max(0.0, min(float(h - 1), fy)))
+
     x0, x1 = min(xs), max(xs)
     y0, y1 = min(ys), max(ys)
     bw = max(6.0, x1 - x0)
@@ -469,16 +427,16 @@ def _landmarks_to_hand_dict(
     dnorm = math.hypot(dx, dy)
     dir_vec = (dx / dnorm, dy / dnorm) if dnorm > 1e-3 else (0.0, -1.0)
 
-    # Measure finger curl / grip compactness: ratio of mean fingertip-to-palm distance over hand span
     hand_scale = max(8.0, math.hypot(xs[9] - xs[0], ys[9] - ys[0]))
     tip_dists = [math.hypot(tx - palm[0], ty - palm[1]) / hand_scale for tx, ty in tips]
-    grip_compactness = float(np.mean(tip_dists))  # curled grip ~0.75-1.45, spread flat hand ~1.6-2.2
+    grip_compactness = float(np.mean(tip_dists))
+    c_val = _safe_finite_float(conf, 0.5) or 0.5
 
     return {
         "seed_frame_idx": int(fi),
         "label": "hand",
         "source": source,
-        "conf": round(float(conf), 4),
+        "conf": round(float(c_val), 4),
         "bbox_px": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
         "bbox_norm": [round(bx0 / w, 4), round(by0 / h, 4), round(bx1 / w, 4), round(by1 / h, 4)],
         "area_norm": round(((bx1 - bx0) * (by1 - by0)) / max(1.0, float(w * h)), 4),
@@ -528,6 +486,7 @@ def detect_hands_and_poses(
     # Step 1: Regime B — Ultralytics Pose (gives person boxes + 17 keypoints + elbow->wrist hand zones)
     pose_weights = _find_pose_weights()
     if pose_weights is not None:
+        pose_err: str | None = None
         try:
             import torch
 
@@ -542,11 +501,13 @@ def detect_hands_and_poses(
                 unload_after=unload_pose_after,
                 cleanup=_cleanup_ultralytics_model,
             ) as (p_model, rep):
-                preds = r0 = None
+                preds = r0 = boxes = kpts = None
                 try:
                     for fi in anchors:
                         rgb = norm_frames[fi]
                         h, w = rgb.shape[:2]
+                        if h < 4 or w < 4:
+                            continue
                         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                         preds = p_model.predict(bgr, conf=0.42, imgsz=640, device=dev_str, verbose=False)
                         if not preds:
@@ -555,8 +516,8 @@ def detect_hands_and_poses(
                         boxes = getattr(r0, "boxes", None)
                         kpts = getattr(r0, "keypoints", None)
                         if boxes is None or kpts is None or len(boxes) == 0 or kpts.xy is None:
-                            del preds, r0
-                            preds = r0 = None
+                            del preds, r0, boxes, kpts
+                            preds = r0 = boxes = kpts = None
                             continue
                         b_xyxy = boxes.xyxy.detach().float().cpu().numpy()
                         b_conf = boxes.conf.detach().float().cpu().numpy()
@@ -566,18 +527,18 @@ def detect_hands_and_poses(
                             if kpts.conf is not None
                             else np.ones(k_xy.shape[:2], dtype=np.float32)
                         )
-                        del preds, r0
-                        preds = r0 = None
+                        del preds, r0, boxes, kpts
+                        preds = r0 = boxes = kpts = None
 
                         for pi in range(min(len(b_xyxy), len(k_xy))):
                             # Require >= 5 confident human body keypoints so animals/rocks/cars NEVER pass as humans!
                             if int((k_cf[pi] >= 0.40).sum()) < 5:
                                 continue
                             px0, py0, px1, py1 = [float(v) for v in b_xyxy[pi]]
-                            px0 = max(0.0, min(float(w - 1), px0))
-                            py0 = max(0.0, min(float(h - 1), py0))
-                            px1 = max(px0 + 2.0, min(float(w), px1))
-                            py1 = max(py0 + 2.0, min(float(h), py1))
+                            px0 = max(0.0, min(float(max(0, w - 2)), px0))
+                            py0 = max(0.0, min(float(max(0, h - 2)), py0))
+                            px1 = min(float(w), max(px0 + 2.0, px1))
+                            py1 = min(float(h), max(py0 + 2.0, py1))
                             p_bn = [round(px0 / w, 4), round(py0 / h, 4), round(px1 / w, 4), round(py1 / h, 4)]
                             poses_by_frame[fi].append(
                                 {
@@ -591,17 +552,18 @@ def detect_hands_and_poses(
                             # Left arm (elbow=7, wrist=9) & Right arm (elbow=8, wrist=10)
                             for e_i, w_i in ((7, 9), (8, 10)):
                                 w_cf = float(k_cf[pi, w_i])
-                                if w_cf < 0.42:
+                                if not math.isfinite(w_cf) or w_cf < 0.42:
                                     continue
                                 wx, wy = float(k_xy[pi, w_i, 0]), float(k_xy[pi, w_i, 1])
-                                if not (0.0 <= wx <= w and 0.0 <= wy <= h):
+                                if not (math.isfinite(wx) and math.isfinite(wy) and 0.0 <= wx <= w and 0.0 <= wy <= h):
                                     continue
                                 e_cf = float(k_cf[pi, e_i])
-                                if e_cf >= 0.35:
+                                if math.isfinite(e_cf) and e_cf >= 0.35:
                                     ex, ey = float(k_xy[pi, e_i, 0]), float(k_xy[pi, e_i, 1])
                                     arm_dx, arm_dy = wx - ex, wy - ey
-                                    arm_len = max(16.0, min(180.0, math.hypot(arm_dx, arm_dy)))
-                                    ux, uy = (arm_dx / arm_len, arm_dy / arm_len) if arm_len > 1e-3 else (0.0, 1.0)
+                                    raw_arm_len = math.hypot(arm_dx, arm_dy)
+                                    arm_len = max(16.0, min(180.0, raw_arm_len))
+                                    ux, uy = (arm_dx / raw_arm_len, arm_dy / raw_arm_len) if raw_arm_len > 1e-3 else (0.0, 1.0)
                                     hx = max(0.0, min(float(w - 1), wx + 0.34 * arm_dx))
                                     hy = max(0.0, min(float(h - 1), wy + 0.34 * arm_dy))
                                 else:
@@ -637,17 +599,30 @@ def detect_hands_and_poses(
                                 )
                     rep.extra.update({"anchors": anchors, "pose_count": sum(len(v) for v in poses_by_frame.values())})
                 finally:
-                    del preds, r0, p_model
+                    del preds, r0, boxes, kpts, p_model
             pose_vram = rep.to_dict()
             backends_used.append(pose_weights.stem)
         except Exception as exc:
-            logger.warning("Pose wrist detector unavailable (%s); continuing without pose stage", exc)
+            pose_err = str(exc)
+            logger.warning("Pose wrist detector unavailable (%s); continuing without pose stage", pose_err)
+        if pose_err is not None:
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     # Step 2: Regime A — MediaPipe HandLandmarker (CPU-only, 0 MB VRAM) full-frame + pose wrist-crop refinement
     hand_dets: list[dict[str, Any]] = []
     mp_task = _find_mediapipe_hand_task()
     mp_det = _get_mediapipe_landmarker(mp_task) if mp_task is not None else None
     if mp_det is not None:
+        done_anchors: set[int] = set()
         try:
             import mediapipe as mp  # type: ignore[import-not-found]
 
@@ -656,6 +631,9 @@ def detect_hands_and_poses(
                 for fi in anchors:
                     rgb = norm_frames[fi]
                     h, w = rgb.shape[:2]
+                    if h < 4 or w < 4:
+                        done_anchors.add(fi)
+                        continue
                     fi_mp_hands: list[dict[str, Any]] = []
 
                     # 2a. Full-frame MediaPipe pass (handles close-up / disembodied egocentric hands!)
@@ -668,7 +646,6 @@ def detect_hands_and_poses(
                                 sc = float(res_full.handedness[hi][0].score)
                             lms_px = [(lm.x * w, lm.y * h) for lm in hlms]
                             # Associate enclosing pose box if any; require large/high-conf close-up hand when NO pose exists
-                            # (preserves close-up egocentric hands while blocking bear-paw / rock / foliage hallucinations!)
                             p_bn_match = None
                             cx_h = float(np.mean([p[0] for p in lms_px])) / w
                             cy_h = float(np.mean([p[1] for p in lms_px])) / h
@@ -695,7 +672,10 @@ def detect_hands_and_poses(
                         hx, hy = float(wc["palm_px"][0]), float(wc["palm_px"][1])
                         already_covered = any(
                             math.hypot(hx - float(mh_d["palm_px"][0]), hy - float(mh_d["palm_px"][1]))
-                            <= max(24.0, 0.55 * max(mh_d["bbox_px"][2] - mh_d["bbox_px"][0], mh_d["bbox_px"][3] - mh_d["bbox_px"][1]))
+                            <= max(
+                                24.0,
+                                0.55 * max(mh_d["bbox_px"][2] - mh_d["bbox_px"][0], mh_d["bbox_px"][3] - mh_d["bbox_px"][1]),
+                            )
                             for mh_d in fi_mp_hands
                         )
                         if already_covered:
@@ -724,14 +704,16 @@ def detect_hands_and_poses(
                                 if hd is not None:
                                     fi_mp_hands.append(hd)
                                     continue
-                        # Keep pose_wrist fallback when MediaPipe missed (e.g. hockey gloves / occluded grip)
+                        # Keep pose_wrist fallback when MediaPipe missed (e.g. gloved / occluded grip)
                         fi_mp_hands.append(wc)
 
                     hand_dets.extend(fi_mp_hands)
+                    done_anchors.add(fi)
         except Exception as exc:
-            logger.warning("MediaPipe hand pass failed (%s); keeping pose wrist detections", exc)
+            logger.warning("MediaPipe hand pass failed (%s); keeping pose wrist detections for unfinished anchors", exc)
             for fi in anchors:
-                hand_dets.extend(wrist_cands_by_frame.get(fi) or [])
+                if fi not in done_anchors:
+                    hand_dets.extend(wrist_cands_by_frame.get(fi) or [])
     else:
         for fi in anchors:
             hand_dets.extend(wrist_cands_by_frame.get(fi) or [])
@@ -754,8 +736,9 @@ def is_candidate_person(
 ) -> bool:
     """Identifies human/person candidates via BOTH label semantics AND geometric pose alignment.
 
-    Handles 4,585-class RAM++ synonyms (`folk rock artist`, `jazz artist`, `duchess`, `professional`)
-    without brittle keyword enumeration.
+    When pixel `_mask` + pose keypoints are available, checks keypoints-inside-mask BEFORE box IoU so
+    large held/ridden objects (bicycle, stroller, surfboard) overlapping a person bbox at IoU >= 0.48
+    with 0 keypoints inside their mask are NOT misclassified as `is_person=True`!
     """
     lbl = str(cand.get("label") or "").strip().lower()
     if lbl in PERSON_ALIAS_LABELS:
@@ -765,29 +748,54 @@ def is_candidate_person(
     c_bn = cand.get("bbox_norm")
     if not isinstance(c_bn, (list, tuple)) or len(c_bn) != 4:
         return False
+    try:
+        c_bn_f = [float(v) for v in c_bn]
+        if not all(math.isfinite(v) for v in c_bn_f):
+            return False
+    except (TypeError, ValueError):
+        return False
+
     c_mask = cand.get("_mask")
+    has_mask = c_mask is not None and isinstance(c_mask, np.ndarray) and c_mask.ndim == 2 and bool(c_mask.any())
+    c_area = max(1e-5, (c_bn_f[2] - c_bn_f[0]) * (c_bn_f[3] - c_bn_f[1]))
+
     for p_d in poses_on_frame:
         p_bn = p_d.get("bbox_norm")
-        iou_p = _box_iou(list(c_bn), list(p_bn)) if p_bn else 0.0
-        if iou_p >= 0.48:
-            return True
-        if c_mask is not None and isinstance(c_mask, np.ndarray) and c_mask.any():
+        if not isinstance(p_bn, (list, tuple)) or len(p_bn) != 4:
+            continue
+        iou_p = _box_iou(c_bn_f, list(p_bn))
+        p_area = max(1e-5, (float(p_bn[2]) - float(p_bn[0])) * (float(p_bn[3]) - float(p_bn[1])))
+
+        k_xy = p_d.get("keypoints_xy")
+        k_cf = p_d.get("keypoints_conf")
+        if has_mask and k_xy is not None and k_cf is not None:
             h, w = c_mask.shape[:2]
-            k_xy = p_d.get("keypoints_xy")
-            k_cf = p_d.get("keypoints_conf")
-            if k_xy is not None and k_cf is not None:
-                hits = 0
-                for ki in range(len(k_xy)):
-                    if float(k_cf[ki]) < 0.40:
-                        continue
-                    kx, ky = int(round(float(k_xy[ki, 0]))), int(round(float(k_xy[ki, 1])))
-                    if 0 <= kx < w and 0 <= ky < h and bool(c_mask[ky, kx]):
-                        hits += 1
-                # Bounded footprint match: rejects BOTH tiny sub-parts AND giant enclosing vehicles/animals (e.g. SUV with driver)!
-                p_area = max(1e-5, (p_bn[2] - p_bn[0]) * (p_bn[3] - p_bn[1])) if p_bn else 0.01
-                c_area = max(1e-5, (c_bn[2] - c_bn[0]) * (c_bn[3] - c_bn[1]))
-                if hits >= 6 and (0.45 * p_area <= c_area <= 1.85 * p_area) and iou_p >= 0.35:
+            n_k = min(len(k_xy), len(k_cf))
+            hits = 0
+            valid_kpts = 0
+            for ki in range(n_k):
+                cf_v = _safe_finite_float(k_cf[ki], 0.0) or 0.0
+                if cf_v < 0.40:
+                    continue
+                kx_f = _safe_finite_float(k_xy[ki, 0])
+                ky_f = _safe_finite_float(k_xy[ki, 1])
+                if kx_f is None or ky_f is None:
+                    continue
+                valid_kpts += 1
+                kx, ky = int(round(kx_f)), int(round(ky_f))
+                if 0 <= kx < w and 0 <= ky < h and bool(c_mask[ky, kx]):
+                    hits += 1
+            if valid_kpts >= 5:
+                # Bounded footprint + keypoint containment: rejects BOTH giant enclosing vehicles (SUV with driver)
+                # AND held objects (bicycle/stroller/surfboard) overlapping a person's bbox with 0 body keypoints!
+                if (0.45 * p_area <= c_area <= 1.85 * p_area) and (
+                    (hits >= 4 and iou_p >= 0.45) or (hits >= 6 and iou_p >= 0.32)
+                ):
                     return True
+                continue
+        # Fallback when pixel mask or keypoints are absent (box-only candidate)
+        if iou_p >= 0.55 and (0.45 * p_area <= c_area <= 1.85 * p_area):
+            return True
     return False
 
 
@@ -797,8 +805,14 @@ def is_candidate_wear_or_anatomy(cand: dict[str, Any]) -> bool:
         return False
     if lbl in BODY_WEAR_NON_HOI_LABELS:
         return True
-    head = lbl.split()[-1]
-    return head in _WEAR_ANATOMY_HEAD_NOUNS
+    compact = re.sub(r"[\s_-]+", "", lbl)
+    spaced = re.sub(r"[\s_-]+", " ", lbl)
+    if compact in BODY_WEAR_NON_HOI_LABELS or spaced in BODY_WEAR_NON_HOI_LABELS:
+        return True
+    toks = spaced.split()
+    if not toks:
+        return False
+    return toks[-1] in _WEAR_ANATOMY_HEAD_NOUNS
 
 
 def _build_hand_contact_mask(
@@ -808,34 +822,126 @@ def _build_hand_contact_mask(
     *,
     dilate_px: int | None = None,
 ) -> np.ndarray:
-    """Creates a binary contact neighborhood mask around 21 hand landmarks or a hand bounding box."""
+    """Creates a binary contact neighborhood mask around 21 hand landmarks or a hand bounding box (NaN-safe)."""
     mask = np.zeros((h, w), dtype=np.uint8)
+    if h <= 0 or w <= 0:
+        return mask > 0
     diag = math.hypot(h, w)
     rad = int(dilate_px) if dilate_px is not None else max(9, int(round(0.018 * diag)))
 
     lms = hdet.get("landmarks_px")
+    used_lms = False
     if isinstance(lms, list) and len(lms) >= 5:
-        pts = np.array([[int(round(p[0])), int(round(p[1]))] for p in lms], dtype=np.int32)
-        pts[:, 0] = np.clip(pts[:, 0], 0, w - 1)
-        pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
-        hull = cv2.convexHull(pts)
-        cv2.fillConvexPoly(mask, hull, 255)
-    else:
-        bx = hdet.get("bbox_px")
-        if bx is None and hdet.get("bbox_norm") is not None:
-            bn = hdet["bbox_norm"]
-            bx = [float(bn[0]) * w, float(bn[1]) * h, float(bn[2]) * w, float(bn[3]) * h]
-        if bx is not None and len(bx) == 4:
-            x0 = max(0, min(w - 1, int(round(float(bx[0])))))
-            y0 = max(0, min(h - 1, int(round(float(bx[1])))))
-            x1 = max(x0 + 1, min(w, int(round(float(bx[2])))))
-            y1 = max(y0 + 1, min(h, int(round(float(bx[3])))))
+        pts_clean: list[list[int]] = []
+        for p in lms:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                continue
+            fx = _safe_finite_float(p[0])
+            fy = _safe_finite_float(p[1])
+            if fx is None or fy is None:
+                continue
+            pts_clean.append([max(0, min(w - 1, int(round(fx)))), max(0, min(h - 1, int(round(fy))))])
+        if len(pts_clean) >= 5:
+            pts = np.array(pts_clean, dtype=np.int32)
+            hull = cv2.convexHull(pts)
+            cv2.fillConvexPoly(mask, hull, 255)
+            used_lms = True
+
+    if not used_lms:
+        bx_vals: list[float] | None = None
+        for key, scale_hw in (("bbox_px", False), ("bbox_norm", True)):
+            raw = hdet.get(key)
+            if isinstance(raw, (list, tuple)) and len(raw) == 4:
+                parsed = [_safe_finite_float(v) for v in raw]
+                if all(v is not None for v in parsed):
+                    vals = [float(v) for v in parsed]  # type: ignore[arg-type]
+                    if scale_hw:
+                        vals = [vals[0] * w, vals[1] * h, vals[2] * w, vals[3] * h]
+                    if vals[2] > vals[0] and vals[3] > vals[1]:
+                        bx_vals = vals
+                        break
+        if bx_vals is not None:
+            x0 = max(0, min(w - 1, int(round(bx_vals[0]))))
+            y0 = max(0, min(h - 1, int(round(bx_vals[1]))))
+            x1 = max(x0 + 1, min(w, int(round(bx_vals[2]))))
+            y1 = max(y0 + 1, min(h, int(round(bx_vals[3]))))
             cv2.rectangle(mask, (x0, y0), (x1, y1), 255, -1)
 
     if rad > 0 and mask.any():
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
         mask = cv2.dilate(mask, k)
     return mask > 0
+
+
+def _prepare_sam2_rescue_hand(
+    hd: dict[str, Any],
+    h: int,
+    w: int,
+    p_mask: np.ndarray | None,
+    e_mask: np.ndarray | None,
+) -> tuple[list[float], list[float], list[float], float] | None:
+    """CPU pre-filter computing `(pos_pt, wrist_pt, palm_pt, h_rad)` — returns None if invalid or already covered."""
+    if h < 6 or w < 6:
+        return None
+    raw_bx = hd.get("bbox_px")
+    if not isinstance(raw_bx, (list, tuple)) or len(raw_bx) != 4:
+        return None
+    bx = [_safe_finite_float(v) for v in raw_bx]
+    if any(v is None for v in bx):
+        return None
+    bx0, by0, bx1, by1 = [float(v) for v in bx]  # type: ignore[arg-type]
+    bw = max(8.0, bx1 - bx0)
+    bh = max(8.0, by1 - by0)
+    h_rad = max(10.0, 0.5 * math.hypot(bw, bh))
+
+    def _safe_pt(raw: Any, fallback: list[float]) -> list[float]:
+        if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            fx = _safe_finite_float(raw[0])
+            fy = _safe_finite_float(raw[1])
+            if fx is not None and fy is not None:
+                return [max(0.0, min(w - 1.0, fx)), max(0.0, min(h - 1.0, fy))]
+        return fallback
+
+    palm = _safe_pt(hd.get("palm_px"), [max(0.0, min(w - 1.0, 0.5 * (bx0 + bx1))), max(0.0, min(h - 1.0, 0.5 * (by0 + by1)))])
+    wrist = _safe_pt(hd.get("wrist_px"), [palm[0], min(h - 1.0, palm[1] + 0.4 * bh)])
+    raw_dv = hd.get("direction_vec")
+    ux, uy = 0.0, -1.0
+    if isinstance(raw_dv, (list, tuple)) and len(raw_dv) >= 2:
+        dx_v = _safe_finite_float(raw_dv[0])
+        dy_v = _safe_finite_float(raw_dv[1])
+        if dx_v is not None and dy_v is not None:
+            dn = math.hypot(dx_v, dy_v)
+            if dn > 1e-4:
+                ux, uy = dx_v / dn, dy_v / dn
+
+    tips_clean: list[tuple[float, float]] = []
+    for t in hd.get("fingertips_px") or []:
+        if isinstance(t, (list, tuple)) and len(t) >= 2:
+            tx_f = _safe_finite_float(t[0])
+            ty_f = _safe_finite_float(t[1])
+            if tx_f is not None and ty_f is not None:
+                tips_clean.append((tx_f, ty_f))
+
+    if tips_clean:
+        tx = float(np.mean([t[0] for t in tips_clean]))
+        ty = float(np.mean([t[1] for t in tips_clean]))
+        pos_pt = [
+            max(2.0, min(w - 3.0, tx + 0.35 * h_rad * ux)),
+            max(2.0, min(h - 3.0, ty + 0.35 * h_rad * uy)),
+        ]
+    else:
+        pos_pt = [
+            max(2.0, min(w - 3.0, palm[0] + 0.85 * h_rad * ux)),
+            max(2.0, min(h - 3.0, palm[1] + 0.85 * h_rad * uy)),
+        ]
+
+    px_i = max(0, min(w - 1, int(round(pos_pt[0]))))
+    py_i = max(0, min(h - 1, int(round(pos_pt[1]))))
+    if e_mask is not None and e_mask.shape == (h, w) and bool(e_mask[py_i, px_i]):
+        return None
+    if p_mask is not None and p_mask.shape == (h, w) and bool(p_mask[py_i, px_i]):
+        return None
+    return pos_pt, wrist, palm, h_rad
 
 
 def rescue_held_objects_sam2_batch(
@@ -847,12 +953,12 @@ def rescue_held_objects_sam2_batch(
     model_id: str = DEFAULT_SAM2_MODEL_ID,
     host: ModelHost | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Rescues truly unknown held objects via SAM 2.1 positive/negative mask-offset prompting.
+    """Rescues truly unknown held objects via SAM 2.1 single-point mask-offset prompting.
 
-    Prompts `+1` at fingertip/grip contact points and `0` on hand wrist/palm + person torso mask,
-    with strict anti-empty-hand quality gates (pred_iou >= 0.82, stability >= 0.88, person_overlap < 0.35,
-    border_sides <= 1, Lab ring contrast >= 26.0) so swinging empty hands (`walking`/`lady-running`)
-    do NOT hallucinate fake objects.
+    CPU pre-filters every hand BEFORE loading `Sam2Model` (avoiding needless GPU swaps when all hands
+    are masked out), updates `e_mask` dynamically after each rescued object, and enforces strict
+    anti-empty-hand quality gates (pred_iou >= 0.76, stability >= 0.72, wrist exclusion,
+    person_overlap < 0.35, border_sides <= 1, Lab ring contrast >= 22.0).
     """
     import torch
 
@@ -861,23 +967,52 @@ def rescue_held_objects_sam2_batch(
 
     t0 = time.perf_counter()
     mh = host or get_model_host()
-    by_fi: dict[int, list[dict[str, Any]]] = {}
+
+    # CPU pre-filtering BEFORE entering ModelHost.stage so we never evict YOLOE-PF unless needed!
+    norm_by_fi: dict[int, np.ndarray] = {}
+    p_masks_norm: dict[int, np.ndarray | None] = {}
+    e_masks_norm: dict[int, np.ndarray | None] = {}
+    ready_by_fi: dict[int, list[tuple[dict[str, Any], list[float], list[float], list[float], float]]] = {}
+
     for hd in unmatched_hands:
         fi = int(hd.get("seed_frame_idx", -1))
-        if 0 <= fi < len(shot_frames):
-            # Only attempt SAM2 rescue on explicit caller boxes OR confident MediaPipe hands (conf >= 0.65)
-            # — avoids wasting GPU reloads or hallucinating background slabs on weak/empty swinging wrists!
-            src = str(hd.get("source") or "")
-            if src == "pose_wrist":
-                continue
-            if src != "caller_override" and float(hd.get("conf") or 0.0) < 0.65:
-                continue
-            by_fi.setdefault(fi, []).append(hd)
-    if not by_fi:
+        if not (0 <= fi < len(shot_frames)):
+            continue
+        src = str(hd.get("source") or "")
+        if src == "pose_wrist":
+            continue
+        h_conf = _safe_finite_float(hd.get("conf"), 0.0) or 0.0
+        if src != "caller_override" and h_conf < 0.65:
+            continue
+        rgb = norm_by_fi.get(fi)
+        if rgb is None:
+            rgb = _normalize_rgb_u8(shot_frames[fi])
+            norm_by_fi[fi] = rgb
+            fh, fw = rgb.shape[:2]
+            pm = person_masks_by_frame.get(fi)
+            if pm is not None and isinstance(pm, np.ndarray) and pm.any():
+                p_masks_norm[fi] = (cv2.resize(pm.astype(np.uint8), (fw, fh), interpolation=cv2.INTER_NEAREST) > 0) if pm.shape != (fh, fw) else pm.copy()
+            else:
+                p_masks_norm[fi] = None
+            em = existing_masks_by_frame.get(fi)
+            if em is not None and isinstance(em, np.ndarray) and em.any():
+                e_masks_norm[fi] = (cv2.resize(em.astype(np.uint8), (fw, fh), interpolation=cv2.INTER_NEAREST) > 0) if em.shape != (fh, fw) else em.copy()
+            else:
+                e_masks_norm[fi] = None
+
+        fh, fw = rgb.shape[:2]
+        prep = _prepare_sam2_rescue_hand(hd, fh, fw, p_masks_norm[fi], e_masks_norm[fi])
+        if prep is None:
+            continue
+        if len(ready_by_fi.get(fi, [])) < 3:
+            ready_by_fi.setdefault(fi, []).append((hd, prep[0], prep[1], prep[2], prep[3]))
+
+    if not ready_by_fi:
         return [], {"backend": "none", "rescued": 0}
 
     rescued: list[dict[str, Any]] = []
     vram_rep: dict[str, Any] = {}
+    sam_err: str | None = None
     try:
         with mh.stage(
             "p2_sam2_hoi_rescue",
@@ -893,68 +1028,35 @@ def rescue_held_objects_sam2_batch(
             enc_in = pv = img_embs = p_enc = out = None
             try:
                 with torch.inference_mode():
-                    for fi, h_list in sorted(by_fi.items()):
-                        rgb = _normalize_rgb_u8(shot_frames[fi])
+                    for fi, h_items in sorted(ready_by_fi.items()):
+                        rgb = norm_by_fi[fi]
                         h, w = rgb.shape[:2]
-                        p_mask = person_masks_by_frame.get(fi)
-                        e_mask = existing_masks_by_frame.get(fi)
+                        p_mask = p_masks_norm[fi]
+                        e_mask = e_masks_norm[fi]
+                        lab_cache: np.ndarray | None = None
                         pil_img = Image.fromarray(rgb)
                         enc_in = proc(images=pil_img, return_tensors="pt")
                         orig_sizes = enc_in["original_sizes"]
                         pv = enc_in["pixel_values"].to("cuda", dtype=dtype)
                         img_embs = model.get_image_embeddings(pv)
 
-                        for hd in h_list[:3]:
-                            bx = hd.get("bbox_px")
-                            if bx is None or len(bx) != 4:
-                                continue
-                            bw = max(8.0, float(bx[2] - bx[0]))
-                            bh = max(8.0, float(bx[3] - bx[1]))
-                            h_rad = max(10.0, 0.5 * math.hypot(bw, bh))
-                            palm = hd.get("palm_px") or [0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3])]
-                            wrist = hd.get("wrist_px") or [palm[0], min(h - 1.0, palm[1] + 0.4 * bh)]
-                            dvec = hd.get("direction_vec") or [0.0, -1.0]
-                            ux, uy = float(dvec[0]), float(dvec[1])
-
-                            # Candidate positive point: fingertip grip zone slightly ahead of palm along direction_vec
-                            tips = hd.get("fingertips_px") or []
-                            if tips:
-                                tx = float(np.mean([t[0] for t in tips]))
-                                ty = float(np.mean([t[1] for t in tips]))
-                                pos_pt = [
-                                    max(2.0, min(w - 3.0, tx + 0.35 * h_rad * ux)),
-                                    max(2.0, min(h - 3.0, ty + 0.35 * h_rad * uy)),
-                                ]
-                            else:
-                                pos_pt = [
-                                    max(2.0, min(w - 3.0, float(palm[0]) + 0.85 * h_rad * ux)),
-                                    max(2.0, min(h - 3.0, float(palm[1]) + 0.85 * h_rad * uy)),
-                                ]
-
-                            # Skip immediately if positive grip point lands inside an already-known object or person torso
-                            px_i, py_i = int(round(pos_pt[0])), int(round(pos_pt[1]))
+                        for hd, pos_pt, wrist, palm, h_rad in h_items:
+                            # Re-check dynamic e_mask in case Hand 1 on this frame already rescued the object!
+                            px_i = max(0, min(w - 1, int(round(pos_pt[0]))))
+                            py_i = max(0, min(h - 1, int(round(pos_pt[1]))))
                             if e_mask is not None and bool(e_mask[py_i, px_i]):
                                 continue
-                            if p_mask is not None and bool(p_mask[py_i, px_i]):
-                                continue
 
-                            # Negative points: wrist, palm center, and 2 points inside person mask (far from pos_pt)
-                            pts_list = [pos_pt, [float(wrist[0]), float(wrist[1])], [float(palm[0]), float(palm[1])]]
-                            lbls_list = [1, 0, 0]
-                            if p_mask is not None and int(p_mask.sum()) >= 64:
-                                pys, pxs = np.where(p_mask)
-                                dists_p = np.hypot(pxs - pos_pt[0], pys - pos_pt[1])
-                                far_sel = np.where(dists_p >= max(24.0, 1.4 * h_rad))[0]
-                                if far_sel.size > 0:
-                                    picks = far_sel[np.linspace(0, far_sel.size - 1, min(2, far_sel.size)).round().astype(int)]
-                                    for idx_p in picks:
-                                        pts_list.append([float(pxs[idx_p]), float(pys[idx_p])])
-                                        lbls_list.append(0)
-
+                            # Single positive offset point with `multimask_output=True`:
+                            # Meta's SAM 2 multimask decoder (tokens 1-3) is trained for single-point object-hierarchy
+                            # disambiguation (sub-part / part / whole); placing close negative points on the wrist/palm
+                            # (~15-25px from the gripped edge) collapses pred_iou & mask quality. Instead, we reject
+                            # person/hand leakage deterministically via exact pixel-mask overlap (`p_ov < 0.35`) and
+                            # wrist-pixel exclusion (`not m_hw[wy, wx]`) across all 3 predicted masks.
                             p_enc = proc(
                                 original_sizes=orig_sizes,
-                                input_points=[[pts_list]],
-                                input_labels=[[lbls_list]],
+                                input_points=[[[[pos_pt[0], pos_pt[1]]]]],
+                                input_labels=[[[1]]],
                                 return_tensors="pt",
                             )
                             out = model(
@@ -968,13 +1070,15 @@ def rescue_held_objects_sam2_batch(
                             hi_cnt = (logits_low > 1.0).sum(dim=(-2, -1)).float()
                             lo_cnt = (logits_low > -1.0).sum(dim=(-2, -1)).float()
                             stab_np = (hi_cnt / torch.clamp(lo_cnt, min=1.0)).numpy()
+                            wx_i = max(0, min(w - 1, int(round(wrist[0]))))
+                            wy_i = max(0, min(h - 1, int(round(wrist[1]))))
 
                             best_m = None
                             best_score = -1.0
                             for mi in range(3):
                                 pred_iou = float(iou_np[mi])
                                 stab = float(stab_np[mi])
-                                if pred_iou < 0.82 or stab < 0.88:
+                                if pred_iou < 0.76 or stab < 0.72:
                                     continue
                                 low_m = (logits_low[mi].numpy() > 0.0).astype(np.uint8)
                                 area_approx = 100.0 * float(low_m.mean())
@@ -983,6 +1087,9 @@ def rescue_held_objects_sam2_batch(
                                 m_hw = cv2.resize(low_m, (w, h), interpolation=cv2.INTER_NEAREST) > 0
                                 area_pct = 100.0 * float(m_hw.mean())
                                 if area_pct < 0.25 or area_pct > 24.0:
+                                    continue
+                                # Reject masks that cover the person's wrist (prevents rescuing hand/arm itself)
+                                if bool(m_hw[wy_i, wx_i]):
                                     continue
                                 if p_mask is not None and p_mask.any():
                                     p_ov = float(np.logical_and(m_hw, p_mask).sum()) / max(1.0, float(m_hw.sum()))
@@ -1001,14 +1108,14 @@ def rescue_held_objects_sam2_batch(
                                 b_sides = int(bn[0] <= 0.015) + int(bn[1] <= 0.015) + int(bn[2] >= 0.985) + int(bn[3] >= 0.985)
                                 if b_sides >= 2:
                                     continue
-                                # Lab foreground vs surrounding ring contrast check (blocks flat wall/road patches!)
                                 dil = cv2.dilate(m_hw.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
                                 ring = dil & (~m_hw)
                                 if int(ring.sum()) < 16:
                                     continue
-                                lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-                                contrast = float(np.linalg.norm(lab[m_hw].mean(axis=0) - lab[ring].mean(axis=0)))
-                                if contrast < 26.0:
+                                if lab_cache is None:
+                                    lab_cache = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+                                contrast = float(np.linalg.norm(lab_cache[m_hw].mean(axis=0) - lab_cache[ring].mean(axis=0)))
+                                if contrast < 22.0:
                                     continue
                                 sc = pred_iou * stab * min(1.5, contrast / 40.0)
                                 if sc > best_score:
@@ -1037,15 +1144,28 @@ def rescue_held_objects_sam2_batch(
                                             "_mask": m_hw,
                                         }
                                     )
+                                    e_mask = m_hw.copy() if e_mask is None else np.logical_or(e_mask, m_hw)
                         del enc_in, pv, img_embs
                         enc_in = pv = img_embs = None
-                rep.extra.update({"frames": len(by_fi), "rescued": len(rescued)})
-                vram_rep = rep.to_dict()
+                rep.extra.update({"frames": len(ready_by_fi), "rescued": len(rescued)})
             finally:
                 del enc_in, pv, img_embs, p_enc, out, model, proc, bundle
+        # Capture stage telemetry AFTER `with mh.stage(...)` exits so peak VRAM & elapsed_sec are populated!
+        vram_rep = rep.to_dict()
     except Exception as exc:
-        logger.warning("SAM 2.1 HOI mask-offset rescue skipped (%s)", exc)
-        return [], {"backend": "failed", "error": str(exc), "rescued": 0}
+        sam_err = str(exc)
+        logger.warning("SAM 2.1 HOI mask-offset rescue skipped (%s)", sam_err)
+
+    if sam_err is not None:
+        import gc
+
+        gc.collect()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        return [], {"backend": "failed", "error": sam_err, "rescued": 0}
 
     return rescued, {
         "backend": "sam2_mask_offset_bf16",

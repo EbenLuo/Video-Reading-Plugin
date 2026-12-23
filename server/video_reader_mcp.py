@@ -662,7 +662,13 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
             reid_cnt = int(ents.get("cross_cut_reid_count") or 0)
             hand_cnt = int(ents.get("hand_interacted_count") or 0)
             shot_cnt = int(ents.get("shot_count") or 1)
+            det_be = str(ents.get("detector_backend") or "")
+            hoi_be = str(ents.get("hoi_backend") or "")
             extra_bits = [f"共 {ents.get('entity_count', len(all_ents))} 个实体", f"跨遮挡重现 `{ents.get('total_occlusion_reentries', 0)}` 次"]
+            if det_be and det_be != "none":
+                extra_bits.append(f"检测 `{det_be}`")
+            if hoi_be and hoi_be != "none":
+                extra_bits.append(f"HOI `{hoi_be}`")
             if shot_cnt >= 2 or reid_cnt > 0:
                 extra_bits.append(f"跨切镜 Re-ID 保号 `{reid_cnt}` 次（`{shot_cnt}` 镜头，`{ents.get('reid_backend', 'n/a')}`）")
             if hand_cnt > 0:
@@ -1136,7 +1142,7 @@ def read_video_segment(
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
-        track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"cup, wrench"`）；留空或传入 `"auto"` 且 `zoom_mode="l3_track"` 时自动启用**无提示实体发现**（基于相机解耦运动显著性与通用超类自动锁定目标并跨切镜 Re-ID 保号；注：手物交互 HOI 为实验特性，实拍裸手视频主要依赖运动与通用语义发现）；传入具体词表时自动拉起 L3 Tier-2 跨遮挡与跨切镜追踪（无 GPU Worker 时自动优雅回退至路线 A）
+        track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"cup, wrench"`）；留空或传入 `"auto"` 且 `zoom_mode="l3_track"` 时自动启用**4,585 类开放世界无提示实体发现与双域实拍手物交互（HOI）追踪**（`yoloe-26s-seg-pf` + `MediaPipe HandLandmarker` + `yolo26n-pose` + 相机解耦运动显著性 + 跨切镜视觉 Re-ID 保号，无新权重时自动优雅回退至 `yoloe-11s-seg` 超类发现）；传入具体词表时自动拉起 L3 Tier-2 跨遮挡与跨切镜追踪（无 GPU Worker 时自动优雅回退至路线 A）
         prediction: 可选，先猜后看（Predict–Verify）协议：在读取本段前写下你的 1~2 句预期，引擎将自动把它与本段实际发生的视觉事件、音画矛盾和代码变更做对照
     """
     session = _load_cached_session(video_key.strip())
