@@ -56,33 +56,8 @@ if str(_SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(_SERVER_DIR))
 
 from l3.config import apply_l3_cache_env, get_l3_paths  # noqa: E402
+from l3.json_utils import sanitize_json as _sanitize_json  # noqa: E402
 from l3.model_host import ModelHost, get_model_host  # noqa: E402
-
-
-def _sanitize_json(obj: Any) -> Any:
-    """Converts Path/NumPy/non-finite float values into strict RFC-8259 JSON-safe primitives."""
-    if obj is None or isinstance(obj, (bool, int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    # NumPy scalar / array compatibility without importing numpy eagerly
-    if hasattr(obj, "item") and callable(obj.item) and getattr(obj, "ndim", 0) == 0:
-        try:
-            return _sanitize_json(obj.item())
-        except Exception:
-            pass
-    if hasattr(obj, "tolist") and callable(obj.tolist):
-        try:
-            return _sanitize_json(obj.tolist())
-        except Exception:
-            pass
-    return str(obj)
 
 
 def _write_proto(payload: dict[str, Any]) -> bool:

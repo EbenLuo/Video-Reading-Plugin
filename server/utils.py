@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 import sys
 from dataclasses import dataclass
@@ -72,9 +73,12 @@ class ResolvedVideoTarget:
 
 def format_timestamp(seconds: float | int | None) -> str:
     """Formats seconds into MM:SS or HH:MM:SS (uses int truncation consistent with deep-link ?t=)."""
-    if seconds is None or seconds < 0:
+    if seconds is None:
         return "00:00"
-    total = int(float(seconds))
+    val = float(seconds)
+    if not math.isfinite(val) or val < 0:
+        return "00:00"
+    total = int(val)
     hrs, rem = divmod(total, 3600)
     mins, secs = divmod(rem, 60)
     if hrs > 0:
@@ -83,13 +87,18 @@ def format_timestamp(seconds: float | int | None) -> str:
 
 
 def parse_timestamp_str(ts: str) -> float:
-    """Parses 'MM:SS', 'HH:MM:SS', or numeric seconds string into float seconds."""
+    """Parses 'MM:SS', 'HH:MM:SS', or numeric seconds string into finite float seconds."""
     ts = ts.strip()
     if not ts:
         return 0.0
     if ":" not in ts:
-        return float(ts.rstrip("sS"))
+        val = float(ts.rstrip("sS"))
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite timestamp: {ts!r}")
+        return val
     parts = [float(p) for p in ts.split(":")]
+    if not all(math.isfinite(p) for p in parts):
+        raise ValueError(f"Non-finite timestamp: {ts!r}")
     if len(parts) == 2:
         return parts[0] * 60 + parts[1]
     if len(parts) == 3:
@@ -99,7 +108,8 @@ def parse_timestamp_str(ts: str) -> float:
 
 def build_timestamp_url(target: ResolvedVideoTarget, seconds: float | int) -> str:
     """Builds a clickable deep-link URL jumping directly to `seconds`."""
-    sec = max(0, int(seconds))
+    val = float(seconds)
+    sec = 0 if (not math.isfinite(val) or val < 0) else int(val)
     if target.platform == "youtube":
         return f"https://www.youtube.com/watch?v={target.video_id}&t={sec}s"
     if target.platform == "bilibili":

@@ -18,6 +18,7 @@ import numpy as np
 from .audio_events import AudioAnalysisResult, analyze_audio_events, match_onset_visual_clicks
 from .camera_motion import CameraMotionReport, analyze_camera_motion
 from .config import apply_l3_cache_env
+from .json_utils import dumps_strict_json
 from .media_io import decode_audio_to_16k_mono, decode_video_rgb_pts
 from .model_host import ModelHost, get_model_host
 from .semantic_index import (
@@ -255,5 +256,5 @@ def run_tier1_index(
         },
     }
     json_path = out_p / "l3_tier1.json"
-    json_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    json_path.write_text(dumps_strict_json(manifest, indent=2), encoding="utf-8")
     return manifest

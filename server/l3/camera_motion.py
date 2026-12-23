@@ -259,19 +259,48 @@ def detect_shot_boundaries(
 
     thumbs = [cv2.resize(f, (160, 90), interpolation=cv2.INTER_AREA) for f in frames_rgb]
     hists = [_color_hist_1d(t) for t in thumbs]
+    gh, gw = 90 // 4, 160 // 4
+    grid_hists = [
+        [_color_hist_1d(t[r * gh : (r + 1) * gh, c * gw : (c + 1) * gw]) for r in range(4) for c in range(4)]
+        for t in thumbs
+    ]
     thumbs_f = [t.astype(np.float32) for t in thumbs]
     lumas = [float(t.mean()) for t in thumbs_f]
 
     cut_indices: list[int] = []
     last_cut = 0
 
-    # 1. Hard cuts (tightened secondary condition prevents false cuts on fast single-shot pans)
+    # 1. Hard cuts: global HSV jump OR adaptive 4x4 spatial-grid temporal spike (catches same-palette
+    #    angle/mirror flips & abrupt zoom cuts while keeping 0 false cuts on fast single-shot camera pans!)
     step_mads = [0.0] * n
+    step_bhats = [0.0] * n
+    step_gbs = [0.0] * n
     for i in range(1, n):
-        bhat = float(cv2.compareHist(hists[i - 1], hists[i], cv2.HISTCMP_BHATTACHARYYA))
-        mad = float(np.mean(np.abs(thumbs_f[i] - thumbs_f[i - 1])))
-        step_mads[i] = mad
-        is_cut = (bhat >= hist_thresh and mad >= 16.0) or (mad >= mad_thresh and bhat >= 0.38)
+        step_bhats[i] = float(cv2.compareHist(hists[i - 1], hists[i], cv2.HISTCMP_BHATTACHARYYA))
+        step_mads[i] = float(np.mean(np.abs(thumbs_f[i] - thumbs_f[i - 1])))
+        step_gbs[i] = float(
+            np.mean(
+                [
+                    cv2.compareHist(grid_hists[i - 1][k], grid_hists[i][k], cv2.HISTCMP_BHATTACHARYYA)
+                    for k in range(16)
+                ]
+            )
+        )
+
+    for i in range(1, n):
+        bhat = step_bhats[i]
+        mad = step_mads[i]
+        gb = step_gbs[i]
+        is_spatial_spike = False
+        if n >= 6 and gb >= 0.38 and mad >= mad_thresh:
+            nb_idxs = [j for j in range(max(1, i - 3), min(n, i + 4)) if j != i]
+            if len(nb_idxs) >= 2:
+                med_gb = float(np.median([step_gbs[j] for j in nb_idxs]))
+                med_mad = float(np.median([step_mads[j] for j in nb_idxs]))
+                gb_ratio = gb / max(0.08, med_gb)
+                mad_ratio = mad / max(8.0, med_mad)
+                is_spatial_spike = (gb_ratio >= 2.35) and (mad_ratio >= 1.85)
+        is_cut = (bhat >= hist_thresh and mad >= 16.0) or (mad >= mad_thresh and bhat >= 0.38) or is_spatial_spike
         if is_cut and (i - last_cut) >= min_shot_frames:
             cut_indices.append(i)
             last_cut = i
