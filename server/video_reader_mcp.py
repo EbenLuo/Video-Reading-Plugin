@@ -605,19 +605,38 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
         if flow.get("overlay_path"):
             lines.append(f"  - 光流热力叠加图: `{flow['overlay_path']}`")
     if ents and ents.get("entities"):
-        lines.append(
-            f"- **开放词表跨遮挡实体追踪（`{ents.get('backend')}`，共 {ents.get('entity_count', 0)} 个实体，跨遮挡重现 `{ents.get('total_occlusion_reentries', 0)}` 次）**:"
-        )
+        d_mode = str(ents.get("discovery_mode") or "explicit_prompt")
+        d_mode_zh = "无提示自动实体发现" if d_mode == "prompt_free_auto" else "开放词表指定追踪"
+        reid_cnt = int(ents.get("cross_cut_reid_count") or 0)
+        hand_cnt = int(ents.get("hand_interacted_count") or 0)
+        shot_cnt = int(ents.get("shot_count") or 1)
+        extra_bits = [f"共 {ents.get('entity_count', 0)} 个实体", f"跨遮挡重现 `{ents.get('total_occlusion_reentries', 0)}` 次"]
+        if shot_cnt >= 2 or reid_cnt > 0:
+            extra_bits.append(f"跨切镜 Re-ID 保号 `{reid_cnt}` 次（`{shot_cnt}` 镜头，`{ents.get('reid_backend', 'n/a')}`）")
+        if hand_cnt > 0:
+            extra_bits.append(f"手部交互目标 `{hand_cnt}` 个")
+        lines.append(f"- **{d_mode_zh}与跨镜头追踪（`{ents.get('backend')}`，{'，'.join(extra_bits)}）**:")
         for e in ents["entities"][:6]:
             occ = e.get("occlusion_events") or []
+            reid_evs = e.get("cross_cut_reid_events") or []
+            src = str(e.get("discovery_source") or "")
+            src_tag = f" | 来源 `{src}`" if src else ""
+            hand_tag = " | 🖐 **被手触碰/操作**" if e.get("hand_touched") else ""
+            shots_p = e.get("shot_ids_present") or []
+            shot_tag = f" | 出现镜头 `{'→'.join(f'S{s}' for s in shots_p)}`" if len(shots_p) >= 2 else ""
             occ_note = (
                 f" | **跨遮挡重现 {len(occ)} 次**（如 `{format_timestamp(occ[0]['disappeared_t'])}→{format_timestamp(occ[0]['reappeared_t'])}`）"
                 if occ
                 else ""
             )
+            reid_note = (
+                f" | **跨切镜保号 {len(reid_evs)} 次**（如 `S{reid_evs[0]['from_shot']}→S{reid_evs[0]['to_shot']}` @ `{format_timestamp(float(reid_evs[0]['cut_t']))}` `sim={reid_evs[0]['similarity']}`）"
+                if reid_evs
+                else ""
+            )
             lines.append(
                 f"  - **#{e['obj_id']} `{e['label']}`**: 可见率 `{int(round(float(e['visible_ratio']) * 100))}%` | "
-                f"方向 `{e['direction']}` | 平均面积 `{e['mean_area_pct']}%`{occ_note}"
+                f"方向 `{e['direction']}` | 平均面积 `{e['mean_area_pct']}%`{src_tag}{hand_tag}{shot_tag}{occ_note}{reid_note}"
             )
         if ents.get("overlay_path"):
             lines.append(f"  - 实体掩码核验拼图: `{ents['overlay_path']}`")
@@ -1044,11 +1063,11 @@ def read_video_segment(
         include_keyframes: 是否列出该时间段关联的高清关键帧图片路径（默认 True）
         zoom_timestamps: 可选视觉放大镜与高密动作连拍参数：支持逗号分隔时间点（如 "01:52, 06:29"）或亚秒级动作连拍区间（如 "08:47-08:50@0.25" 或 "120-140:5"，步长最低 0.1s、最多 36 帧，>=4 帧自动合成连拍接触表）
         zoom_region: 可选空间区域放大裁剪参数，配合 `zoom_timestamps` 使用：支持方位词（如 `"右下"`、`"中央"`、`"bottom-right"`）或归一化边界框 `"x0,y0,x1,y1"`（如 `"0.5,0.65,1.0,1.0"`）
-        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`、`"clip"`、`"motion"`、`"panorama"`、`"frames"`，以及可选 L3 GPU 模式 `"l3_track"`（开放词表 YOLOE + SAM 2.1 跨遮挡追踪 + CoTracker3 长程点追踪 + 相机解耦光流 + 原生切片包）与 `"l3_bundle"`（快速导出带音轨 H.264/AAC + 0.25x 慢放 + 全跨度联系表 + Sidecar）
+        zoom_mode: 连拍视觉合成模式，默认 `"auto"`（2 帧局部变化自动输出结构化区域文本/色彩 Diff；滚动自动拼接全景图；>=3 帧连续动作自动合成运动残影轨迹图或光标点击追踪）；可选 `"diff"`、`"clip"`、`"motion"`、`"panorama"`、`"frames"`，以及可选 L3 GPU 模式 `"l3_track"`（支持无提示自动发现运动显著/被手触碰的未知物体 + 跨切镜视觉 Re-ID 保号 + SAM 2.1 跨遮挡追踪 + CoTracker3 长程点追踪 + 相机解耦光流 + 原生切片包）与 `"l3_bundle"`（快速导出带音轨 H.264/AAC + 0.25x 慢放 + 全跨度联系表 + Sidecar）
         layout: 输出排版模式，默认 `"interleaved"`（按时间轴交织输出逐字稿、视觉事件流、视觉活跃度曲线与关键帧）；传入 `"classic"` 恢复传统分离式输出
         cookies_from_browser: 可选浏览器名称以加载登录 Cookie（留空时自动复用 `prepare_full_video` 阶段或 `${PLUGIN_DATA}/config.json` 配置）
         cookie_file: 可选 Netscape cookies.txt 路径（留空时自动读取 `${PLUGIN_DATA}/config.json`）
-        track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"hand, wrench"`），传入时配合 `zoom_timestamps` 自动拉起 L3 Tier-2 跨遮挡实体追踪（无 GPU Worker 时自动优雅回退至路线 A）
+        track_entities: 可选，逗号分隔的开放词表目标实体提示词（如 `"person, bicycle"`、`"hand, wrench"`）；留空或传入 `"auto"` 且 `zoom_mode="l3_track"` 时自动启用**无提示实体发现**（自动锁定运动显著与被手触碰的未知物体，并跨切镜 Re-ID 保号）；传入具体词表时自动拉起 L3 Tier-2 跨遮挡与跨切镜追踪（无 GPU Worker 时自动优雅回退至路线 A）
         prediction: 可选，先猜后看（Predict–Verify）协议：在读取本段前写下你的 1~2 句预期，引擎将自动把它与本段实际发生的视觉事件、音画矛盾和代码变更做对照
     """
     session = _load_cached_session(video_key.strip())

@@ -558,6 +558,53 @@ def build_siglip2_index(
     return index, report.to_dict()
 
 
+def encode_siglip2_images(
+    images_rgb: list[np.ndarray],
+    *,
+    model_id: str = DEFAULT_SIGLIP2_MODEL_ID,
+    max_num_patches: int = 128,
+    batch_size: int = 16,
+    use_gpu: bool = True,
+    host: ModelHost | None = None,
+    unload_after: bool = True,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Encodes arbitrary RGB image crops into L2-normalized SigLIP 2 embeddings (for cross-cut Re-ID)."""
+    import torch
+
+    if not images_rgb:
+        return np.zeros((0, 768), dtype=np.float32), {"backend": "none", "num_crops": 0}
+    mh = host or get_model_host()
+    on_gpu = bool(use_gpu and torch.cuda.is_available())
+    device = "cuda" if on_gpu else "cpu"
+    pil_imgs = [Image.fromarray(np.ascontiguousarray(img)) for img in images_rgb]
+    bs = max(1, int(batch_size))
+
+    chunks: list[np.ndarray] = []
+    with mh.stage(
+        "p2_siglip2_reid_crops",
+        model_id,
+        lambda: _load_siglip2_bundle(model_id, device=device),
+        on_gpu=on_gpu,
+        unload_after=unload_after,
+    ) as (bundle, report):
+        model = bundle["model"]
+        proc = bundle["processor"]
+        dtype = bundle["dtype"]
+        with torch.inference_mode():
+            for i in range(0, len(pil_imgs), bs):
+                batch = pil_imgs[i : i + bs]
+                inputs = proc(images=batch, return_tensors="pt", max_num_patches=int(max_num_patches))
+                inputs = {k: v.to(device) for k, v in inputs.items()}
+                if "pixel_values" in inputs and on_gpu:
+                    inputs["pixel_values"] = inputs["pixel_values"].to(dtype)
+                feats = _extract_feature_tensor(model.get_image_features(**inputs))
+                arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float32)
+                chunks.append(arr)
+        report.extra.update({"num_crops": len(pil_imgs), "max_num_patches": int(max_num_patches)})
+    embs = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 768), dtype=np.float32)
+    return embs, report.to_dict()
+
+
 def encode_siglip2_texts(
     queries: list[str],
     *,

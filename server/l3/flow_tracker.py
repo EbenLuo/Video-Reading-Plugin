@@ -135,12 +135,26 @@ def _extract_residual_proposals(
     *,
     min_mag_px: float = 2.5,
     max_boxes: int = 5,
+    border_suppress: bool = False,
+    max_area_pct: float = 65.0,
 ) -> list[dict[str, Any]]:
     """Extracts normalized foreground moving-object bounding boxes from residual flow magnitude."""
     h, w = resid_mag_hw.shape[:2]
-    p92 = float(np.percentile(resid_mag_hw, 92))
-    thresh = max(min_mag_px, p92 * 0.75)
-    mask = (resid_mag_hw >= thresh).astype(np.uint8)
+    work = resid_mag_hw
+    if border_suppress:
+        # Suppress narrow frame-edge disocclusion strips caused by fast camera panning
+        margin = max(2, int(round(0.025 * min(h, w))))
+        if margin * 2 < min(h, w) - 8:
+            work = resid_mag_hw.copy()
+            work[:margin, :] = 0.0
+            work[-margin:, :] = 0.0
+            work[:, :margin] = 0.0
+            work[:, -margin:] = 0.0
+    p92 = float(np.percentile(work, 92))
+    active_vals = work[work >= min_mag_px]
+    core_thr = float(np.percentile(active_vals, 35)) if active_vals.size >= 36 else min_mag_px
+    thresh = max(min_mag_px, p92 * 0.75, core_thr)
+    mask = (work >= thresh).astype(np.uint8)
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
@@ -151,11 +165,14 @@ def _extract_residual_proposals(
         area = int(stats[cc, cv2.CC_STAT_AREA])
         if area < min_area:
             continue
+        area_pct = 100.0 * area / float(h * w)
+        if area_pct > float(max_area_pct):
+            continue
         x0 = int(stats[cc, cv2.CC_STAT_LEFT])
         y0 = int(stats[cc, cv2.CC_STAT_TOP])
         bw = int(stats[cc, cv2.CC_STAT_WIDTH])
         bh = int(stats[cc, cv2.CC_STAT_HEIGHT])
-        patch_mag = float(resid_mag_hw[y0 : y0 + bh, x0 : x0 + bw].mean())
+        patch_mag = float(work[y0 : y0 + bh, x0 : x0 + bw].mean())
         proposals.append(
             {
                 "bbox_norm": [
@@ -164,7 +181,7 @@ def _extract_residual_proposals(
                     round((x0 + bw) / float(w), 4),
                     round((y0 + bh) / float(h), 4),
                 ],
-                "area_pct": round(100.0 * area / float(h * w), 2),
+                "area_pct": round(area_pct, 2),
                 "mean_residual_px": round(patch_mag, 2),
             }
         )
@@ -326,6 +343,7 @@ def compute_dense_residual_flow(
     best_p95 = -1.0
     best_resid_flow: np.ndarray | None = None
     best_proposals: list[dict[str, Any]] = []
+    frame_proposals: list[dict[str, Any]] = []
 
     cuts = [float(c) for c in (cut_timestamps or [])]
 
@@ -343,17 +361,38 @@ def compute_dense_residual_flow(
             vals = rmag_hw.ravel()
         p95 = float(np.percentile(vals, 95)) if vals.size else 0.0
         area_pct = float(np.mean(vals >= 2.0) * 100.0) if vals.size else 0.0
+        props_k: list[dict[str, Any]] = []
         if not is_cut_pair:
             cam_mags.append(c_mag)
             resid_mags.append(r_mag)
             resid_p95s.append(p95)
             area_pcts.append(area_pct)
+            if p95 >= 1.8:
+                props_k = _extract_residual_proposals(
+                    rmag_hw,
+                    min_mag_px=2.0,
+                    max_boxes=4,
+                    border_suppress=(c_mag >= 2.0),
+                )
+                if props_k:
+                    frame_proposals.append(
+                        {
+                            "frame_idx": int(k + 1),
+                            "t": round(float(timestamps[k + 1]), 3),
+                            "p95_px": round(p95, 2),
+                            "camera_flow_px": round(c_mag, 2),
+                            "proposals": props_k,
+                        }
+                    )
         if (not is_cut_pair and p95 > best_p95) or best_resid_flow is None:
             if not is_cut_pair:
                 best_p95 = p95
             best_idx = k
             best_resid_flow = resid
-            best_proposals = _extract_residual_proposals(rmag_hw)
+            best_proposals = props_k if props_k else _extract_residual_proposals(
+                rmag_hw,
+                border_suppress=(c_mag >= 2.0),
+            )
 
     saved_overlay: str | None = None
     if overlay_path is not None and best_resid_flow is not None:
@@ -371,6 +410,7 @@ def compute_dense_residual_flow(
         "peak_residual_t": round(float(timestamps[best_idx + 1]), 3),
         "moving_area_pct_mean": round(float(np.mean(area_pcts)) if area_pcts else 0.0, 2),
         "proposals": best_proposals,
+        "frame_proposals": frame_proposals,
         "overlay_path": saved_overlay,
         "vram_telemetry": vram_report,
         "elapsed_sec": round(time.perf_counter() - t0, 3),

@@ -19,10 +19,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .auto_reid import track_entities_auto_reid
 from .camera_motion import analyze_camera_motion, compute_static_ui_mask
 from .clip_bundle import export_clip_bundle
 from .config import apply_l3_cache_env
-from .entity_tracker import has_explicit_prompts, track_entities_open_vocab
+from .entity_tracker import has_explicit_prompts
 from .flow_tracker import compute_dense_residual_flow, track_points_cotracker3
 from .media_io import decode_video_rgb_pts
 from .model_host import ModelHost, get_model_host
@@ -105,14 +106,17 @@ def run_tier2_window_analysis(
             overlay_path=out_p / "flow_overlay.jpg",
         )
 
-    # Stage 3: P2 Tier-2 Open-Vocab Entity Detection (YOLOE) + Cross-Occlusion Mask Tracking (SAM 2.1)
+    # Stage 3: P2 Tier-2 Prompt-Free Auto-Entity Discovery (or Open-Vocab) + Shot-Aware Cross-Cut Re-ID
     entity_res: dict[str, Any] = {}
     entity_query_pts: list[tuple[int, float, float]] | None = None
     if run_entities:
-        entity_res = track_entities_open_vocab(
+        entity_res = track_entities_auto_reid(
             frames_rgb,
             ts_list,
             prompts=entity_prompts,
+            shots=[s.to_dict() for s in cam_rep.shots],
+            cut_timestamps=cam_rep.cut_timestamps,
+            flow_frame_proposals=flow_res.get("frame_proposals") or [],
             use_gpu=use_gpu,
             host=mh,
             overlay_path=out_p / "entities_overlay.jpg",
@@ -192,6 +196,7 @@ def run_tier2_window_analysis(
         flow_res.get("vram_telemetry") or {},
         (entity_res.get("detection_meta") or {}).get("vram_telemetry") or {},
         entity_res.get("vram_telemetry") or {},
+        entity_res.get("reid_vram_telemetry") or {},
         tracks_res.get("vram_telemetry") or {},
     ):
         for k in ("torch_peak_reserved_mb", "nvml_device_delta_mb"):

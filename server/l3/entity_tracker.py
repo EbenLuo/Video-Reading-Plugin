@@ -91,15 +91,23 @@ def _direction_label(dx: float, dy: float, thresh: float = 0.03) -> str:
     return "down-right"
 
 
+_AUTO_PROMPT_TOKENS = {"auto", "auto_discover", "prompt_free"}
+
+
 def has_explicit_prompts(prompts: str | list[str] | None) -> bool:
-    """Returns True only when the caller supplied at least one non-empty prompt token."""
+    """Returns True only when the caller supplied at least one explicit non-auto prompt token."""
     if prompts is None:
         return False
     if isinstance(prompts, str):
         items = [p.strip() for p in prompts.replace(";", ",").replace("，", ",").split(",")]
     else:
         items = [str(p).strip() for p in prompts]
-    return any(bool(x) for x in items)
+    cleaned = [x for x in items if x]
+    if not cleaned:
+        return False
+    if all(x.lower() in _AUTO_PROMPT_TOKENS for x in cleaned):
+        return False
+    return True
 
 
 def parse_entity_prompts(prompts: str | list[str] | None) -> list[str]:
@@ -316,14 +324,35 @@ def _render_entities_overlay(
     out_path: Path,
     *,
     max_tiles: int = 6,
+    shot_ids_by_frame: list[int] | None = None,
 ) -> Path:
     """Renders a 2x3 / 1xN keyframe contact sheet overlaid with identity-locked entity masks & labels."""
     n = len(frames_rgb)
-    tile_idxs = (
-        np.linspace(0, n - 1, min(n, max_tiles)).round().astype(int).tolist()
-        if n > 0
-        else []
-    )
+    if n == 0:
+        tile_idxs: list[int] = []
+    elif shot_ids_by_frame and len(set(shot_ids_by_frame)) >= 2 and n > max_tiles:
+        # Guarantee every shot gets at least 1 representative tile so cross-cut Re-ID is visibly verifiable
+        by_shot: dict[int, list[int]] = {}
+        for fi, sid in enumerate(shot_ids_by_frame):
+            by_shot.setdefault(int(sid), []).append(fi)
+        picked: list[int] = []
+        shots_ordered = sorted(by_shot.keys())
+        per_shot = max(1, max_tiles // len(shots_ordered))
+        for sid in shots_ordered:
+            f_list = by_shot[sid]
+            k_pick = min(len(f_list), per_shot)
+            idxs = np.linspace(0, len(f_list) - 1, k_pick).round().astype(int).tolist()
+            picked.extend(f_list[i] for i in idxs)
+        # Backfill if slots remain
+        if len(picked) < min(n, max_tiles):
+            for fi in np.linspace(0, n - 1, min(n, max_tiles)).round().astype(int).tolist():
+                if fi not in picked:
+                    picked.append(fi)
+                if len(picked) >= min(n, max_tiles):
+                    break
+        tile_idxs = sorted(set(picked))[:max_tiles]
+    else:
+        tile_idxs = np.linspace(0, n - 1, min(n, max_tiles)).round().astype(int).tolist()
     tile_w = 384
     h0, w0 = frames_rgb[0].shape[:2]
     tile_h = max(120, int(round(tile_w * h0 / float(max(1, w0)))))
@@ -364,7 +393,12 @@ def _render_entities_overlay(
             draw.rectangle([x0, ty, min(fw - 1, x0 + tw + 8), min(fh - 1, ty + th + 4)], fill=(0, 0, 0))
             draw.text((x0 + 4, ty + 1), tag, fill=col, font=font_lbl)
 
-        ts_tag = f"f{fi:02d} [{timestamps[fi]:.2f}s]"
+        shot_prefix = (
+            f"S{shot_ids_by_frame[fi]} "
+            if (shot_ids_by_frame is not None and fi < len(shot_ids_by_frame))
+            else ""
+        )
+        ts_tag = f"{shot_prefix}f{fi:02d} [{timestamps[fi]:.2f}s]"
         ts_b = draw.textbbox((0, 0), ts_tag, font=font_ts)
         draw.rectangle([4, 4, min(fw - 1, 14 + (ts_b[2] - ts_b[0])), min(fh - 1, 10 + (ts_b[3] - ts_b[1]))], fill=(0, 0, 0))
         draw.text((8, 6), ts_tag, fill=(255, 235, 130), font=font_ts)
@@ -432,6 +466,7 @@ def propagate_entities_sam2(
     host: ModelHost | None = None,
     overlay_path: str | Path | None = None,
     return_masks: bool = False,
+    unload_after: bool = True,
 ) -> dict[str, Any]:
     """Propagates seed boxes through a video clip using HF `Sam2VideoModel` (CPU state offload, BF16).
 
@@ -486,7 +521,7 @@ def propagate_entities_sam2(
                     model_id,
                     lambda: _load_sam2_video_bundle(model_id, device="cuda"),
                     on_gpu=True,
-                    unload_after=True,
+                    unload_after=unload_after,
                 ) as (bundle, rep):
                     model = bundle["model"]
                     proc = bundle["processor"]
