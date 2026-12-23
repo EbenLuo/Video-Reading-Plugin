@@ -573,6 +573,25 @@ def _format_l3_tier1_markdown(t1: dict[str, Any], target: ResolvedVideoTarget, r
     return "\n".join(lines)
 
 
+_L3_AUTO_ENTITY_TOKENS = {"auto", "auto_discover", "prompt_free"}
+
+
+def _parse_explicit_track_entities(raw: str) -> list[str]:
+    """Extracts explicit non-auto entity prompts (returns `[]` for empty, punctuation-only, or `"auto"`)."""
+    toks = [t.strip() for t in (raw or "").replace(";", ",").replace("，", ",").split(",") if t.strip()]
+    explicit = [t for t in toks if t.lower() not in _L3_AUTO_ENTITY_TOKENS]
+    if not explicit:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in explicit:
+        low = t.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(t)
+    return out
+
+
 def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -> str:
     win = t2.get("window") or {}
     st = float(win.get("start_sec", 0.0))
@@ -584,9 +603,17 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
     bundle = t2.get("clip_bundle") or {}
     tel = t2.get("telemetry") or {}
 
+    is_bundle_only = bool(bundle) and (not cam) and (not flow) and (not ents) and (not pts)
+    header_title = "L3 Tier-2 深度动态追踪与原生切片包"
+    meta_parts: list[str] = []
+    if cam.get("dominant_mode"):
+        meta_parts.append(f"**相机模式**: `{cam.get('dominant_mode')}`")
+    meta_parts.append(f"**耗时**: `{tel.get('total_elapsed_sec', 0)}s`")
+    if not is_bundle_only:
+        meta_parts.append(f"**峰值显存**: `{tel.get('max_stage_vram_mb', 0)} MB`")
     lines = [
-        f"\n## L3 Tier-2 深度动态追踪与原生切片包（[`{format_timestamp(st)} → {format_timestamp(en)}`]({build_timestamp_url(target, st)})）",
-        f"- **相机模式**: `{cam.get('dominant_mode', 'unknown')}` | **耗时**: `{tel.get('total_elapsed_sec', 0)}s` | **峰值显存**: `{tel.get('max_stage_vram_mb', 0)} MB`",
+        f"\n## {header_title}（[`{format_timestamp(st)} → {format_timestamp(en)}`]({build_timestamp_url(target, st)})）",
+        "- " + " | ".join(meta_parts),
     ]
     if bundle:
         if bundle.get("clip_path"):
@@ -598,48 +625,74 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
         if bundle.get("sidecar_path"):
             lines.append(f"- **结构化 Sidecar JSON**: `{bundle['sidecar_path']}`")
     if flow and flow.get("pair_count"):
+        pk_t = float(flow.get("peak_residual_t", st))
         lines.append(
             f"- **相机解耦密集光流（`{flow.get('backend')}`）**: 相机位移均值 `{flow.get('mean_camera_flow_px')}px` → "
-            f"前景残差均值 `{flow.get('mean_residual_flow_px')}px`（峰值 `{flow.get('peak_residual_flow_px')}px` @ `{format_timestamp(float(flow.get('peak_residual_t', st)))}`）"
+            f"前景残差均值 `{flow.get('mean_residual_flow_px')}px`（峰值 `{flow.get('peak_residual_flow_px')}px` @ [{format_timestamp(pk_t)}]({build_timestamp_url(target, pk_t)})）"
         )
         if flow.get("overlay_path"):
             lines.append(f"  - 光流热力叠加图: `{flow['overlay_path']}`")
-    if ents and ents.get("entities"):
+    if ents and (ents.get("entities") is not None or ents.get("backend")):
         d_mode = str(ents.get("discovery_mode") or "explicit_prompt")
-        d_mode_zh = "无提示自动实体发现" if d_mode == "prompt_free_auto" else "开放词表指定追踪"
-        reid_cnt = int(ents.get("cross_cut_reid_count") or 0)
-        hand_cnt = int(ents.get("hand_interacted_count") or 0)
-        shot_cnt = int(ents.get("shot_count") or 1)
-        extra_bits = [f"共 {ents.get('entity_count', 0)} 个实体", f"跨遮挡重现 `{ents.get('total_occlusion_reentries', 0)}` 次"]
-        if shot_cnt >= 2 or reid_cnt > 0:
-            extra_bits.append(f"跨切镜 Re-ID 保号 `{reid_cnt}` 次（`{shot_cnt}` 镜头，`{ents.get('reid_backend', 'n/a')}`）")
-        if hand_cnt > 0:
-            extra_bits.append(f"手部交互目标 `{hand_cnt}` 个")
-        lines.append(f"- **{d_mode_zh}与跨镜头追踪（`{ents.get('backend')}`，{'，'.join(extra_bits)}）**:")
-        for e in ents["entities"][:6]:
-            occ = e.get("occlusion_events") or []
-            reid_evs = e.get("cross_cut_reid_events") or []
-            src = str(e.get("discovery_source") or "")
-            src_tag = f" | 来源 `{src}`" if src else ""
-            hand_tag = " | 🖐 **被手触碰/操作**" if e.get("hand_touched") else ""
-            shots_p = e.get("shot_ids_present") or []
-            shot_tag = f" | 出现镜头 `{'→'.join(f'S{s}' for s in shots_p)}`" if len(shots_p) >= 2 else ""
-            occ_note = (
-                f" | **跨遮挡重现 {len(occ)} 次**（如 `{format_timestamp(occ[0]['disappeared_t'])}→{format_timestamp(occ[0]['reappeared_t'])}`）"
-                if occ
-                else ""
+        d_mode_zh = (
+            "无提示自动实体发现"
+            if d_mode == "prompt_free_auto"
+            else ("混合自动+词表追踪" if d_mode == "hybrid_auto" else "开放词表指定追踪")
+        )
+        all_ents = ents.get("entities") or []
+        if not all_ents:
+            lines.append(f"- **{d_mode_zh}（`{ents.get('backend', 'none')}`）**: 本窗口未发现可稳定追踪的目标实体（0 个）。")
+        else:
+            reid_cnt = int(ents.get("cross_cut_reid_count") or 0)
+            hand_cnt = int(ents.get("hand_interacted_count") or 0)
+            shot_cnt = int(ents.get("shot_count") or 1)
+            extra_bits = [f"共 {ents.get('entity_count', len(all_ents))} 个实体", f"跨遮挡重现 `{ents.get('total_occlusion_reentries', 0)}` 次"]
+            if shot_cnt >= 2 or reid_cnt > 0:
+                extra_bits.append(f"跨切镜 Re-ID 保号 `{reid_cnt}` 次（`{shot_cnt}` 镜头，`{ents.get('reid_backend', 'n/a')}`）")
+            if hand_cnt > 0:
+                extra_bits.append(f"手部交互目标 `{hand_cnt}` 个")
+            lines.append(f"- **{d_mode_zh}与跨镜头追踪（`{ents.get('backend')}`，{'，'.join(extra_bits)}）**:")
+            # Prioritize high-salience entities (hand-touched -> cross-cut Re-ID -> visibility) so truncation never hides key hits!
+            ranked_ents = sorted(
+                all_ents,
+                key=lambda e: (
+                    1 if e.get("hand_touched") else 0,
+                    len(e.get("cross_cut_reid_events") or []),
+                    len(e.get("occlusion_events") or []),
+                    float(e.get("visible_ratio") or 0.0),
+                ),
+                reverse=True,
             )
-            reid_note = (
-                f" | **跨切镜保号 {len(reid_evs)} 次**（如 `S{reid_evs[0]['from_shot']}→S{reid_evs[0]['to_shot']}` @ `{format_timestamp(float(reid_evs[0]['cut_t']))}` `sim={reid_evs[0]['similarity']}`）"
-                if reid_evs
-                else ""
-            )
-            lines.append(
-                f"  - **#{e['obj_id']} `{e['label']}`**: 可见率 `{int(round(float(e['visible_ratio']) * 100))}%` | "
-                f"方向 `{e['direction']}` | 平均面积 `{e['mean_area_pct']}%`{src_tag}{hand_tag}{shot_tag}{occ_note}{reid_note}"
-            )
-        if ents.get("overlay_path"):
-            lines.append(f"  - 实体掩码核验拼图: `{ents['overlay_path']}`")
+            for e in ranked_ents[:6]:
+                occ = e.get("occlusion_events") or []
+                reid_evs = e.get("cross_cut_reid_events") or []
+                src = str(e.get("discovery_source") or "")
+                src_tag = f" | 来源 `{src}`" if src else ""
+                hand_tag = " | 🖐 **被手触碰/操作**" if e.get("hand_touched") else ""
+                shots_p = e.get("shot_ids_present") or []
+                shot_tag = f" | 出现镜头 `{'→'.join(f'S{s}' for s in shots_p)}`" if len(shots_p) >= 2 else ""
+                occ_note = ""
+                if occ:
+                    o0 = occ[0]
+                    occ_note = (
+                        f" | **跨遮挡重现 {len(occ)} 次**（[{format_timestamp(float(o0['disappeared_t']))}]({build_timestamp_url(target, float(o0['disappeared_t']))})"
+                        f"→[{format_timestamp(float(o0['reappeared_t']))}]({build_timestamp_url(target, float(o0['reappeared_t']))})）"
+                    )
+                reid_note = ""
+                if reid_evs:
+                    ev_bits = [
+                        f"`S{ev['from_shot']}→S{ev['to_shot']}` @ [{format_timestamp(float(ev['cut_t']))}]({build_timestamp_url(target, float(ev['cut_t']))}) `sim={ev['similarity']}`"
+                        for ev in reid_evs[:3]
+                    ]
+                    reid_note = f" | **跨切镜保号 {len(reid_evs)} 次**（{'；'.join(ev_bits)}）"
+                lines.append(
+                    f"  - **#{e['obj_id']} `{e['label']}`**: 可见率 `{int(round(float(e['visible_ratio']) * 100))}%` | "
+                    f"方向 `{e['direction']}` | 平均面积 `{e['mean_area_pct']}%`{src_tag}{hand_tag}{shot_tag}{occ_note}{reid_note}"
+                )
+            if len(all_ents) > 6:
+                lines.append(f"  - *（其余 {len(all_ents) - 6} 个较低显著度实体已省略，完整列表见 `sidecar.json` / `l3_tier2.json`）*")
+            if ents.get("overlay_path"):
+                lines.append(f"  - 实体掩码核验拼图: `{ents['overlay_path']}`")
     if pts and pts.get("track_count"):
         lines.append(
             f"- **CoTracker3 长程点追踪（`{pts.get('backend')}`）**: 活跃轨迹 `{pts.get('active_track_count')}/{pts.get('track_count')}` | "
@@ -1127,7 +1180,11 @@ def read_video_segment(
         eff_cookie = _resolve_cookie_file(cookie_file)
         z_frames: list[dict[str, Any]] = []
         z_err = ""
-        want_l3_tier2 = (z_mode in ("l3_track", "l3_bundle")) or bool((track_entities or "").strip())
+        explicit_entities = _parse_explicit_track_entities(track_entities)
+        # Never let `track_entities="auto"` or punctuation-only strings hijack Route A modes (`auto`/`diff`/`panorama`)!
+        want_l3_tier2 = (z_mode in ("l3_track", "l3_bundle")) or (
+            bool(explicit_entities) and z_mode in ("auto", "l3_track", "l3_bundle")
+        )
         handled_by_l3 = False
 
         if want_l3_tier2:
@@ -1144,20 +1201,56 @@ def read_video_segment(
                     cookie_file=eff_cookie,
                 )
                 c_st, c_en = clip_span
+                req_en = c_en
                 dur_meta = float((session.get("metadata") or {}).get("duration_sec") or 0.0)
                 c_st = max(0.0, c_st)
                 if dur_meta > 0.0:
                     c_st = min(c_st, max(0.0, dur_meta - 0.5))
                 if c_en <= c_st + 0.25:
                     c_en = c_st + 5.0
+                was_clamped = (c_en - c_st) > 15.0
                 c_en = min(c_st + 15.0, c_en)
                 if dur_meta > 0.0:
                     c_en = min(dur_meta, c_en)
                 if c_en <= c_st + 0.1:
                     c_st = max(0.0, c_en - 1.0)
-                key_sig = hashlib.sha1(f"{z_mode}|{track_entities.strip().lower()}".encode("utf-8")).hexdigest()[:8]
+
+                # Slice transcript cues & cached Tier-1 acoustic events for sidecar.json completeness
+                t_excerpt = [
+                    {
+                        "start": round(float(c.get("start", 0.0)), 2),
+                        "end": round(float(c.get("end", 0.0)), 2),
+                        "text": str(c.get("text") or ""),
+                    }
+                    for c in (session.get("cues") or [])
+                    if float(c.get("end", 0.0)) >= c_st and float(c.get("start", 0.0)) <= c_en
+                ][:40]
+                a_excerpt: list[dict[str, Any]] = []
+                t1_json = sdir / "l3" / "l3_tier1.json"
+                if t1_json.is_file():
+                    try:
+                        t1_data = json.loads(t1_json.read_text(encoding="utf-8"))
+                        a_excerpt = [
+                            ev
+                            for ev in ((t1_data.get("audio_summary") or {}).get("events") or [])
+                            if float(ev.get("end_sec", 0.0)) >= c_st and float(ev.get("start_sec", 0.0)) <= c_en
+                        ][:20]
+                    except Exception:
+                        pass
+
+                is_fast_bundle = (z_mode == "l3_bundle") and (not explicit_entities)
+                eff_action = "l3_bundle" if is_fast_bundle else "l3_track"
+                prompt_canon = ",".join(sorted(e.lower() for e in explicit_entities)) if explicit_entities else "__auto__"
+                key_sig = hashlib.sha1(f"{eff_action}|{prompt_canon}".encode("utf-8")).hexdigest()[:8]
                 t2_dir = sdir / "l3" / f"tier2_{int(round(c_st * 10))}_{int(round(c_en * 10))}_{key_sig}"
-                if z_mode == "l3_bundle" and not (track_entities or "").strip():
+
+                notes_l3: list[str] = []
+                if was_clamped:
+                    notes_l3.append(f"L3 窗口已从 `{format_timestamp(req_en)}` 自动截断至 15s 上限 `{format_timestamp(c_en)}`。")
+                if (zoom_region or "").strip():
+                    notes_l3.append("L3 深度追踪/切片包基于全画面上下文执行，已忽略局部 `zoom_region` 裁剪参数。")
+
+                if is_fast_bundle:
                     resp_b = l3_client.call(
                         "export_clip_bundle",
                         {
@@ -1167,6 +1260,8 @@ def read_video_segment(
                             "start_sec": c_st,
                             "end_sec": c_en,
                             "include_slowmo": (c_en - c_st) <= 6.0,
+                            "audio_events": a_excerpt or None,
+                            "transcript_excerpt": t_excerpt or None,
                         },
                         timeout_sec=120.0,
                     )
@@ -1182,10 +1277,14 @@ def read_video_segment(
                                 target,
                             )
                         )
+                        if notes_l3:
+                            out.append("> " + " ".join(notes_l3))
                         handled_by_l3 = True
                     else:
                         out.append(f"\n> L3 ClipBundle 导出失败（{resp_b.get('error')}），已自动回退至路线 A。")
                 else:
+                    # Pass normalized explicit prompts (or None for prompt-free auto-discovery / hybrid when `"auto"` also present)
+                    eff_prompts = track_entities.strip() if explicit_entities else None
                     resp_t2 = l3_client.call(
                         "tier2_analyze",
                         {
@@ -1194,14 +1293,18 @@ def read_video_segment(
                             "out_dir": str(t2_dir),
                             "start_sec": c_st,
                             "end_sec": c_en,
-                            "entity_prompts": track_entities.strip() or None,
+                            "entity_prompts": eff_prompts,
                             "analysis_fps": 4.0,
                             "include_slowmo": (c_en - c_st) <= 6.0,
+                            "audio_events": a_excerpt or None,
+                            "transcript_excerpt": t_excerpt or None,
                         },
                         timeout_sec=180.0,
                     )
                     if resp_t2.get("ok"):
                         out.append(_format_l3_tier2_markdown(resp_t2.get("result") or {}, target))
+                        if notes_l3:
+                            out.append("> " + " ".join(notes_l3))
                         handled_by_l3 = True
                     else:
                         out.append(f"\n> L3 Tier-2 深度追踪调用失败（{resp_t2.get('error')}），已自动回退至路线 A。")

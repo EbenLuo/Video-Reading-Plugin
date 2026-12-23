@@ -290,7 +290,7 @@ class L3WorkerClient:
             req_id = uuid.uuid4().hex[:10]
             payload = {"id": req_id, "method": method, "params": params or {}}
             try:
-                raw_req = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+                raw_req = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
                 proc.stdin.write(raw_req)
                 proc.stdin.flush()
             except Exception as exc:

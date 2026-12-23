@@ -25,6 +25,7 @@ from .clip_bundle import export_clip_bundle
 from .config import apply_l3_cache_env
 from .entity_tracker import has_explicit_prompts
 from .flow_tracker import compute_dense_residual_flow, track_points_cotracker3
+from .json_utils import dumps_strict_json
 from .media_io import decode_video_rgb_pts
 from .model_host import ModelHost, get_model_host
 
@@ -110,6 +111,8 @@ def run_tier2_window_analysis(
     entity_res: dict[str, Any] = {}
     entity_query_pts: list[tuple[int, float, float]] | None = None
     if run_entities:
+        # Clean stale overlay from any prior run in this directory before writing new results
+        (out_p / "entities_overlay.jpg").unlink(missing_ok=True)
         entity_res = track_entities_auto_reid(
             frames_rgb,
             ts_list,
@@ -121,18 +124,34 @@ def run_tier2_window_analysis(
             host=mh,
             overlay_path=out_p / "entities_overlay.jpg",
         )
-        # Build targeted CoTracker3 seed points from tracked entity boxes when explicit prompts were given.
-        # Pair seed_bbox_norm strictly with seed_frame_idx (or start_bbox_norm with first_visible_frame_idx).
-        if has_explicit_prompts(entity_prompts) and entity_res.get("entities"):
+        if (not run_flow) and (not has_explicit_prompts(entity_prompts)):
+            det_m = entity_res.setdefault("detection_meta", {})
+            if isinstance(det_m, dict):
+                det_m["motion_discovery_disabled_by_run_flow_false"] = True
+        # Build targeted CoTracker3 seed points from tracked entities (explicit prompts OR top dynamic auto-discovered
+        # entities on single-shot clips; guard against seeding at the final 2 frames where forward tracking has 0 span!).
+        use_ent_pts = has_explicit_prompts(entity_prompts) or (
+            len(cam_rep.shots) <= 1
+            and any(
+                e.get("hand_touched") or "motion" in str(e.get("discovery_source", ""))
+                for e in (entity_res.get("entities") or [])
+            )
+        )
+        if use_ent_pts and entity_res.get("entities"):
             pts: list[tuple[int, float, float]] = []
             for ent in entity_res["entities"][:4]:
-                if ent.get("seed_bbox_norm"):
+                fi_first = int(ent.get("first_visible_frame_idx", ent.get("seed_frame_idx", 0)))
+                fi_seed = int(ent.get("seed_frame_idx", 0))
+                if ent.get("start_bbox_norm") and fi_first <= fi_seed:
+                    bx = ent["start_bbox_norm"]
+                    fi = fi_first
+                elif ent.get("seed_bbox_norm"):
                     bx = ent["seed_bbox_norm"]
-                    fi = int(ent.get("seed_frame_idx", 0))
+                    fi = fi_seed
                 else:
                     bx = ent.get("start_bbox_norm")
-                    fi = int(ent.get("first_visible_frame_idx", ent.get("seed_frame_idx", 0)))
-                if bx:
+                    fi = fi_first
+                if bx and fi < len(frames_rgb) - 2:
                     cx = 0.5 * (bx[0] + bx[2])
                     cy = 0.5 * (bx[1] + bx[3])
                     dx = 0.22 * (bx[2] - bx[0])
@@ -157,6 +176,7 @@ def run_tier2_window_analysis(
             ts_list,
             grid_size=12,
             query_points_norm=entity_query_pts,
+            cut_timestamps=cam_rep.cut_timestamps,
             max_width=512,
             use_gpu=use_gpu,
             host=mh,
@@ -166,11 +186,14 @@ def run_tier2_window_analysis(
 
     # Stage 5: P5 Native VLM Clip Bundle (`clip.mp4` + optional `slowmo` + `contact_sheet.jpg` + `sidecar.json`)
     bundle_dict: dict[str, Any] | None = None
+    flow_compact = {k: v for k, v in flow_res.items() if k != "frame_proposals"} if flow_res else {}
+    if flow_res:
+        flow_compact["frame_proposal_count"] = len(flow_res.get("frame_proposals") or [])
     if export_bundle:
         cam_summary = cam_rep.to_dict()
-        if flow_res:
+        if flow_compact:
             cam_summary["dense_flow"] = {
-                k: v for k, v in flow_res.items() if k != "vram_telemetry"
+                k: v for k, v in flow_compact.items() if k != "vram_telemetry"
             }
         bundle = export_clip_bundle(
             video_source,
@@ -205,7 +228,7 @@ def run_tier2_window_analysis(
                 stage_peaks.append(val)
 
     result: dict[str, Any] = {
-        "schema_version": "2.1-l3-tier2",
+        "schema_version": "2.3-l3-tier2",
         "window": {
             "start_sec": round(s_sec, 3),
             "end_sec": round(e_sec, 3),
@@ -215,7 +238,7 @@ def run_tier2_window_analysis(
         "analysis_frames": len(frames_rgb),
         "video_meta": vmeta,
         "camera_motion": cam_rep.to_dict(),
-        "dense_flow": flow_res,
+        "dense_flow": flow_compact,
         "entities_tracking": entity_res,
         "point_tracking": tracks_res,
         "clip_bundle": bundle_dict,
@@ -225,5 +248,5 @@ def run_tier2_window_analysis(
             "max_stage_vram_mb": round(max(stage_peaks, default=0.0), 1),
         },
     }
-    (out_p / "l3_tier2.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_p / "l3_tier2.json").write_text(dumps_strict_json(result, indent=2), encoding="utf-8")
     return result

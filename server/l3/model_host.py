@@ -347,6 +347,8 @@ class ModelHost:
         """Loads `name`, strictly unloading any other resident GPU model first."""
         with self._lock:
             if on_gpu and self._active_name == name and self._active_model is not None:
+                if cleanup is not None:
+                    self._active_cleanup = cleanup
                 return self._active_model
 
             if on_gpu:

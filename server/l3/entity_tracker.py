@@ -94,6 +94,17 @@ def _direction_label(dx: float, dy: float, thresh: float = 0.03) -> str:
 _AUTO_PROMPT_TOKENS = {"auto", "auto_discover", "prompt_free"}
 
 
+def has_auto_prompt_token(prompts: str | list[str] | None) -> bool:
+    """Returns True when prompts explicitly include an auto-discovery token (e.g. `auto`)."""
+    if prompts is None:
+        return True
+    if isinstance(prompts, str):
+        items = [p.strip().lower() for p in prompts.replace(";", ",").replace("，", ",").split(",") if p.strip()]
+    else:
+        items = [str(p).strip().lower() for p in prompts if str(p).strip()]
+    return (not items) or any(x in _AUTO_PROMPT_TOKENS for x in items)
+
+
 def has_explicit_prompts(prompts: str | list[str] | None) -> bool:
     """Returns True only when the caller supplied at least one explicit non-auto prompt token."""
     if prompts is None:
@@ -102,16 +113,12 @@ def has_explicit_prompts(prompts: str | list[str] | None) -> bool:
         items = [p.strip() for p in prompts.replace(";", ",").replace("，", ",").split(",")]
     else:
         items = [str(p).strip() for p in prompts]
-    cleaned = [x for x in items if x]
-    if not cleaned:
-        return False
-    if all(x.lower() in _AUTO_PROMPT_TOKENS for x in cleaned):
-        return False
-    return True
+    cleaned = [x for x in items if x and x.lower() not in _AUTO_PROMPT_TOKENS]
+    return bool(cleaned)
 
 
 def parse_entity_prompts(prompts: str | list[str] | None) -> list[str]:
-    """Parses comma/semicolon-separated or list prompts into clean deduplicated English/label tokens."""
+    """Parses comma/semicolon-separated or list prompts into clean deduplicated tokens (stripping auto tokens)."""
     if prompts is None:
         return list(DEFAULT_OPEN_VOCAB_PROMPTS)
     if isinstance(prompts, str):
@@ -122,7 +129,7 @@ def parse_entity_prompts(prompts: str | list[str] | None) -> list[str]:
     out: list[str] = []
     for item in raw_items:
         low = item.lower()
-        if item and low not in seen:
+        if item and low not in _AUTO_PROMPT_TOKENS and low not in seen:
             seen.add(low)
             out.append(item)
     return out or list(DEFAULT_OPEN_VOCAB_PROMPTS)
@@ -152,11 +159,13 @@ def detect_entities_yoloe(
     max_entities: int = 5,
     use_gpu: bool = True,
     host: ModelHost | None = None,
+    unload_after: bool = True,
+    reserve_hands: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Runs open-vocabulary YOLOE detection on anchor frames and returns deduplicated seed boxes."""
     t0 = time.perf_counter()
-    if not frames_rgb:
-        return [], {"backend": "none", "elapsed_sec": 0.0}
+    if not frames_rgb or int(max_entities) <= 0:
+        return [], {"backend": "none", "detections": 0, "elapsed_sec": 0.0, "vram_telemetry": {}}
 
     norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
     prompt_list = parse_entity_prompts(prompts)
@@ -188,7 +197,7 @@ def detect_entities_yoloe(
             "yoloe-11s-seg.pt",
             _load_yoloe_model,
             on_gpu=on_gpu,
-            unload_after=True,
+            unload_after=unload_after,
         ) as (model, rep):
             pe = preds = r0 = boxes = None
             try:
@@ -269,23 +278,59 @@ def detect_entities_yoloe(
             "vram_telemetry": {},
         }
 
-    # Prefer earliest anchor frame (so SAM2 tracks across the full clip) and deduplicate overlapping detections
-    raw_dets.sort(key=lambda d: (d["seed_frame_idx"], -(d["conf"] * math.sqrt(max(0.01, d["area_norm"])))))
-    selected: list[dict[str, Any]] = []
-    for det in raw_dets:
-        # Skip duplicate same-label boxes heavily overlapping an already-selected seed
-        dup = False
-        for s in selected:
-            if s["label"] == det["label"] and _box_iou(s["bbox_norm"], det["bbox_norm"]) >= 0.45:
-                dup = True
+    # Preserve hand detections separately when requested so large frame-0 crowd objects never starve small hands,
+    # and round-robin across anchor frames so crowded frame 0 cannot wipe out late-anchor / peak-motion frames.
+    hand_raw = [d for d in raw_dets if reserve_hands and str(d.get("label", "")).lower() == "hand"]
+    obj_raw = [d for d in raw_dets if not (reserve_hands and str(d.get("label", "")).lower() == "hand")]
+
+    def _dedup_and_cap(dets: list[dict[str, Any]], cap: int, *, round_robin_anchors: bool = True) -> list[dict[str, Any]]:
+        if cap <= 0 or not dets:
+            return []
+        if round_robin_anchors:
+            by_fi: dict[int, list[dict[str, Any]]] = {}
+            for d in dets:
+                by_fi.setdefault(int(d["seed_frame_idx"]), []).append(d)
+            for fi_k in by_fi:
+                by_fi[fi_k].sort(key=lambda d: -(d["conf"] * math.sqrt(max(0.01, d["area_norm"]))))
+            ordered: list[dict[str, Any]] = []
+            keys = sorted(by_fi.keys())
+            pos = 0
+            while True:
+                added_any = False
+                for k_fi in keys:
+                    if pos < len(by_fi[k_fi]):
+                        ordered.append(by_fi[k_fi][pos])
+                        added_any = True
+                if not added_any:
+                    break
+                pos += 1
+        else:
+            ordered = sorted(dets, key=lambda d: (d["seed_frame_idx"], -(d["conf"] * math.sqrt(max(0.01, d["area_norm"])))))
+
+        picked: list[dict[str, Any]] = []
+        for det in ordered:
+            if len(picked) >= cap:
                 break
-            if s["seed_frame_idx"] == det["seed_frame_idx"] and _box_iou(s["bbox_norm"], det["bbox_norm"]) >= 0.65:
-                dup = True
-                break
-        if not dup:
-            selected.append(det)
-        if len(selected) >= max_entities:
-            break
+            dup = False
+            for s in picked:
+                iou = _box_iou(s["bbox_norm"], det["bbox_norm"])
+                dt = abs(int(s["seed_frame_idx"]) - int(det["seed_frame_idx"]))
+                if s["label"] == det["label"] and dt <= 6 and iou >= 0.45:
+                    dup = True
+                    break
+                # Suppress cross-class multi-label duplicates on the same object across nearby anchors!
+                if dt <= 6 and iou >= 0.62:
+                    dup = True
+                    break
+            if not dup:
+                picked.append(det)
+        return picked
+
+    selected = _dedup_and_cap(obj_raw, int(max_entities), round_robin_anchors=True)
+    if hand_raw:
+        # Append up to 4 deduplicated hand detections without consuming object slots
+        kept_hands = _dedup_and_cap(hand_raw, 4, round_robin_anchors=True)
+        selected.extend(kept_hands)
 
     return selected, {
         "backend": "yoloe_11s_seg",
@@ -316,6 +361,35 @@ def _load_sam2_video_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str =
     return {"model": model, "processor": proc, "dtype": dtype, "device": device}
 
 
+def _cleanup_sam2_bundle(bundle: Any) -> None:
+    """Releases SAM 2.1 GPU model weights AND clears HF transformers CUDA lru_cache position embeddings."""
+    if isinstance(bundle, dict):
+        mdl = bundle.get("model")
+        if mdl is not None and hasattr(mdl, "to"):
+            try:
+                mdl.to("cpu")
+            except Exception:
+                pass
+        bundle.clear()
+    # Clear HF SAM 2.1 module-level @lru_cache CUDA sine position tables (~32.5 MB alloc / 48 MB reserved)
+    try:
+        from transformers.models.sam2.modeling_sam2 import Sam2SinePositionEmbedding
+
+        fn = getattr(Sam2SinePositionEmbedding, "build_sine_position_embedding", None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+    except Exception:
+        pass
+    try:
+        from transformers.models.sam2_video.modeling_sam2_video import Sam2VideoPositionEmbeddingSine
+
+        fn = getattr(Sam2VideoPositionEmbeddingSine, "build_sine_position_embedding", None)
+        if fn is not None and hasattr(fn, "cache_clear"):
+            fn.cache_clear()
+    except Exception:
+        pass
+
+
 def _render_entities_overlay(
     frames_rgb: list[np.ndarray],
     timestamps: list[float],
@@ -329,21 +403,28 @@ def _render_entities_overlay(
     """Renders a 2x3 / 1xN keyframe contact sheet overlaid with identity-locked entity masks & labels."""
     n = len(frames_rgb)
     if n == 0:
-        tile_idxs: list[int] = []
-    elif shot_ids_by_frame and len(set(shot_ids_by_frame)) >= 2 and n > max_tiles:
-        # Guarantee every shot gets at least 1 representative tile so cross-cut Re-ID is visibly verifiable
+        raise ValueError("Cannot render entities overlay with empty frames_rgb")
+    max_tiles = max(1, int(max_tiles))
+    clamped_shots = list(shot_ids_by_frame[:n]) if shot_ids_by_frame is not None else None
+    if clamped_shots and len(set(clamped_shots)) >= 2 and n > max_tiles:
+        # Guarantee broad cross-shot coverage (evenly subsampling shots when n_shots > max_tiles)
         by_shot: dict[int, list[int]] = {}
-        for fi, sid in enumerate(shot_ids_by_frame):
+        for fi, sid in enumerate(clamped_shots):
             by_shot.setdefault(int(sid), []).append(fi)
-        picked: list[int] = []
         shots_ordered = sorted(by_shot.keys())
+        if len(shots_ordered) > max_tiles:
+            sel_s_pos = np.linspace(0, len(shots_ordered) - 1, max_tiles).round().astype(int).tolist()
+            shots_ordered = [shots_ordered[i] for i in sel_s_pos]
+        picked: list[int] = []
         per_shot = max(1, max_tiles // len(shots_ordered))
         for sid in shots_ordered:
             f_list = by_shot[sid]
             k_pick = min(len(f_list), per_shot)
-            idxs = np.linspace(0, len(f_list) - 1, k_pick).round().astype(int).tolist()
-            picked.extend(f_list[i] for i in idxs)
-        # Backfill if slots remain
+            if k_pick == 1:
+                picked.append(f_list[len(f_list) // 2])
+            else:
+                idxs = np.linspace(0, len(f_list) - 1, k_pick).round().astype(int).tolist()
+                picked.extend(f_list[i] for i in idxs)
         if len(picked) < min(n, max_tiles):
             for fi in np.linspace(0, n - 1, min(n, max_tiles)).round().astype(int).tolist():
                 if fi not in picked:
@@ -509,7 +590,21 @@ def propagate_entities_sam2(
     backend = "cpu_bbox_fallback"
     vram_report: dict[str, Any] = {}
 
-    if use_gpu:
+    # Pre-validate seed boxes BEFORE loading SAM 2.1 onto GPU (never waste GPU load on empty-box shots!)
+    by_fi: dict[int, list[tuple[int, list[float]]]] = {}
+    seed_fi_by_oid: dict[int, int] = {}
+    for oid, s in id_to_seed.items():
+        fi = max(0, min(t_len - 1, int(s.get("seed_frame_idx", 0))))
+        bx = s.get("bbox_px")
+        if bx is None and s.get("bbox_norm") is not None:
+            bn = s["bbox_norm"]
+            if len(bn) == 4 and all(math.isfinite(float(v)) for v in bn):
+                bx = [float(bn[0]) * w, float(bn[1]) * h, float(bn[2]) * w, float(bn[3]) * h]
+        if bx is not None and len(bx) == 4 and all(math.isfinite(float(v)) for v in bx):
+            by_fi.setdefault(fi, []).append((oid, [float(v) for v in bx]))
+            seed_fi_by_oid[oid] = fi
+
+    if use_gpu and by_fi:
         try:
             import torch
 
@@ -522,6 +617,7 @@ def propagate_entities_sam2(
                     lambda: _load_sam2_video_bundle(model_id, device="cuda"),
                     on_gpu=True,
                     unload_after=unload_after,
+                    cleanup=_cleanup_sam2_bundle,
                 ) as (bundle, rep):
                     model = bundle["model"]
                     proc = bundle["processor"]
@@ -538,18 +634,6 @@ def propagate_entities_sam2(
                                 max_vision_features_cache_size=1,
                                 dtype=dtype,
                             )
-                            # Group seeds by frame index and register all prompts
-                            by_fi: dict[int, list[tuple[int, list[float]]]] = {}
-                            seed_fi_by_oid: dict[int, int] = {}
-                            for oid, s in id_to_seed.items():
-                                fi = max(0, min(t_len - 1, int(s.get("seed_frame_idx", 0))))
-                                bx = s.get("bbox_px")
-                                if bx is None and s.get("bbox_norm") is not None:
-                                    bn = s["bbox_norm"]
-                                    bx = [bn[0] * w, bn[1] * h, bn[2] * w, bn[3] * h]
-                                if bx is not None:
-                                    by_fi.setdefault(fi, []).append((oid, [float(v) for v in bx]))
-                                    seed_fi_by_oid[oid] = fi
 
                             for fi, pairs in sorted(by_fi.items()):
                                 # Batch all objects seeded on the same frame_idx in a single call!
@@ -617,7 +701,7 @@ def propagate_entities_sam2(
                 backend = "sam2.1_hiera_tiny_bf16"
                 vram_report = rep.to_dict()
         except Exception as exc:
-            logger.debug("SAM 2.1 GPU unavailable (%s); falling back to CPU template tracking", exc)
+            logger.warning("SAM 2.1 GPU unavailable/failed (%s); falling back to CPU template tracking", exc)
             masks_by_frame = {fi: {} for fi in range(t_len)}
 
     # Lightweight CPU fallback when CUDA/SAM2 isn't available: template-matching bbox propagation
@@ -749,11 +833,12 @@ def propagate_entities_sam2(
             else:
                 seed_b = start_b
 
-        # Compact trajectory samples (up to 8 evenly spaced points)
+        # Compact trajectory samples (up to 8 evenly spaced points covering start..end)
         traj_samples: list[dict[str, Any]] = []
         if vis_idxs:
-            step_s = max(1, len(vis_idxs) // 8)
-            for fi in vis_idxs[::step_s][:8]:
+            sample_pos = np.linspace(0, len(vis_idxs) - 1, min(8, len(vis_idxs))).round().astype(int).tolist()
+            for sp in sample_pos:
+                fi = vis_idxs[sp]
                 c = centroids[fi]
                 traj_samples.append(
                     {

@@ -117,6 +117,22 @@ def _decouple_camera_flow(
         cam_flow[..., 0] = med_u
         cam_flow[..., 1] = med_v
 
+    # Guard huge (>50% area) foreground inversion: if RANSAC latched onto a giant moving foreground
+    # while the outer perimeter band is genuinely static (<1.0 px median), treat camera as static!
+    b_t = max(4, int(round(0.08 * min(h, w))))
+    perim_mask = np.zeros((h, w), dtype=bool)
+    perim_mask[:b_t, :] = True
+    perim_mask[-b_t:, :] = True
+    perim_mask[:, :b_t] = True
+    perim_mask[:, -b_t:] = True
+    if active_mask is not None and active_mask.any():
+        perim_mask &= active_mask
+    if int(perim_mask.sum()) >= 32:
+        perim_mag = float(np.median(np.hypot(flow_hw2[perim_mask, 0], flow_hw2[perim_mask, 1])))
+        est_cam_mag = float(np.median(np.hypot(cam_flow[perim_mask, 0], cam_flow[perim_mask, 1])))
+        if perim_mag < 1.0 and est_cam_mag >= 2.5:
+            cam_flow = np.zeros_like(flow_hw2)
+
     resid = flow_hw2 - cam_flow
     if active_mask is not None and active_mask.any():
         # Suppress static UI chrome so stationary panels never show up as fake -cam_flow foreground motion
@@ -136,15 +152,23 @@ def _extract_residual_proposals(
     min_mag_px: float = 2.5,
     max_boxes: int = 5,
     border_suppress: bool = False,
+    border_suppress_px: int = 0,
     max_area_pct: float = 65.0,
 ) -> list[dict[str, Any]]:
     """Extracts normalized foreground moving-object bounding boxes from residual flow magnitude."""
+    max_boxes_i = int(max_boxes)
+    if max_boxes_i <= 0:
+        return []
     h, w = resid_mag_hw.shape[:2]
     work = resid_mag_hw
-    if border_suppress:
-        # Suppress narrow frame-edge disocclusion strips caused by fast camera panning
-        margin = max(2, int(round(0.025 * min(h, w))))
-        if margin * 2 < min(h, w) - 8:
+    if border_suppress or border_suppress_px > 0:
+        # Suppress frame-edge disocclusion strips caused by fast camera panning (scaled with camera flow!)
+        margin = max(
+            int(border_suppress_px),
+            max(2, int(round(0.025 * min(h, w)))) if border_suppress else 0,
+        )
+        margin = min(margin, int(round(0.15 * min(h, w))))
+        if margin > 0 and margin * 2 < min(h, w) - 8:
             work = resid_mag_hw.copy()
             work[:margin, :] = 0.0
             work[-margin:, :] = 0.0
@@ -186,7 +210,7 @@ def _extract_residual_proposals(
             }
         )
     proposals.sort(key=lambda p: -(p["mean_residual_px"] * math.sqrt(max(0.1, p["area_pct"]))))
-    return proposals[:max_boxes]
+    return proposals[:max_boxes_i]
 
 
 def _render_flow_overlay(
@@ -257,6 +281,7 @@ def compute_dense_residual_flow(
     if len(frames_rgb) < 2:
         return {
             "backend": "none",
+            "resolution": [0, 0],
             "pair_count": 0,
             "mean_camera_flow_px": 0.0,
             "mean_residual_flow_px": 0.0,
@@ -264,7 +289,9 @@ def compute_dense_residual_flow(
             "peak_residual_t": float(timestamps[0]) if timestamps else 0.0,
             "moving_area_pct_mean": 0.0,
             "proposals": [],
+            "frame_proposals": [],
             "overlay_path": None,
+            "vram_telemetry": {},
             "elapsed_sec": 0.0,
         }
 
@@ -346,12 +373,21 @@ def compute_dense_residual_flow(
     frame_proposals: list[dict[str, Any]] = []
 
     cuts = [float(c) for c in (cut_timestamps or [])]
+    frame_lumas = [float(np.mean(f)) for f in work_frames]
 
     def _straddles_cut(t0_p: float, t1_p: float) -> bool:
-        return any((t0_p - 0.05) <= ct <= (t1_p + 0.05) for ct in cuts)
+        # cut_timestamps stores timestamps[s0] (first frame of the new shot):
+        # strictly match ONLY pair (s0-1 -> s0), NEVER dropping post-cut pair (s0 -> s0+1)!
+        return any((t0_p + 1e-3) < ct <= (t1_p + 1e-3) for ct in cuts)
 
     for k, fl in enumerate(flows):
         is_cut_pair = _straddles_cut(float(timestamps[k]), float(timestamps[k + 1]))
+        # Skip near-black fade-in/fade-out transition pairs that cause massive dark shadow-patch flow artifacts
+        is_fade_black = (
+            frame_lumas[k] < 12.0
+            or frame_lumas[k + 1] < 12.0
+            or abs(frame_lumas[k + 1] - frame_lumas[k]) > 28.0
+        )
         resid, c_mag, r_mag = _decouple_camera_flow(fl, active_mask=act_mask)
         rmag_hw = np.hypot(resid[..., 0], resid[..., 1])
         if act_mask is not None and act_mask.any():
@@ -361,43 +397,62 @@ def compute_dense_residual_flow(
             vals = rmag_hw.ravel()
         p95 = float(np.percentile(vals, 95)) if vals.size else 0.0
         area_pct = float(np.mean(vals >= 2.0) * 100.0) if vals.size else 0.0
+        moving_px_cnt = int(np.count_nonzero(vals >= 2.0)) if vals.size else 0
+        min_moving_px = max(36, int(0.004 * max(1, vals.size)))
+        b_margin_px = int(math.ceil(c_mag * 1.15)) if c_mag >= 2.0 else 0
+
         props_k: list[dict[str, Any]] = []
         if not is_cut_pair:
             cam_mags.append(c_mag)
             resid_mags.append(r_mag)
             resid_p95s.append(p95)
             area_pcts.append(area_pct)
-            if p95 >= 1.8:
+            # Tail-area gate (matching min_area=0.4%) instead of p95>=1.8 so small (<4%) objects aren't invisible!
+            if (not is_fade_black) and moving_px_cnt >= min_moving_px:
                 props_k = _extract_residual_proposals(
                     rmag_hw,
                     min_mag_px=2.0,
                     max_boxes=4,
                     border_suppress=(c_mag >= 2.0),
+                    border_suppress_px=b_margin_px,
                 )
                 if props_k:
+                    # Forward flow F_{k -> k+1} is defined strictly on frame `k`'s pixel grid!
                     frame_proposals.append(
                         {
-                            "frame_idx": int(k + 1),
-                            "t": round(float(timestamps[k + 1]), 3),
+                            "frame_idx": int(k),
+                            "t": round(float(timestamps[k]), 3),
                             "p95_px": round(p95, 2),
                             "camera_flow_px": round(c_mag, 2),
+                            "border_margin_norm": round(
+                                min(0.15, float(max(b_margin_px, int(round(0.025 * min(nh, nw))) if c_mag >= 2.0 else 0)) / float(max(1, min(nh, nw)))),
+                                4,
+                            ),
                             "proposals": props_k,
                         }
                     )
-        if (not is_cut_pair and p95 > best_p95) or best_resid_flow is None:
-            if not is_cut_pair:
+            if p95 > best_p95 or best_resid_flow is None:
                 best_p95 = p95
-            best_idx = k
-            best_resid_flow = resid
-            best_proposals = props_k if props_k else _extract_residual_proposals(
-                rmag_hw,
-                border_suppress=(c_mag >= 2.0),
-            )
+                best_idx = k
+                best_resid_flow = resid
+                best_proposals = (
+                    props_k
+                    if props_k
+                    else (
+                        []
+                        if is_fade_black
+                        else _extract_residual_proposals(
+                            rmag_hw,
+                            border_suppress=(c_mag >= 2.0),
+                            border_suppress_px=b_margin_px,
+                        )
+                    )
+                )
 
     saved_overlay: str | None = None
     if overlay_path is not None and best_resid_flow is not None:
         saved_overlay = str(
-            _render_flow_overlay(work_frames[best_idx + 1], best_resid_flow, best_proposals, Path(overlay_path)).resolve()
+            _render_flow_overlay(work_frames[best_idx], best_resid_flow, best_proposals, Path(overlay_path)).resolve()
         )
 
     return {
@@ -407,7 +462,7 @@ def compute_dense_residual_flow(
         "mean_camera_flow_px": round(float(np.mean(cam_mags)) if cam_mags else 0.0, 3),
         "mean_residual_flow_px": round(float(np.mean(resid_mags)) if resid_mags else 0.0, 3),
         "peak_residual_flow_px": round(float(max(resid_p95s, default=0.0)), 3),
-        "peak_residual_t": round(float(timestamps[best_idx + 1]), 3),
+        "peak_residual_t": round(float(timestamps[best_idx]), 3),
         "moving_area_pct_mean": round(float(np.mean(area_pcts)) if area_pcts else 0.0, 2),
         "proposals": best_proposals,
         "frame_proposals": frame_proposals,
@@ -586,6 +641,7 @@ def track_points_cotracker3(
     *,
     grid_size: int = 12,
     query_points_norm: list[tuple[int, float, float]] | None = None,
+    cut_timestamps: list[float] | None = None,
     max_width: int = 512,
     use_gpu: bool = True,
     host: ModelHost | None = None,
@@ -638,12 +694,12 @@ def track_points_cotracker3(
             )
             for fi, xn, yn in query_points_norm
         ]
-        # Append a coarse 6x6 background support grid at frame 0 so camera shift is estimated
-        # strictly from background tracks (never cancelling the foreground entity's own motion!).
+        # Anchor background support grid at the earliest query frame (avoids Shot-0 cut destruction for Shot-1+ queries!)
+        bg_anchor_fi = min(fi for fi, _, _ in q_px)
         bg_ys = np.linspace(nh * 0.08, nh * 0.92, 6)
         bg_xs = np.linspace(nw * 0.08, nw * 0.92, 6)
         min_sep = max(16.0, 0.06 * min(nw, nh))
-        bg_all = [(0, float(x), float(y)) for y in bg_ys for x in bg_xs]
+        bg_all = [(bg_anchor_fi, float(x), float(y)) for y in bg_ys for x in bg_xs]
         bg_far = [
             pt for pt in bg_all
             if all(math.hypot(pt[1] - qx, pt[2] - qy) >= min_sep for _, qx, qy in q_px)
@@ -764,9 +820,25 @@ def track_points_cotracker3(
         )
         backend = "opencv_lk_cpu"
 
+    # Enforce strict causal visibility mask for CoTracker3 Online queries seeded at fi > 0
+    # (prevents hallucinated pre-query visibility inside the 16-frame online sliding window!)
+    if backend == "cotracker3_online_bf16" and all_q_px is not None:
+        for pi_q, (q_fi, _, _) in enumerate(all_q_px):
+            if pi_q < vis_tn.shape[1] and q_fi > 0:
+                vis_tn[:q_fi, pi_q] = 0.0
+
     # Camera-compensated trajectory analytics & occlusion/re-entry counts
     full_step_vecs = np.diff(tracks_xy, axis=0)  # (T-1, N_all, 2)
     full_step_vis = (vis_tn[:-1] > 0.5) & (vis_tn[1:] > 0.5)
+    # Break cross-cut transitions so hard camera cuts never create bogus speeds or occlusion re-entries
+    ct_cuts = [float(c) for c in (cut_timestamps or [])]
+    cut_step_mask = np.zeros((t_len - 1,), dtype=bool)
+    if ct_cuts:
+        for ti in range(t_len - 1):
+            t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
+            if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in ct_cuts):
+                cut_step_mask[ti] = True
+                full_step_vis[ti, :] = False
     dts = np.maximum(0.01, np.diff(np.asarray(timestamps, dtype=np.float32)))  # (T-1,)
 
     # Estimate per-step background camera shift strictly from background support tracks
@@ -810,11 +882,14 @@ def track_points_cotracker3(
 
     for pi in range(n_pts):
         v_seq = vis_tn[:, pi] > 0.5
-        # Count genuine occlusion -> re-entry transitions (visible -> invisible >=2 frames -> visible)
+        # Count genuine intra-shot occlusion -> re-entry transitions (reset on hard shot cuts!)
         seen_vis = False
         inv_run = 0
         reentered = False
-        for flag in v_seq:
+        for ti_f, flag in enumerate(v_seq):
+            if ti_f > 0 and cut_step_mask[ti_f - 1]:
+                seen_vis = False
+                inv_run = 0
             if flag:
                 if seen_vis and inv_run >= 2:
                     reentered = True

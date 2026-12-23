@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .json_utils import dumps_strict_json
 from .media_io import ClipResult, cut_clip_av, decode_video_rgb_pts, probe_clip_integrity
 
 VALID_HOST_PROFILES = {"auto", "native_video", "image_only"}
@@ -266,7 +267,7 @@ def export_clip_bundle(
     build_contact_sheet(s_frames, s_ts, sheet_path, cols=4, tile_width=360, max_tiles=max_tiles, header_text=header)
 
     sidecar: dict[str, Any] = {
-        "schema_version": "2.0-l3",
+        "schema_version": "2.3-l3",
         "window": {
             "requested_start_sec": round(start_sec, 3),
             "requested_end_sec": round(end_sec, 3),
@@ -289,7 +290,7 @@ def export_clip_bundle(
         "transcript_excerpt": transcript_excerpt or [],
     }
     sidecar_path = bdir / "sidecar.json"
-    sidecar_path.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2), encoding="utf-8")
+    sidecar_path.write_text(dumps_strict_json(sidecar, indent=2), encoding="utf-8")
 
     return ClipBundleResult(
         bundle_dir=bdir,

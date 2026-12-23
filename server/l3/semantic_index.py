@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .camera_motion import _normalize_rgb_u8
 from .config import apply_l3_cache_env
 from .model_host import ModelHost, get_model_host
 
@@ -498,49 +499,56 @@ def build_siglip2_index(
         model = bundle["model"]
         proc = bundle["processor"]
         dtype = bundle["dtype"]
-
-        emb_chunks: list[np.ndarray] = []
-        with torch.inference_mode():
-            for i in range(0, len(pil_frames), batch_size):
-                batch_imgs = pil_frames[i : i + batch_size]
-                inputs = proc(images=batch_imgs, return_tensors="pt", max_num_patches=max_num_patches)
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                if "pixel_values" in inputs and device == "cuda":
-                    inputs["pixel_values"] = inputs["pixel_values"].to(dtype)
-                feats = _extract_feature_tensor(model.get_image_features(**inputs))
-                arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float16)
-                emb_chunks.append(arr)
-
-            reg_ts_list: list[float] = []
-            reg_box_list: list[list[float]] = []
-            reg_chunks: list[np.ndarray] = []
-            if regions:
-                reg_pils = [Image.fromarray(crop) for _, crop, _ in regions]
-                reg_ts_list = [float(t) for t, _, _ in regions]
-                reg_box_list = [list(b) for _, _, b in regions]
-                for i in range(0, len(reg_pils), batch_size):
-                    batch_imgs = reg_pils[i : i + batch_size]
+        inputs = feats = None
+        try:
+            emb_chunks: list[np.ndarray] = []
+            with torch.inference_mode():
+                for i in range(0, len(pil_frames), batch_size):
+                    batch_imgs = pil_frames[i : i + batch_size]
                     inputs = proc(images=batch_imgs, return_tensors="pt", max_num_patches=max_num_patches)
                     inputs = {k: v.to(device) for k, v in inputs.items()}
                     if "pixel_values" in inputs and device == "cuda":
                         inputs["pixel_values"] = inputs["pixel_values"].to(dtype)
                     feats = _extract_feature_tensor(model.get_image_features(**inputs))
                     arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float16)
-                    reg_chunks.append(arr)
+                    emb_chunks.append(arr)
+                    del inputs, feats
+                    inputs = feats = None
 
-        logit_scale = float(model.logit_scale.detach().float().cpu().item())
-        logit_bias = float(model.logit_bias.detach().float().cpu().item())
+                reg_ts_list: list[float] = []
+                reg_box_list: list[list[float]] = []
+                reg_chunks: list[np.ndarray] = []
+                if regions:
+                    reg_pils = [Image.fromarray(_normalize_rgb_u8(crop)) for _, crop, _ in regions]
+                    reg_ts_list = [float(t) for t, _, _ in regions]
+                    reg_box_list = [list(b) for _, _, b in regions]
+                    for i in range(0, len(reg_pils), batch_size):
+                        batch_imgs = reg_pils[i : i + batch_size]
+                        inputs = proc(images=batch_imgs, return_tensors="pt", max_num_patches=max_num_patches)
+                        inputs = {k: v.to(device) for k, v in inputs.items()}
+                        if "pixel_values" in inputs and device == "cuda":
+                            inputs["pixel_values"] = inputs["pixel_values"].to(dtype)
+                        feats = _extract_feature_tensor(model.get_image_features(**inputs))
+                        arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float16)
+                        reg_chunks.append(arr)
+                        del inputs, feats
+                        inputs = feats = None
 
-        frame_embs = np.concatenate(emb_chunks, axis=0) if emb_chunks else np.zeros((0, 768), dtype=np.float16)
-        region_embs = np.concatenate(reg_chunks, axis=0) if reg_chunks else None
-        report.extra.update(
-            {
-                "num_frames": len(frames_rgb),
-                "num_blank_frames": int(frame_is_blank.sum()),
-                "num_regions": len(regions or []),
-                "max_num_patches": max_num_patches,
-            }
-        )
+            logit_scale = float(model.logit_scale.detach().float().cpu().item())
+            logit_bias = float(model.logit_bias.detach().float().cpu().item())
+
+            frame_embs = np.concatenate(emb_chunks, axis=0) if emb_chunks else np.zeros((0, 768), dtype=np.float16)
+            region_embs = np.concatenate(reg_chunks, axis=0) if reg_chunks else None
+            report.extra.update(
+                {
+                    "num_frames": len(frames_rgb),
+                    "num_blank_frames": int(frame_is_blank.sum()),
+                    "num_regions": len(regions or []),
+                    "max_num_patches": max_num_patches,
+                }
+            )
+        finally:
+            del inputs, feats, model, proc, bundle
 
     index = SigLIP2SemanticIndex(
         timestamps=np.asarray(timestamps, dtype=np.float32),
@@ -568,7 +576,7 @@ def encode_siglip2_images(
     host: ModelHost | None = None,
     unload_after: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Encodes arbitrary RGB image crops into L2-normalized SigLIP 2 embeddings (for cross-cut Re-ID)."""
+    """Encodes arbitrary RGB/RGBA/grayscale/float image crops into L2-normalized SigLIP 2 embeddings."""
     import torch
 
     if not images_rgb:
@@ -576,7 +584,7 @@ def encode_siglip2_images(
     mh = host or get_model_host()
     on_gpu = bool(use_gpu and torch.cuda.is_available())
     device = "cuda" if on_gpu else "cpu"
-    pil_imgs = [Image.fromarray(np.ascontiguousarray(img)) for img in images_rgb]
+    pil_imgs = [Image.fromarray(_normalize_rgb_u8(img)) for img in images_rgb]
     bs = max(1, int(batch_size))
 
     chunks: list[np.ndarray] = []
@@ -590,17 +598,23 @@ def encode_siglip2_images(
         model = bundle["model"]
         proc = bundle["processor"]
         dtype = bundle["dtype"]
-        with torch.inference_mode():
-            for i in range(0, len(pil_imgs), bs):
-                batch = pil_imgs[i : i + bs]
-                inputs = proc(images=batch, return_tensors="pt", max_num_patches=int(max_num_patches))
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                if "pixel_values" in inputs and on_gpu:
-                    inputs["pixel_values"] = inputs["pixel_values"].to(dtype)
-                feats = _extract_feature_tensor(model.get_image_features(**inputs))
-                arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float32)
-                chunks.append(arr)
-        report.extra.update({"num_crops": len(pil_imgs), "max_num_patches": int(max_num_patches)})
+        inputs = feats = None
+        try:
+            with torch.inference_mode():
+                for i in range(0, len(pil_imgs), bs):
+                    batch = pil_imgs[i : i + bs]
+                    inputs = proc(images=batch, return_tensors="pt", max_num_patches=int(max_num_patches))
+                    inputs = {k: v.to(device) for k, v in inputs.items()}
+                    if "pixel_values" in inputs and on_gpu:
+                        inputs["pixel_values"] = inputs["pixel_values"].to(dtype)
+                    feats = _extract_feature_tensor(model.get_image_features(**inputs))
+                    arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float32)
+                    chunks.append(arr)
+                    del inputs, feats
+                    inputs = feats = None
+            report.extra.update({"num_crops": len(pil_imgs), "max_num_patches": int(max_num_patches)})
+        finally:
+            del inputs, feats, model, proc, bundle
     embs = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 768), dtype=np.float32)
     return embs, report.to_dict()
 
@@ -633,20 +647,26 @@ def encode_siglip2_texts(
     ) as (bundle, _):
         model = bundle["model"]
         proc = bundle["processor"]
-        with torch.inference_mode():
-            for i in range(0, len(norm_queries), bs):
-                batch_q = norm_queries[i : i + bs]
-                inputs = proc(
-                    text=batch_q,
-                    padding="max_length",
-                    max_length=64,
-                    truncation=True,
-                    return_tensors="pt",
-                )
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                feats = _extract_feature_tensor(model.get_text_features(**inputs))
-                arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float32)
-                chunks.append(arr)
+        inputs = feats = None
+        try:
+            with torch.inference_mode():
+                for i in range(0, len(norm_queries), bs):
+                    batch_q = norm_queries[i : i + bs]
+                    inputs = proc(
+                        text=batch_q,
+                        padding="max_length",
+                        max_length=64,
+                        truncation=True,
+                        return_tensors="pt",
+                    )
+                    inputs = {k: v.to(device) for k, v in inputs.items()}
+                    feats = _extract_feature_tensor(model.get_text_features(**inputs))
+                    arr = _l2_normalize_np(feats.detach().float().cpu().numpy()).astype(np.float32)
+                    chunks.append(arr)
+                    del inputs, feats
+                    inputs = feats = None
+        finally:
+            del inputs, feats, model, proc, bundle
     return np.concatenate(chunks, axis=0)
 
 
