@@ -21,8 +21,8 @@
    - **Tier 4**: **离线 `faster-whisper` 自适应语音转写自动兜底（`whisper_model="auto"`）** —— 英文视频自动选用 `base.en`、10 分钟内中文视频选用 `small`、长视频选用 `base` 并结合强化简体中文提示词，即使无外挂字幕也能在本地完成全片高精度词级时间戳转写。
    - 按章节/时间窗口切分为无损段落（`1..N`），确保数小时公开课也能 **100% 完整精读**。
 
-3. **v2.3 双轨主动认知与通用动态视觉引擎（无提示自动实体发现与跨切镜 Re-ID + 认知演化闭环 + 微 UI 阶跃感知 + 布局 OCR / SigLIP2 + 区域 Diff + 可选 L3 GPU Worker）**
-   - **v2.3 无提示自动实体发现与跨切镜视觉 Re-ID（L3 零新增权重升级）**：`read_video_segment(..., zoom_mode="l3_track")` 在 `track_entities` 留空或传 `"auto"` 时无需提前猜测物体名词，自动融合相机解耦残差光流（`RAFT-Small`）、通用开放超类语义提议（`YOLOE-11s-seg`）与 `SAM 2.1` `6×6` 零种子兜底锁定动态主体，并在 `SAM 2.1` 传播后做镜头内掩码去重与闭包显存彻底回收（`0 B` 泄漏）；跨硬切与 `A→B→A` 切出镜头通过自适应 `4×4` 空间网格切镜检测、复用同一次前向的 **SigLIP 2 前景 Patch-Token 局部匹配**（`+0 MB` 显存）、环形色相/曝光平滑色彩与匈牙利 1 对 1 匹配保号（在 19 题零漏洞真实 DAVIS 对抗基准达 **`17/19 (89.5%)`**，同类异体负对照 `4/4` 零误并，峰值显存 `822 MB`；注：手物交互 HOI 目前为实验能力，仅在显式提供 `hand_boxes_by_frame` 或可检出手部时生效，实拍裸手视频主要依赖运动与通用语义发现）。
+3. **v2.4 双轨主动认知与开放世界动态视觉引擎（4,585 类无提示发现 + 实拍双体制 HOI + 3D 运动学耦合 + 跨切镜 Re-ID + 认知演化闭环 + 可选 L3 GPU Worker）**
+   - **v2.4 开放世界无提示发现、实拍双体制 HOI 与跨切镜视觉 Re-ID（L3 GPU Worker）**：`read_video_segment(..., zoom_mode="l3_track")` 在 `track_entities` 留空或传 `"auto"` 时无需提前猜测物体名词——① **4,585 类免文本编码器开放发现**（`yoloe-26s-seg-pf.pt` + `retina_masks=True`，离线无缝降级 `yoloe-11s-seg.pt`）融合相机解耦残差光流（`RAFT-Small`）与延迟合批 `SAM 2.1` 零种子兜底；② **实拍双体制手物交互（HOI）**：CPU 零显存 `MediaPipe HandLandmarker`（全图 + `256×256` 腕部裁剪）与 `yolo26n-pose.pt`（17 关键点安全限幅腕部外推）双轨检手，结合 Pre/Post-SAM2 像素掩码接触、双向面积加权人体判定、单手 2D 遮挡竞争消歧、全局多帧背景板审计、**3D 人-物运动学耦合门禁**（拦截逆向交叉路过、摇镜大背景与远离静物）以及 `Sam2Model` 单点偏置安全网；③ **每镜头隔离 CoTracker3 + 零抖动三阶段调度**：多镜头全查询/均匀网格均按 `shot_id` 强制可见性隔离，GPU 384px 原生限幅峰值 `<= 1.65 GB`，`RAFT + Pose + YOLOE-PF + SAM 2.1 + SigLIP 2` 全程 `<= 828 MB` 且 10/10 GPU 异常路径零滞留显存回收；④ **实拍 57 条 DAVIS 视频实机验收**：既有对抗基准 `eval_v23` 达 **`18/19 (94.7%)`**（同类异体 `4/4` 零误并），开放世界实拍 HOI 基准 `eval_v24` 达 **`14/17 (82.4%)`**（C1 通过项 100% Rank-1），19 条零重叠扩展盲测集达 **`18/19 (94.7%)`**，全部 **9/9 空手负例序列达成 `0` 误报**。*诚实边界*：实拍 HOI 主要覆盖可见人体、半身或含局部手臂的实拍场景（纯第一人称边缘裁切无躯干大裸手、躯干完全遮挡持物及极远景帆后微缩手仍受单目 2D 与轻量手检上限约束）；开放世界 4,585 类原始标签偶有近邻漂移，由上层 VLM 结合叠图与逐字稿完成最终语义正名。
    - **毫秒级认知演化引擎（`cognitive_loop`）**：纯 CPU 离线自动抽取视频动态演变——① **代码演变 `git-log` 与撤销回滚检测**（追踪变量值时序变化及犹豫撤销）；② **中英双语音画矛盾与静默反例自动报警**（对比口述参数与屏幕 OCR 数值，检测“嘴上安抚但屏幕报错”的静默反例并置顶至 `Attention Hints`）；③ **微 UI 阶跃感知与白板/GUI 时间线**（5 帧 RGB 阶跃检测捕捉静默勾选框与下拉菜单切换，结合模糊 OCR 容错还原 `OFF -> ON` / `JSON -> CSV` 顺序、白板节点绘制先后及同画布被擦除错边）；④ **光标悬停犹豫检测**（区分真点击 `click_hotspot` 与悬停未点 `hover_hesitation`）。
    - **目标驱动与先猜后看行动闭环**：`prepare_full_video(..., goal="...")` 按学习目标动态加权注意力提示；`read_video_segment(..., prediction="...")` 支持在读片前显式记录预期并与真实音画对照；`verify_video_code` 运行/对拍失败时自动生成精准倒带放大建议；`save_study_note` 新增**证据内容门禁（Evidence Linter）**，自动拦截越界捏造时间戳并提示缺乏音画支撑的技术论断。
    - **按需 1080p HTTP-Range 定点抽帧与原生 MP4 短视频切片直通（零整片 1080p 重下）**：`extract_precision_frames` 采用「本地 1080p → PyAV 原生 HTTP-Range 1080p 定点拉取 → 本地 720p 秒级兜底」三级零整片下载策略（38 分钟视频定点抽 5 帧仅传 `~2 MB`、`0.85s`，无需外部 `ffmpeg`）；`read_video_segment` 新增 `zoom_mode="clip"`，可导出 `1–20s` 原生 H.264 `.mp4` 动态短视频切片供支持原生视频输入的宿主 VLM 直看。
@@ -86,20 +86,27 @@ pip install -r ~/.gemini/config/plugins/video-reading-plugin/requirements.txt
 默认安装为**纯 CPU 轻量版（Python 3.13 + ONNX）**，零 GPU 依赖，日常 PPT/代码/屏幕教学视频零显存开销秒开。  
 若你的机器配备 NVIDIA GPU（已验证 RTX 5070 Blackwell `sm_120` + PyTorch CUDA 13.0）并希望解锁**实拍视频、3D 运镜解耦、非语音声学事件（CED-Mini）、开放词表跨遮挡实体追踪（YOLOE + SAM 2.1）与长程点追踪（CoTracker3）**：
 
-1. **创建独立 Python 3.12 L3 虚拟环境**（绝不污染 Python 3.13 主插件环境）：
+1. **创建独立 Python 3.12 L3 虚拟环境**（绝不污染 Python 3.13 主插件环境；需已安装 `git` 用于拉取锁 commit 的 `cotracker` 与 `clip` 源码依赖）：
    ```powershell
-   # 使用系统 Python 3.12 创建隔离虚拟环境，安装 PyTorch cu130 与 L3 依赖
+   # 使用系统 Python 3.12 创建隔离虚拟环境，安装 PyTorch cu130、L3 依赖并预拉取 ~55.7 MB v2.4 可选权重
    powershell -ExecutionPolicy Bypass -File .\install.ps1 -EnableL3
    ```
-   或直接指向已建好的 Python 3.12 `.venv-l3` 解释器：
+   或直接指向已建好的 Python 3.12 `.venv-l3` 解释器（升级时自动保留既有 `l3_config.json`）：
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1 -L3Python "C:\path\to\.venv-l3\Scripts\python.exe"
+   ```
+   如需自检或离线预下载 v2.4 可选权重（`yoloe-26s-seg-pf.pt`、`yolo26n-pose.pt`、`hand_landmarker.task`，合计 `~55.7 MB`；可通过环境变量 `L3_DATA_DIR` 自定义数据与权重目录）：
+   ```powershell
+   # 仅检查本地权重状态（零网络请求，配合 --strict 可用于 CI/安装校验）
+   python -m server.l3.weights_fetch --check
+   # 手动一次性预下载权重至 <L3_DATA_DIR>/weights
+   python -m server.l3.weights_fetch
    ```
 2. **智能分流与优雅降级**：
    - `prepare_full_video(..., l3_mode="auto")` 自动识别视频类型：PPT/IDE/代码教学视频走路线 A（0 显存）；实拍/高运动/3D 视频按需拉起独立 Python 3.12 L3 GPU Worker。
    - `search_in_video(..., audio_query="掌声/爆炸/笑声/键盘", use_l3="auto")` 支持非语音声学事件与多模态 RRF 融合定位。
-   - `read_video_segment(..., zoom_timestamps="01:10-01:16", zoom_mode="l3_track", track_entities="auto")` 启动 Tier-2 相机解耦光流（RAFT）+ 无提示自动实体发现与跨切镜视觉 Re-ID 保号（或传入 `"person, ball"` / `"person, auto"` 执行指定词表或混合追踪）+ SAM 2.1 跨遮挡追踪 + CoTracker3 长程点追踪 + 原生带音轨 MP4 / `0.25x` 慢放 / 全跨度联系表切片包。
-   - 若环境无 Python 3.12 或无 CUDA GPU（或设置环境变量 `L3_PYTHON_EXE=off`），所有工具均自动无缝回退至路线 A，零报错、零启动开销。
+   - `read_video_segment(..., zoom_timestamps="01:10-01:16", zoom_mode="l3_track", track_entities="auto")` 启动 Tier-2 相机解耦光流（RAFT）+ 4,585 类开放世界无提示发现（YOLOE-26s-seg-pf）与实拍双体制 HOI（MediaPipe + YOLO26n-Pose + 3D 运动学耦合）+ SAM 2.1 跨遮挡追踪 + 跨切镜 SigLIP 2 Re-ID 保号 + 每镜头隔离 CoTracker3 长程点追踪 + 原生带音轨 MP4 / `0.25x` 慢放 / 全跨度联系表切片包（`sidecar.json` 透出 `detector_backend` 与 `hoi_backend`）。
+   - 若环境无 Python 3.12 或无 CUDA GPU（或设置环境变量 `L3_PYTHON_EXE=off`），所有工具均自动无缝回退至路线 A，零报错、零启动开销；若缺少 v2.4 可选权重则严格离线不阻塞、自动降级至 `yoloe-11s-seg.pt`。
 
 ---
 
