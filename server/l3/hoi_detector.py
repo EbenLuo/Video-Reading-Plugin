@@ -212,6 +212,8 @@ BODY_WEAR_NON_HOI_LABELS = {
     "armband",
     "wristband",
     "sunglasses",
+    "glasses",
+    "eyeglasses",
     "goggles",
     "earring",
     "earrings",
@@ -285,6 +287,8 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
     "armband",
     "wristband",
     "sunglasses",
+    "glasses",
+    "eyeglasses",
     "goggles",
     "earring",
     "earrings",
@@ -319,7 +323,7 @@ def _find_pose_weights() -> Path | None:
     paths = apply_l3_cache_env()
     for name in ("yolo26n-pose.pt", "yolo11n-pose.pt", "yolo26s-pose.pt", "yolo11s-pose.pt"):
         p = paths.weights_dir / name
-        if p.is_file() and p.stat().st_size > 1_000_000:
+        if p.is_file() and p.stat().st_size >= 2_000_000:
             return p
     return None
 
@@ -327,7 +331,7 @@ def _find_pose_weights() -> Path | None:
 def _find_mediapipe_hand_task() -> Path | None:
     paths = apply_l3_cache_env()
     p = paths.weights_dir / "hand_landmarker.task"
-    if p.is_file() and p.stat().st_size > 500_000:
+    if p.is_file() and p.stat().st_size >= 2_000_000:
         return p
     return None
 
@@ -550,7 +554,10 @@ def detect_hands_and_poses(
                                 }
                             )
                             # Left arm (elbow=7, wrist=9) & Right arm (elbow=8, wrist=10)
+                            n_kp = int(k_xy.shape[1]) if k_xy.ndim >= 2 else 0
                             for e_i, w_i in ((7, 9), (8, 10)):
+                                if w_i >= n_kp or e_i >= n_kp:
+                                    continue
                                 w_cf = float(k_cf[pi, w_i])
                                 if not math.isfinite(w_cf) or w_cf < 0.42:
                                     continue
@@ -558,14 +565,14 @@ def detect_hands_and_poses(
                                 if not (math.isfinite(wx) and math.isfinite(wy) and 0.0 <= wx <= w and 0.0 <= wy <= h):
                                     continue
                                 e_cf = float(k_cf[pi, e_i])
-                                if math.isfinite(e_cf) and e_cf >= 0.35:
-                                    ex, ey = float(k_xy[pi, e_i, 0]), float(k_xy[pi, e_i, 1])
+                                ex, ey = float(k_xy[pi, e_i, 0]), float(k_xy[pi, e_i, 1])
+                                if math.isfinite(e_cf) and e_cf >= 0.35 and math.isfinite(ex) and math.isfinite(ey):
                                     arm_dx, arm_dy = wx - ex, wy - ey
                                     raw_arm_len = math.hypot(arm_dx, arm_dy)
                                     arm_len = max(16.0, min(180.0, raw_arm_len))
                                     ux, uy = (arm_dx / raw_arm_len, arm_dy / raw_arm_len) if raw_arm_len > 1e-3 else (0.0, 1.0)
-                                    hx = max(0.0, min(float(w - 1), wx + 0.34 * arm_dx))
-                                    hy = max(0.0, min(float(h - 1), wy + 0.34 * arm_dy))
+                                    hx = max(0.0, min(float(w - 1), wx + 0.34 * arm_len * ux))
+                                    hy = max(0.0, min(float(h - 1), wy + 0.34 * arm_len * uy))
                                 else:
                                     arm_len = max(24.0, 0.22 * math.hypot(px1 - px0, py1 - py0))
                                     ux, uy = 0.0, 1.0
@@ -668,10 +675,18 @@ def detect_hands_and_poses(
                                     fi_mp_hands.append(hd)
 
                     # 2b. Pose-guided 256x256 wrist-crop MediaPipe refinement (rescues small far-away hands!)
-                    for wc in (wrist_cands_by_frame.get(fi) or [])[:6]:
+                    # Sort wrists by confidence descending so high-conf wrists are never suppressed by weak wrists.
+                    sorted_wrists = sorted(
+                        wrist_cands_by_frame.get(fi) or [],
+                        key=lambda d: -(float(d.get("conf") or 0.0)),
+                    )
+                    for wc in sorted_wrists[:6]:
                         hx, hy = float(wc["palm_px"][0]), float(wc["palm_px"][1])
+                        # Only skip pose_wrist when a MediaPipe 21-landmark hand already covers this wrist;
+                        # NEVER suppress the second pose_wrist of a two-handed grip (handlebars, bat, stick)!
                         already_covered = any(
-                            math.hypot(hx - float(mh_d["palm_px"][0]), hy - float(mh_d["palm_px"][1]))
+                            ("mediapipe" in str(mh_d.get("source") or ""))
+                            and math.hypot(hx - float(mh_d["palm_px"][0]), hy - float(mh_d["palm_px"][1]))
                             <= max(
                                 24.0,
                                 0.55 * max(mh_d["bbox_px"][2] - mh_d["bbox_px"][0], mh_d["bbox_px"][3] - mh_d["bbox_px"][1]),
@@ -688,8 +703,20 @@ def detect_hands_and_poses(
                             crop = cv2.resize(rgb[cy0:cy1, cx0:cx1], (256, 256), interpolation=cv2.INTER_CUBIC)
                             cr = mp_det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(crop)))
                             if cr and cr.hand_landmarks:
-                                hlms = cr.hand_landmarks[0]
-                                sc = float(cr.handedness[0][0].score) if (cr.handedness and cr.handedness[0]) else 0.78
+                                # Pick hand closest to crop center (0.5, 0.5) so a bystander's hand at crop edge doesn't win
+                                best_ci = min(
+                                    range(len(cr.hand_landmarks)),
+                                    key=lambda ci_m: math.hypot(
+                                        float(np.mean([lm.x for lm in cr.hand_landmarks[ci_m]])) - 0.5,
+                                        float(np.mean([lm.y for lm in cr.hand_landmarks[ci_m]])) - 0.5,
+                                    ),
+                                )
+                                hlms = cr.hand_landmarks[best_ci]
+                                sc = (
+                                    float(cr.handedness[best_ci][0].score)
+                                    if (cr.handedness and best_ci < len(cr.handedness) and cr.handedness[best_ci])
+                                    else 0.78
+                                )
                                 cw_px, ch_px = float(cx1 - cx0), float(cy1 - cy0)
                                 lms_px = [(cx0 + lm.x * cw_px, cy0 + lm.y * ch_px) for lm in hlms]
                                 hd = _landmarks_to_hand_dict(
@@ -730,9 +757,63 @@ def detect_hands_and_poses(
     }
 
 
+_NON_HUMAN_MODIFIERS = {
+    "toy",
+    "snow",
+    "gingerbread",
+    "statue",
+    "mannequin",
+    "doll",
+    "action",
+    "figurine",
+    "puppet",
+    "stuffed",
+    "plush",
+    "lego",
+    "cartoon",
+    "paper",
+    "cardboard",
+    "wooden",
+    "plastic",
+    "porcelain",
+}
+
+_PERSON_ROLE_HEAD_NOUNS = {
+    "person",
+    "people",
+    "man",
+    "woman",
+    "boy",
+    "girl",
+    "child",
+    "player",
+    "dancer",
+    "skater",
+    "rider",
+    "cyclist",
+    "biker",
+    "runner",
+    "swimmer",
+    "driver",
+    "worker",
+    "athlete",
+    "performer",
+    "artist",
+    "musician",
+    "singer",
+    "actor",
+    "soldier",
+    "officer",
+    "referee",
+    "coach",
+}
+
+
 def is_candidate_person(
     cand: dict[str, Any],
     poses_on_frame: list[dict[str, Any]] | None = None,
+    *,
+    frame_hw: tuple[int, int] | None = None,
 ) -> bool:
     """Identifies human/person candidates via BOTH label semantics AND geometric pose alignment.
 
@@ -741,8 +822,13 @@ def is_candidate_person(
     with 0 keypoints inside their mask are NOT misclassified as `is_person=True`!
     """
     lbl = str(cand.get("label") or "").strip().lower()
-    if lbl in PERSON_ALIAS_LABELS:
-        return True
+    if lbl:
+        spaced_lbl = re.sub(r"[\s_-]+", " ", lbl)
+        if lbl in PERSON_ALIAS_LABELS or spaced_lbl in PERSON_ALIAS_LABELS:
+            return True
+        toks = spaced_lbl.split()
+        if len(toks) >= 2 and toks[-1] in _PERSON_ROLE_HEAD_NOUNS and not any(t in _NON_HUMAN_MODIFIERS for t in toks[:-1]):
+            return True
     if not poses_on_frame:
         return False
     c_bn = cand.get("bbox_norm")
@@ -757,42 +843,58 @@ def is_candidate_person(
 
     c_mask = cand.get("_mask")
     has_mask = c_mask is not None and isinstance(c_mask, np.ndarray) and c_mask.ndim == 2 and bool(c_mask.any())
+    if has_mask and frame_hw is not None and c_mask.shape[:2] != frame_hw:
+        fh_t, fw_t = int(frame_hw[0]), int(frame_hw[1])
+        if fh_t > 0 and fw_t > 0:
+            c_mask = cv2.resize(c_mask.astype(np.uint8), (fw_t, fh_t), interpolation=cv2.INTER_NEAREST) > 0
+            has_mask = bool(c_mask.any())
     c_area = max(1e-5, (c_bn_f[2] - c_bn_f[0]) * (c_bn_f[3] - c_bn_f[1]))
 
     for p_d in poses_on_frame:
         p_bn = p_d.get("bbox_norm")
         if not isinstance(p_bn, (list, tuple)) or len(p_bn) != 4:
             continue
-        iou_p = _box_iou(c_bn_f, list(p_bn))
-        p_area = max(1e-5, (float(p_bn[2]) - float(p_bn[0])) * (float(p_bn[3]) - float(p_bn[1])))
+        p_bn_f = [_safe_finite_float(v) for v in p_bn]
+        if any(v is None for v in p_bn_f):
+            continue
+        p_bn_clean = [float(v) for v in p_bn_f]  # type: ignore[arg-type]
+        iou_p = _box_iou(c_bn_f, p_bn_clean)
+        p_area = max(1e-5, (p_bn_clean[2] - p_bn_clean[0]) * (p_bn_clean[3] - p_bn_clean[1]))
 
-        k_xy = p_d.get("keypoints_xy")
-        k_cf = p_d.get("keypoints_conf")
-        if has_mask and k_xy is not None and k_cf is not None:
-            h, w = c_mask.shape[:2]
-            n_k = min(len(k_xy), len(k_cf))
-            hits = 0
-            valid_kpts = 0
-            for ki in range(n_k):
-                cf_v = _safe_finite_float(k_cf[ki], 0.0) or 0.0
-                if cf_v < 0.40:
+        k_xy_raw = p_d.get("keypoints_xy")
+        k_cf_raw = p_d.get("keypoints_conf")
+        if has_mask and k_xy_raw is not None and k_cf_raw is not None:
+            try:
+                k_xy = np.asarray(k_xy_raw, dtype=np.float32)
+                k_cf = np.asarray(k_cf_raw, dtype=np.float32).reshape(-1)
+            except Exception:
+                k_xy = None
+                k_cf = None
+            if k_xy is not None and k_cf is not None and k_xy.ndim == 2 and k_xy.shape[1] >= 2:
+                h, w = c_mask.shape[:2]
+                n_k = min(int(k_xy.shape[0]), int(k_cf.shape[0]))
+                hits = 0
+                valid_kpts = 0
+                for ki in range(n_k):
+                    cf_v = _safe_finite_float(k_cf[ki], 0.0) or 0.0
+                    if cf_v < 0.40:
+                        continue
+                    kx_f = _safe_finite_float(k_xy[ki, 0])
+                    ky_f = _safe_finite_float(k_xy[ki, 1])
+                    if kx_f is None or ky_f is None:
+                        continue
+                    valid_kpts += 1
+                    kx, ky = int(round(kx_f)), int(round(ky_f))
+                    if 0 <= kx < w and 0 <= ky < h and bool(c_mask[ky, kx]):
+                        hits += 1
+                if valid_kpts >= 5:
+                    # Bounded footprint + keypoint containment: rejects BOTH giant enclosing vehicles (SUV with driver)
+                    # AND held objects (bicycle/stroller/surfboard) overlapping a person's bbox with 0 body keypoints!
+                    if (0.45 * p_area <= c_area <= 1.85 * p_area) and (
+                        (hits >= 4 and iou_p >= 0.45) or (hits >= 6 and iou_p >= 0.32)
+                    ):
+                        return True
                     continue
-                kx_f = _safe_finite_float(k_xy[ki, 0])
-                ky_f = _safe_finite_float(k_xy[ki, 1])
-                if kx_f is None or ky_f is None:
-                    continue
-                valid_kpts += 1
-                kx, ky = int(round(kx_f)), int(round(ky_f))
-                if 0 <= kx < w and 0 <= ky < h and bool(c_mask[ky, kx]):
-                    hits += 1
-            if valid_kpts >= 5:
-                # Bounded footprint + keypoint containment: rejects BOTH giant enclosing vehicles (SUV with driver)
-                # AND held objects (bicycle/stroller/surfboard) overlapping a person's bbox with 0 body keypoints!
-                if (0.45 * p_area <= c_area <= 1.85 * p_area) and (
-                    (hits >= 4 and iou_p >= 0.45) or (hits >= 6 and iou_p >= 0.32)
-                ):
-                    return True
-                continue
         # Fallback when pixel mask or keypoints are absent (box-only candidate)
         if iou_p >= 0.55 and (0.45 * p_area <= c_area <= 1.85 * p_area):
             return True
@@ -950,23 +1052,31 @@ def rescue_held_objects_sam2_batch(
     *,
     person_masks_by_frame: dict[int, np.ndarray],
     existing_masks_by_frame: dict[int, np.ndarray],
+    shot_ids_by_frame: list[int] | None = None,
+    unload_after: bool = True,
     model_id: str = DEFAULT_SAM2_MODEL_ID,
     host: ModelHost | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Rescues truly unknown held objects via SAM 2.1 single-point mask-offset prompting.
 
     CPU pre-filters every hand BEFORE loading `Sam2Model` (avoiding needless GPU swaps when all hands
-    are masked out), updates `e_mask` dynamically after each rescued object, and enforces strict
-    anti-empty-hand quality gates (pred_iou >= 0.76, stability >= 0.72, wrist exclusion,
+    are masked out), updates `e_mask` dynamically after each rescued object, scopes spatial dedup strictly
+    within each shot (never dropping Shot 1+ held objects at the same screen coordinates as Shot 0!), and
+    enforces strict anti-empty-hand quality gates (pred_iou >= 0.76, stability >= 0.72, wrist exclusion,
     person_overlap < 0.35, border_sides <= 1, Lab ring contrast >= 22.0).
     """
     import torch
 
     if not unmatched_hands or not shot_frames or not torch.cuda.is_available():
-        return [], {"backend": "none", "rescued": 0}
+        return [], {"backend": "none", "rescued": 0, "ready_hands": 0, "gpu_invoked": False}
 
     t0 = time.perf_counter()
     mh = host or get_model_host()
+
+    def _shot_of(fi_val: int) -> int:
+        if shot_ids_by_frame is not None and 0 <= fi_val < len(shot_ids_by_frame):
+            return int(shot_ids_by_frame[fi_val])
+        return 0
 
     # CPU pre-filtering BEFORE entering ModelHost.stage so we never evict YOLOE-PF unless needed!
     norm_by_fi: dict[int, np.ndarray] = {}
@@ -1008,8 +1118,9 @@ def rescue_held_objects_sam2_batch(
             ready_by_fi.setdefault(fi, []).append((hd, prep[0], prep[1], prep[2], prep[3]))
 
     if not ready_by_fi:
-        return [], {"backend": "none", "rescued": 0}
+        return [], {"backend": "none", "rescued": 0, "ready_hands": 0, "gpu_invoked": False}
 
+    ready_count = sum(len(v) for v in ready_by_fi.values())
     rescued: list[dict[str, Any]] = []
     vram_rep: dict[str, Any] = {}
     sam_err: str | None = None
@@ -1019,7 +1130,7 @@ def rescue_held_objects_sam2_batch(
             f"{model_id}_img",
             lambda: _load_sam2_image_bundle(model_id, device="cuda"),
             on_gpu=True,
-            unload_after=True,
+            unload_after=unload_after,
             cleanup=_cleanup_sam2_bundle,
         ) as (bundle, rep):
             model = bundle["model"]
@@ -1126,7 +1237,14 @@ def rescue_held_objects_sam2_batch(
 
                             if best_m is not None:
                                 m_hw, bn, bpx, area_pct, pred_iou = best_m
-                                if not any(_box_iou(bn, r["bbox_norm"]) >= 0.45 for r in rescued):
+                                cur_sid = _shot_of(int(fi))
+                                same_shot_dup = any(
+                                    _shot_of(int(r["seed_frame_idx"])) == cur_sid
+                                    and abs(int(fi) - int(r["seed_frame_idx"])) <= 8
+                                    and _box_iou(bn, r["bbox_norm"]) >= 0.45
+                                    for r in rescued
+                                )
+                                if not same_shot_dup:
                                     rescued.append(
                                         {
                                             "seed_frame_idx": int(fi),
@@ -1170,6 +1288,8 @@ def rescue_held_objects_sam2_batch(
     return rescued, {
         "backend": "sam2_mask_offset_bf16",
         "rescued": len(rescued),
+        "ready_hands": ready_count,
+        "gpu_invoked": True,
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "vram_telemetry": vram_rep,
     }

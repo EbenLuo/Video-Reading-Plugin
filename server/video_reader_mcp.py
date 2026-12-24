@@ -633,7 +633,11 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
     ]
     if bundle:
         if bundle.get("clip_path"):
-            lines.append(f"- **原生 MP4 切片（带音轨）**: `{bundle['clip_path']}`")
+            c_info = bundle.get("clip_info") or {}
+            sc_int = (bundle.get("sidecar") or {}).get("clip_integrity") or {}
+            has_aud = c_info.get("has_audio") if "has_audio" in c_info else sc_int.get("has_audio", True)
+            aud_tag = "带音轨" if has_aud else "无音轨"
+            lines.append(f"- **原生 MP4 切片（{aud_tag}）**: `{bundle['clip_path']}`")
         if bundle.get("slowmo_path"):
             lines.append(f"- **0.25x 慢放伴随切片（突破 VLM 1fps 盲区）**: `{bundle['slowmo_path']}`")
         if bundle.get("contact_sheet_path"):

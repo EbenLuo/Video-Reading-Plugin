@@ -3,15 +3,16 @@
 All 17 clips are real DAVIS 2017 video sequences with visually verified ground-truth `obj_id` pixel masks
 (ignore label `255` explicitly excluded) and ZERO prompt words (`prompts=None`):
 - Suite C1 (8 Real-Video HOI Positives):
-  `cat-girl` (id2 kitten), `loading` (id2 box), `shooting` (id1 handheld camera), `stroller` (id2 stroller),
+  `cat-girl` (id2 kitten), `loading` (id2 box), `shooting` (id1 carried rifle), `stroller` (id2 stroller),
   `hockey` (id2 hockey stick, gloved hands!), `bike-packing` (id1 road bike), `tennis` (id2 racket),
   `kite-walk` (id3 carried kiteboard).
   Measures pixel-exact held-object segmentation (`mIoU >= 0.35`, `visible_ratio >= 0.40`), explicit
   `hand_touched == True` HOI attribution on the GT-matched entity, AND logs `rank1_mask_miou` +
   `nontarget_hoi_count` / `nontarget_hoi_labels` transparently!
 - Suite C2 (3 Non-Vacuous Real-Video Empty-Hand HOI Negatives):
-  `dance-twirl`, `rollerblade`, `breakdance` (ALL require `hands_detected > 0` so zero-hand clips can
-  NEVER pass vacuously!). Verifies ZERO hallucinated `hand_contact_sam2` rescues AND `false_hoi_count == 0`!
+  `dance-twirl`, `rollerblade`, `breakdance` (ALL require `hands_detected > 0`, and log `mediapipe_hands`
+  and `sam2_gpu_invoked` transparently so SAM2 rescue coverage is never overstated!). Verifies ZERO
+  hallucinated `hand_contact_sam2` rescues AND `false_hoi_count == 0`!
 - Suite A3 (6 Completely Unseen Real-Video Open-World OOV Classes):
   `camel` (id1), `koala` (id1), `flamingo` (id1), `rhino` (id1), `tractor-sand` (id3 tractor),
   `paragliding-launch` (id1 paragliding harness/pack).
@@ -136,7 +137,7 @@ def run_suite_c1_real_hoi_positives() -> tuple[list[dict[str, Any]], float]:
     specs = [
         ("cat-girl", 2, "held kitten"),
         ("loading", 2, "carried green box"),
-        ("shooting", 1, "handheld cinema camera"),
+        ("shooting", 1, "carried rifle"),
         ("stroller", 2, "pushed baby stroller"),
         ("hockey", 2, "gripped hockey stick (gloves)"),
         ("bike-packing", 1, "road bicycle held by hands"),
@@ -234,7 +235,11 @@ def run_suite_c2_real_hoi_negatives() -> tuple[list[dict[str, Any]], float]:
         sam2_rescues = [e for e in ents if str(e.get("discovery_source") or "") == "hand_contact_sam2"]
         hoi_flagged = [e for e in ents if e.get("hand_touched")]
         sh_meta = ((ent_res.get("detection_meta") or {}).get("shots") or [{}])[0]
+        hoi_meta = sh_meta.get("hoi_meta") or {}
         hands_cnt = int(sh_meta.get("hand_detections") or 0)
+        mp_cnt = int(hoi_meta.get("mediapipe_hands") or 0)
+        pw_cnt = int(hoi_meta.get("pose_wrist_hands") or 0)
+        sam2_invoked = bool((sh_meta.get("hoi_rescue_vram_telemetry") or {}).get("elapsed_sec"))
 
         # Anti-vacuous gate: hands MUST actually be detected so HOI false-positive suppression is genuinely exercised!
         passed = (hands_cnt > 0) and (len(sam2_rescues) == 0) and (len(hoi_flagged) == 0)
@@ -246,10 +251,13 @@ def run_suite_c2_real_hoi_negatives() -> tuple[list[dict[str, Any]], float]:
                 "desc": desc,
                 "passed": passed,
                 "non_vacuous_hands": hands_cnt > 0,
+                "sam2_gpu_invoked": sam2_invoked,
                 "sam2_false_rescues": len(sam2_rescues),
                 "false_hoi_count": len(hoi_flagged),
                 "false_hoi_labels": [e.get("label") for e in hoi_flagged],
                 "hands_detected": hands_cnt,
+                "mediapipe_hands": mp_cnt,
+                "pose_wrist_hands": pw_cnt,
                 "entity_count": len(ents),
             }
         )
@@ -325,7 +333,9 @@ def main() -> int:
     c1_obj = sum(1 for r in res_c1 if r["obj_found"])
     c1_hands = sum(1 for r in res_c1 if r["hands_detected"] > 0)
     c1_r1 = sum(1 for r in res_c1 if r["passed"] and r["best_rank"] == 1)
+    c1_clean = sum(1 for r in res_c1 if r["passed"] and r["nontarget_hoi_count"] == 0)
     c2_p = sum(1 for r in res_c2 if r["passed"])
+    c2_sam2_ran = sum(1 for r in res_c2 if r.get("sam2_gpu_invoked"))
     a3_p = sum(1 for r in res_a3 if r["passed"])
     a3_r1 = sum(1 for r in res_a3 if r["passed"] and r["best_rank"] == 1)
     tot_p = sum(1 for r in all_res if r["passed"])
@@ -338,6 +348,7 @@ def main() -> int:
         "suite_c1_real_hoi_positives": {
             "pass": c1_p,
             "rank1_pass": c1_r1,
+            "zero_nt_hoi_pass": c1_clean,
             "obj_found": c1_obj,
             "clips_with_hands": c1_hands,
             "total": len(res_c1),
@@ -345,6 +356,7 @@ def main() -> int:
         },
         "suite_c2_real_hoi_negatives": {
             "pass": c2_p,
+            "sam2_gpu_exercised": c2_sam2_ran,
             "total": len(res_c2),
             "pct": round(100.0 * c2_p / max(1, len(res_c2)), 1),
         },
@@ -361,8 +373,8 @@ def main() -> int:
 
     print("\n================ EVAL_V2_4 HARDENED OPEN-WORLD & REAL-VIDEO HOI BENCHMARK (REAL DAVIS GPU) ================")
     print(f"OVERALL                          : {tot_p}/{len(all_res)} ({report['overall']['pct']}%) | Peak VRAM={peak_vram} MB | Elapsed={elapsed}s")
-    print(f"Suite C1 Real HOI Positives (8)  : {c1_p}/{len(res_c1)} ({report['suite_c1_real_hoi_positives']['pct']}%) | Rank1={c1_r1}/{len(res_c1)} | ObjFound={c1_obj}/{len(res_c1)} | Hands={c1_hands}/{len(res_c1)}")
-    print(f"Suite C2 Non-Vacuous HOI Neg (3) : {c2_p}/{len(res_c2)} ({report['suite_c2_real_hoi_negatives']['pct']}%)")
+    print(f"Suite C1 Real HOI Positives (8)  : {c1_p}/{len(res_c1)} ({report['suite_c1_real_hoi_positives']['pct']}%) | Rank1={c1_r1}/{len(res_c1)} | Zero-nt_hoi={c1_clean}/{len(res_c1)} | ObjFound={c1_obj}/{len(res_c1)} | Hands={c1_hands}/{len(res_c1)}")
+    print(f"Suite C2 Non-Vacuous HOI Neg (3) : {c2_p}/{len(res_c2)} ({report['suite_c2_real_hoi_negatives']['pct']}%) | SAM2-GPU-Exercised={c2_sam2_ran}/{len(res_c2)}")
     print(f"Suite A3 Unseen Open-World (6)   : {a3_p}/{len(res_a3)} ({report['suite_a3_unseen_open_world_oov']['pct']}%) | Rank1={a3_r1}/{len(res_a3)}")
     print("\n--- Per-Case Brutally Honest Diagnostic ---")
     for r in all_res:
@@ -375,8 +387,8 @@ def main() -> int:
             )
         elif r["suite"] == "C2_real_hoi_negatives":
             print(
-                f"  {tag:4s} {r['test_id']:22s} | non_vacuous={r['non_vacuous_hands']} | sam2_rescues={r['sam2_false_rescues']} | "
-                f"false_hoi={r['false_hoi_count']} ({r['false_hoi_labels']}) | hands={r['hands_detected']} | ents={r['entity_count']}"
+                f"  {tag:4s} {r['test_id']:22s} | non_vacuous={r['non_vacuous_hands']} | sam2_ran={r['sam2_gpu_invoked']} | sam2_rescues={r['sam2_false_rescues']} | "
+                f"false_hoi={r['false_hoi_count']} ({r['false_hoi_labels']}) | hands={r['hands_detected']}(mp={r['mediapipe_hands']},pw={r['pose_wrist_hands']}) | ents={r['entity_count']}"
             )
         else:
             print(

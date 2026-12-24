@@ -431,10 +431,178 @@ def test_pf_macro_reid_and_4shot_cotracker3_support_grid() -> None:
     print("PASS test_pf_macro_reid_and_4shot_cotracker3_support_grid")
 
 
+def test_swarm_round2_p0_p1_regressions() -> None:
+    """Locks in every P0/P1 regression caught by the 4-agent Round-2 adversarial swarm audit on e5f4ccd."""
+    import tempfile
+    from l3.weights_fetch import main as weights_fetch_main
+
+    h, w = 240, 320
+    frames = [np.full((h, w, 3), 50, dtype=np.uint8) for _ in range(4)]
+
+    # 1. RT2 P0-1: Rescued `hand_manipulated_object` held against a person's chest (>=78% inside person mask)
+    #    MUST NEVER be absorbed and deleted by `_deduplicate_shot_propagated_tracks`!
+    p_m = np.zeros((h, w), dtype=bool)
+    p_m[20:220, 60:240] = True
+    held_m = np.zeros((h, w), dtype=bool)
+    held_m[90:140, 120:180] = True  # 100% contained inside person mask!
+    prop_h = {
+        "entities": [
+            {"obj_id": 1, "label": "woman", "visible_frames": 4, "seed_conf": 0.90},
+            {"obj_id": 2, "label": "hand_manipulated_object", "visible_frames": 4, "seed_conf": 0.85},
+        ],
+        "masks_by_frame": {fi: {1: p_m.copy(), 2: held_m.copy()} for fi in range(4)},
+    }
+    smap_h = {
+        1: {"label": "woman", "is_person": True, "hand_touched": False, "discovery_source": "yoloe_generic"},
+        2: {
+            "label": "hand_manipulated_object",
+            "is_person": False,
+            "hand_touched": True,
+            "hand_contact_source": "mediapipe_full",
+            "discovery_source": "hand_contact_sam2",
+        },
+    }
+    _deduplicate_shot_propagated_tracks(prop_h, smap_h)
+    assert len(prop_h["entities"]) == 2, f"Rescued held object was wrongly absorbed into person: {prop_h['entities']}"
+
+    # 2. RT3 P0-2: Border-anchored (>=2 borders, >=10% area) wall/ground slabs AND low-conf (<0.32) RAM++ labels
+    #    MUST be rejected even for MediaPipe hands!
+    wall_m = np.zeros((h, w), dtype=bool)
+    wall_m[120:240, 140:320] = True  # bottom + right edges (b_sides=2), area=28% -> clamp to 15%
+    wall_m = np.zeros((h, w), dtype=bool)
+    wall_m[160:240, 140:320] = True  # 80x180 = 14400 px = 18.75%, b_sides=2 (bottom+right)
+    low_m = np.zeros((h, w), dtype=bool)
+    low_m[140:180, 150:200] = True
+    mp_hand = [
+        {
+            "seed_frame_idx": 1,
+            "label": "hand",
+            "source": "mediapipe_wrist_crop",
+            "conf": 0.90,
+            "bbox_norm": [155 / w, 155 / h, 185 / w, 185 / h],
+            "bbox_px": [155.0, 155.0, 185.0, 185.0],
+        }
+    ]
+    out_slab = annotate_hand_object_interactions(
+        frames,
+        [
+            {
+                "seed_frame_idx": 1,
+                "label": "caribbean",
+                "conf": 0.85,
+                "bbox_norm": [140 / w, 160 / h, 1.0, 1.0],
+                "border_sides": 2,
+                "_mask": wall_m,
+                "discovery_source": "motion+yoloe",
+            },
+            {
+                "seed_frame_idx": 1,
+                "label": "blessing",
+                "conf": 0.197,
+                "bbox_norm": [150 / w, 140 / h, 200 / w, 180 / h],
+                "border_sides": 0,
+                "_mask": low_m,
+                "discovery_source": "yoloe_generic",
+            },
+        ],
+        mp_hand,
+        use_gpu=False,
+    )
+    assert all(not c.get("hand_touched") for c in out_slab), f"Wall slab / low-conf hallucination got HOI: {out_slab}"
+
+    # 3. RT3 P0-3: Coarse `pose_wrist` on large (>12% / >=50% span) object:
+    #    - 1 single passing wrist -> REJECTED (rollerblade bench)
+    #    - 2 wrists gripping (handlebars) with conf>=0.55 -> ACCEPTED (motocross-jump motorcycle!)
+    bike_m = np.zeros((h, w), dtype=bool)
+    bike_m[40:180, 100:200] = True  # 18.2% area (>12%, <=28%), bh=0.58 (>=0.50), interior (b_sides=0)
+    pw_one = [
+        {
+            "seed_frame_idx": 1,
+            "label": "hand",
+            "source": "pose_wrist",
+            "conf": 0.85,
+            "pose_conf": 0.90,
+            "bbox_norm": [110 / w, 60 / h, 140 / w, 90 / h],
+            "bbox_px": [110.0, 60.0, 140.0, 90.0],
+        }
+    ]
+    pw_two = pw_one + [
+        {
+            "seed_frame_idx": 1,
+            "label": "hand",
+            "source": "pose_wrist",
+            "conf": 0.82,
+            "pose_conf": 0.90,
+            "bbox_norm": [160 / w, 60 / h, 190 / w, 90 / h],
+            "bbox_px": [160.0, 60.0, 190.0, 90.0],
+        }
+    ]
+    cand_bike_1 = [{"seed_frame_idx": 1, "label": "motorcycle", "conf": 0.70, "bbox_norm": [100 / w, 40 / h, 200 / w, 180 / h], "border_sides": 0, "_mask": bike_m, "discovery_source": "yoloe_generic"}]
+    cand_bike_2 = [{"seed_frame_idx": 1, "label": "motorcycle", "conf": 0.70, "bbox_norm": [100 / w, 40 / h, 200 / w, 180 / h], "border_sides": 0, "_mask": bike_m, "discovery_source": "yoloe_generic"}]
+    assert annotate_hand_object_interactions(frames, cand_bike_1, pw_one, use_gpu=False)[0].get("hand_touched") is not True
+    assert annotate_hand_object_interactions(frames, cand_bike_2, pw_two, use_gpu=False)[0].get("hand_touched") is True
+
+    # 4. RT2 P1-6: Compound person nouns vs non-human modifiers + Python list `keypoints_xy` safety
+    assert is_candidate_person({"label": "hockey player"}, None) is True
+    assert is_candidate_person({"label": "ballet-dancer"}, None) is True
+    assert is_candidate_person({"label": "toy soldier"}, None) is False
+    assert is_candidate_person({"label": "snow man"}, None) is False
+    list_pose = {
+        "bbox_norm": [0.2, 0.1, 0.7, 0.9],
+        "keypoints_xy": [[140.0, 80.0], [145.0, 90.0], [150.0, 100.0], [155.0, 110.0], [160.0, 120.0], [165.0, 130.0]],
+        "keypoints_conf": [0.9] * 6,
+    }
+    assert is_candidate_person({"label": "unknown", "bbox_norm": [0.2, 0.1, 0.7, 0.9], "_mask": p_m}, [list_pose], frame_hw=(h, w)) is True
+
+    # 5. RT1 P0-2: Cross-shot user-query visibility isolation (static Shot 0 query MUST NOT leak into Shot 1 moving patch!)
+    rng = np.random.default_rng(11)
+    bg0 = rng.integers(30, 70, size=(120, 160, 3), dtype=np.uint8)
+    patch = np.zeros((28, 28, 3), dtype=np.uint8)
+    for r in range(28):
+        for c in range(28):
+            patch[r, c] = (240, 220, 30) if ((r // 5 + c // 5) % 2 == 0) else (30, 50, 230)
+    f_iso, ts_iso = [], []
+    for i in range(10):
+        fr = bg0.copy()
+        x0 = 40 if i < 5 else (40 + (i - 5) * 14)  # 100% static in Shot 0 (f0..f4), moves RIGHT in Shot 1 (f5..f9)!
+        fr[46:74, x0 : x0 + 28] = patch
+        f_iso.append(fr)
+        ts_iso.append(round(i * 0.2, 3))
+    res_iso = track_points_cotracker3(
+        f_iso,
+        ts_iso,
+        query_points_norm=[(0, (40 + 14) / 160, (46 + 14) / 120)],
+        cut_timestamps=[0.9],
+        use_gpu=False,
+    ).to_dict()
+    assert res_iso["active_track_count"] == 0 and res_iso["mean_compensated_disp_norm"] < 0.02, (
+        f"Shot 0 static query leaked across cut into Shot 1: {res_iso}"
+    )
+
+    # 6. RT2 P2-5: Early empty return includes v2.4 backend & telemetry keys
+    empty_r = track_entities_auto_reid([], [], use_gpu=False)
+    assert empty_r["detector_backend"] == "none" and empty_r["hoi_backend"] == "none"
+    assert "stage_vram_telemetry" in empty_r["detection_meta"]
+
+    # 7. RT4 P1-4: `weights_fetch --check` does NOT download anything and exits 1 with `--strict` on empty dir
+    with tempfile.TemporaryDirectory() as td:
+        rc_non_strict = weights_fetch_main(["--check", "--weights-dir", td])
+        rc_strict = weights_fetch_main(["--check", "--strict", "--weights-dir", td])
+        assert rc_non_strict == 0 and rc_strict == 1
+        assert list(Path(td).iterdir()) == [], "weights_fetch --check must NEVER create or download files!"
+
+    # 8. RT3 P2-2: `"shop window"` and `"face close-up"` filtered by updated `_PF_SCENE_HEAD_NOUNS`
+    assert _is_pf_scene_or_verb_label("shop window") is True
+    assert _is_pf_scene_or_verb_label("face close-up") is True
+    assert _is_pf_scene_or_verb_label("aqueduct") is True
+    print("PASS test_swarm_round2_p0_p1_regressions")
+
+
 if __name__ == "__main__":
     test_pf_scene_head_noun_filter_no_collateral_deletion()
     test_wear_anatomy_and_pose_person_keypoint_bounds()
     test_pixel_mask_hoi_breakdance_subpart_and_tiny_held_object()
     test_nan_tiny_frame_and_post_sam2_caller_hand_resilience()
     test_pf_macro_reid_and_4shot_cotracker3_support_grid()
+    test_swarm_round2_p0_p1_regressions()
     print("ALL_L3_V24_OPEN_WORLD_HOI_TESTS_PASSED")

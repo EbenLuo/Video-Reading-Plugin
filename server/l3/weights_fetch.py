@@ -2,11 +2,12 @@
 
 Strictly offline-safe at runtime: runtime detectors (`_find_yoloe_pf_weights`, `_find_pose_weights`,
 `_find_mediapipe_hand_task`) NEVER block on network downloads; invoke this module from `install.ps1 -EnableL3`
-/ `install.sh --enable-l3` or manually (`python -m l3.weights_fetch`) to pre-populate `weights/`.
+/ `install.sh --enable-l3` or manually (`python -m l3.weights_fetch [--check]`) to pre-populate `weights/`.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import urllib.request
@@ -31,6 +32,23 @@ V24_WEIGHT_SPECS: tuple[tuple[str, str, int], ...] = (
         2_000_000,
     ),
 )
+
+V24_WEIGHT_MIN_BYTES: dict[str, int] = {fname: min_b for fname, _, min_b in V24_WEIGHT_SPECS}
+
+
+def check_v24_weights(weights_dir: Path | None = None) -> dict[str, str]:
+    """Dry-check status of all v2.4 weights without making any network requests."""
+    target_dir = Path(weights_dir) if weights_dir is not None else apply_l3_cache_env(create_dirs=False).weights_dir
+    status: dict[str, str] = {}
+    for fname, _, min_bytes in V24_WEIGHT_SPECS:
+        dst = target_dir / fname
+        if dst.is_file() and dst.stat().st_size >= min_bytes:
+            status[fname] = f"cached ({dst.stat().st_size} B)"
+        elif dst.is_file():
+            status[fname] = f"incomplete ({dst.stat().st_size} B < {min_bytes} B)"
+        else:
+            status[fname] = "missing"
+    return status
 
 
 def fetch_v24_weights(weights_dir: Path | None = None, *, timeout_sec: float = 60.0) -> dict[str, str]:
@@ -65,8 +83,51 @@ def fetch_v24_weights(weights_dir: Path | None = None, *, timeout_sec: float = 6
     return status
 
 
-if __name__ == "__main__":
-    res = fetch_v24_weights()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m l3.weights_fetch",
+        description="Check or pre-fetch optional v2.4 L3 open-world & HOI model weights (~55.7 MB total).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check local weight cache status only (no network downloads).",
+    )
+    parser.add_argument(
+        "--weights-dir",
+        type=str,
+        default=None,
+        help="Override target weights directory (defaults to <L3_DATA_DIR>/weights).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Per-file HTTP download timeout in seconds (default: 60).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Return non-zero exit code if any weight is missing or failed to download.",
+    )
+    args = parser.parse_args(argv)
+
+    w_dir = Path(args.weights_dir) if args.weights_dir else None
+    if args.check:
+        res = check_v24_weights(w_dir)
+        for k, v in res.items():
+            print(f"  [v2.4 weight] {k}: {v}")
+        if args.strict and any(not v.startswith("cached") for v in res.values()):
+            return 1
+        return 0
+
+    res = fetch_v24_weights(w_dir, timeout_sec=float(args.timeout))
     for k, v in res.items():
         print(f"  [v2.4 weight] {k}: {v}")
-    sys.exit(0)
+    if args.strict and any(v.startswith("skipped") for v in res.values()):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

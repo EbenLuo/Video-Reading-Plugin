@@ -1,7 +1,7 @@
 """Pillar 1 Tier-2: Camera-decoupled Dense Optical Flow (RAFT-Small / DIS fallback)
 & Long-Range Cross-Occlusion Point Tracking (CoTracker3 Online, BF16).
 
-Strictly serial GPU execution via ModelHost (<= 1.8 GB VRAM on RTX 5070 sm_120):
+Strictly serial GPU execution via ModelHost (<= 2.0 GB peak reserved VRAM on RTX 5070 sm_120):
 - Dense Flow: torchvision `raft_small` (zero-compile pure PyTorch CUDA 13.0) with automatic
   OpenCV DIS CPU fallback -> separates global background camera motion (RANSAC Homography)
   from foreground dynamic object motion (`residual_flow_map` + moving object proposals).
@@ -328,6 +328,7 @@ def compute_dense_residual_flow(
     vram_report: dict[str, Any] = {}
 
     if use_gpu:
+        raft_err: str | None = None
         try:
             import torch
 
@@ -367,8 +368,20 @@ def compute_dense_residual_flow(
                 backend = "torchvision_raft_small_cuda"
                 vram_report = rep.to_dict()
         except Exception as exc:
-            logger.debug("RAFT-Small GPU unavailable (%s); falling back to OpenCV DIS CPU flow", exc)
+            raft_err = str(exc)
+            logger.debug("RAFT-Small GPU unavailable (%s); falling back to OpenCV DIS CPU flow", raft_err)
             flows.clear()
+        if raft_err is not None:
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     if not flows:
         dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
@@ -722,15 +735,22 @@ def track_points_cotracker3(
             )
             for fi, xn, yn in query_points_norm
         ]
-        # Anchor a fresh background support grid in EVERY shot containing user queries (no [:3] cap!)
+        # Anchor a fresh background support grid in EVERY shot (>=2 frames) containing user queries (no [:3] cap!)
+        shot_frame_counts: dict[int, int] = {}
+        for s_f in frame_shot_id:
+            shot_frame_counts[s_f] = shot_frame_counts.get(s_f, 0) + 1
         earliest_fi_by_shot: dict[int, int] = {}
         for fi, _, _ in q_px:
             sid_q = frame_shot_id[fi]
+            if shot_frame_counts.get(sid_q, 0) < 2:
+                continue
             if sid_q not in earliest_fi_by_shot or fi < earliest_fi_by_shot[sid_q]:
                 earliest_fi_by_shot[sid_q] = fi
 
         shot_anchors = [earliest_fi_by_shot[s] for s in sorted(earliest_fi_by_shot.keys())]
-        grid_side = 6 if len(shot_anchors) == 1 else (4 if len(shot_anchors) <= 3 else 3)
+        grid_side = (
+            6 if len(shot_anchors) <= 1 else (4 if len(shot_anchors) <= 3 else (3 if len(shot_anchors) <= 6 else 2))
+        )
         bg_ys = np.linspace(nh * 0.08, nh * 0.92, grid_side)
         bg_xs = np.linspace(nw * 0.08, nw * 0.92, grid_side)
         min_sep = max(16.0, 0.06 * min(nw, nh))
@@ -851,9 +871,23 @@ def track_points_cotracker3(
                 backend = "cotracker3_online_bf16"
                 vram_report = rep.to_dict()
         except Exception as exc:
-            logger.debug("CoTracker3 GPU unavailable (%s); falling back to CPU PyrLK", exc)
+            ct_err = str(exc)
+            logger.debug("CoTracker3 GPU unavailable (%s); falling back to CPU PyrLK", ct_err)
             tracks_xy = None
             vis_tn = None
+        else:
+            ct_err = None
+        if ct_err is not None:
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     if tracks_xy is None or vis_tn is None:
         tracks_xy, vis_tn = _track_points_lk_cpu_fallback(
@@ -861,23 +895,30 @@ def track_points_cotracker3(
         )
         backend = "opencv_lk_cpu"
 
-    # Enforce strict causal visibility mask for CoTracker3 Online queries seeded at fi > 0
-    # (prevents hallucinated pre-query visibility inside the 16-frame online sliding window!)
-    if backend == "cotracker3_online_bf16" and all_q_px is not None:
+    # Enforce strict causal & intra-shot visibility masks for ALL queries (user queries + bg_support, GPU + CPU):
+    # - Prevents CoTracker3 Online 16-frame window from hallucinating pre-query visibility (`ti < q_fi`).
+    # - Prevents EVERY query seeded in Shot `k` from leaking visibility, displacement, or direction across
+    #   shot cuts into Shots `!= k` (both forward on GPU and backward/forward on CPU PyrLK)!
+    if all_q_px is not None:
+        has_multi_shots = bool(ct_cuts_pre) and (max(frame_shot_id) > 0)
+        f_sid_arr = np.asarray(frame_shot_id, dtype=np.int32) if has_multi_shots else None
         for pi_q, (q_fi, _, _) in enumerate(all_q_px):
-            if pi_q < vis_tn.shape[1] and q_fi > 0:
+            if pi_q >= vis_tn.shape[1]:
+                break
+            if backend == "cotracker3_online_bf16" and q_fi > 0:
                 vis_tn[:q_fi, pi_q] = 0.0
+            if f_sid_arr is not None:
+                q_sid = frame_shot_id[max(0, min(t_len - 1, int(q_fi)))]
+                vis_tn[f_sid_arr != q_sid, pi_q] = 0.0
 
     # Camera-compensated trajectory analytics & occlusion/re-entry counts
     full_step_vecs = np.diff(tracks_xy, axis=0)  # (T-1, N_all, 2)
     full_step_vis = (vis_tn[:-1] > 0.5) & (vis_tn[1:] > 0.5)
     # Break cross-cut transitions so hard camera cuts never create bogus speeds or occlusion re-entries
-    ct_cuts = [float(c) for c in (cut_timestamps or [])]
     cut_step_mask = np.zeros((t_len - 1,), dtype=bool)
-    if ct_cuts:
+    if ct_cuts_pre:
         for ti in range(t_len - 1):
-            t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
-            if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in ct_cuts):
+            if frame_shot_id[ti] != frame_shot_id[ti + 1]:
                 cut_step_mask[ti] = True
                 full_step_vis[ti, :] = False
     dts = np.maximum(0.01, np.diff(np.asarray(timestamps, dtype=np.float32)))  # (T-1,)

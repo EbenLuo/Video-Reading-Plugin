@@ -237,6 +237,7 @@ class L3WorkerClient:
                 env=env,
                 creationflags=creationflags,
             )
+            self._cached_health = None
             self._stderr_thread = threading.Thread(
                 target=self._drain_stderr, args=(self._proc.stderr,), daemon=True, name="l3-bridge-stderr"
             )

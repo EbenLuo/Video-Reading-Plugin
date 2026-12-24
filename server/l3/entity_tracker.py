@@ -157,7 +157,7 @@ def _find_yoloe_pf_weights() -> Path | None:
     paths = apply_l3_cache_env()
     for name in ("yoloe-26s-seg-pf.pt", "yoloe-11s-seg-pf.pt"):
         p = paths.weights_dir / name
-        if p.is_file() and p.stat().st_size > 1_000_000:
+        if p.is_file() and p.stat().st_size >= 10_000_000:
             return p
     return None
 
@@ -416,6 +416,14 @@ _PF_SCENE_HEAD_NOUNS = {
     "roof",
     "building",
     "bridge",
+    "aqueduct",
+    "viaduct",
+    "overpass",
+    "underpass",
+    "parapet",
+    "atrium",
+    "window",
+    "close-up",
     "fence",
     "railing",
     "room",
@@ -796,18 +804,21 @@ def detect_entities_yoloe(
                             continue
                         cid = int(clss[bi])
                         lbl = prompt_list[cid] if 0 <= cid < len(prompt_list) else f"obj_{cid}"
+                        bn_y = [
+                            round(x0 / w, 4),
+                            round(y0 / h, 4),
+                            round(x1 / w, 4),
+                            round(y1 / h, 4),
+                        ]
+                        bs_y = int(bn_y[0] <= 0.02) + int(bn_y[1] <= 0.02) + int(bn_y[2] >= 0.98) + int(bn_y[3] >= 0.98)
                         det_row: dict[str, Any] = {
                             "seed_frame_idx": int(fi),
                             "label": lbl,
                             "conf": round(float(confs[bi]), 4),
                             "bbox_px": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
-                            "bbox_norm": [
-                                round(x0 / w, 4),
-                                round(y0 / h, 4),
-                                round(x1 / w, 4),
-                                round(y1 / h, 4),
-                            ],
+                            "bbox_norm": bn_y,
                             "area_norm": round(area_norm, 4),
+                            "border_sides": bs_y,
                         }
                         if return_masks and masks_np is not None and bi < len(masks_np):
                             rm = masks_np[bi]
@@ -828,12 +839,27 @@ def detect_entities_yoloe(
                 del pe, preds, r0, boxes, masks_obj, model
         vram_report = rep.to_dict()
     except Exception as exc:
-        logger.warning("YOLOE open-vocab detection unavailable (%s); returning empty seeds", exc)
+        yoloe_err = str(exc)
+        logger.warning("YOLOE open-vocab detection unavailable (%s); returning empty seeds", yoloe_err)
+    else:
+        yoloe_err = None
+
+    if yoloe_err is not None:
+        import gc
+
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
         return [], {
             "backend": "yoloe_unavailable",
             "prompts": prompt_list,
             "detections": 0,
-            "error": str(exc),
+            "error": yoloe_err,
             "elapsed_sec": round(time.perf_counter() - t0, 3),
             "vram_telemetry": {},
         }
@@ -995,6 +1021,7 @@ def discover_sam2_grid_seeds(
     grid_n: int = 6,
     extra_points_px: list[tuple[float, float]] | None = None,
     max_seeds: int = 3,
+    unload_after: bool = True,
     model_id: str = DEFAULT_SAM2_MODEL_ID,
     host: ModelHost | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1028,7 +1055,7 @@ def discover_sam2_grid_seeds(
             f"{model_id}_img",
             lambda: _load_sam2_image_bundle(model_id, device="cuda"),
             on_gpu=True,
-            unload_after=True,
+            unload_after=unload_after,
             cleanup=_cleanup_sam2_bundle,
         ) as (bundle, rep):
             model = bundle["model"]
@@ -1122,8 +1149,21 @@ def discover_sam2_grid_seeds(
                 del enc_in, pv, img_embs, p_enc, out, model, proc, bundle
         vram_rep = rep.to_dict()
     except Exception as exc:
-        logger.warning("SAM 2.1 grid zero-seed fallback skipped (%s)", exc)
-        return [], {"backend": "failed", "error": str(exc)}
+        grid_err = str(exc)
+        logger.warning("SAM 2.1 grid zero-seed fallback skipped (%s)", grid_err)
+    else:
+        grid_err = None
+
+    if grid_err is not None:
+        import gc
+
+        gc.collect()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        return [], {"backend": "failed", "error": grid_err}
 
     raw_cands.sort(key=lambda c: -float(c["_salience"]))
     kept: list[dict[str, Any]] = []
@@ -1526,8 +1566,22 @@ def propagate_entities_sam2(
                 backend = "sam2.1_hiera_tiny_bf16"
                 vram_report = rep.to_dict()
         except Exception as exc:
-            logger.warning("SAM 2.1 GPU unavailable/failed (%s); falling back to CPU template tracking", exc)
+            sam_vid_err = str(exc)
+            logger.warning("SAM 2.1 GPU unavailable/failed (%s); falling back to CPU template tracking", sam_vid_err)
             masks_by_frame = {fi: {} for fi in range(t_len)}
+        else:
+            sam_vid_err = None
+        if sam_vid_err is not None:
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     # Lightweight CPU fallback when CUDA/SAM2 isn't available: template-matching bbox propagation
     if backend == "cpu_bbox_fallback":

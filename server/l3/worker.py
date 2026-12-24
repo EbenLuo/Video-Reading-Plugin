@@ -104,27 +104,37 @@ def _cmd_health(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
 
     mp_ok = False
     try:
-        import mediapipe  # noqa: F401
+        from mediapipe.tasks.python.vision import HandLandmarker  # noqa: F401
 
         mp_ok = True
     except Exception:
         pass
 
+    from l3.weights_fetch import V24_WEIGHT_MIN_BYTES
+
+    def _weight_ok(fname: str, min_b: int) -> bool:
+        p = paths.weights_dir / fname
+        try:
+            return p.is_file() and p.stat().st_size >= min_b
+        except OSError:
+            return False
+
     snap = host.snapshot_memory()
-    hf_hub = paths.hf_cache / "hub"
+    hf_home_eff = Path(os.environ.get("HF_HOME") or str(paths.hf_cache))
+    hf_hub = hf_home_eff / "hub"
+    torch_home_eff = Path(os.environ.get("TORCH_HOME") or str(paths.torch_cache))
+    torch_ckpts = torch_home_eff / "hub" / "checkpoints"
     cached_models = {
         "siglip2_naflex": any(hf_hub.glob("models--google--siglip2-base-patch16-naflex*")) if hf_hub.exists() else False,
         "ced_mini_onnx": any(hf_hub.glob("models--mispeech--ced-mini*")) if hf_hub.exists() else False,
         "sam2_1_tiny": any(hf_hub.glob("models--facebook--sam2.1-hiera-tiny*")) if hf_hub.exists() else False,
         "cotracker3_online": any(hf_hub.glob("models--facebook--cotracker3*")) if hf_hub.exists() else False,
-        "yoloe_11s_seg": (paths.weights_dir / "yoloe-11s-seg.pt").exists(),
-        "yoloe_26s_seg_pf": (paths.weights_dir / "yoloe-26s-seg-pf.pt").exists(),
-        "yolo26n_pose": (paths.weights_dir / "yolo26n-pose.pt").exists(),
-        "hand_landmarker_task": (paths.weights_dir / "hand_landmarker.task").exists(),
+        "yoloe_11s_seg": _weight_ok("yoloe-11s-seg.pt", 1_000_000),
+        "yoloe_26s_seg_pf": _weight_ok("yoloe-26s-seg-pf.pt", V24_WEIGHT_MIN_BYTES["yoloe-26s-seg-pf.pt"]),
+        "yolo26n_pose": _weight_ok("yolo26n-pose.pt", V24_WEIGHT_MIN_BYTES["yolo26n-pose.pt"]),
+        "hand_landmarker_task": _weight_ok("hand_landmarker.task", V24_WEIGHT_MIN_BYTES["hand_landmarker.task"]),
         "mediapipe": mp_ok,
-        "raft_small": any((paths.torch_cache / "hub" / "checkpoints").glob("raft_small*.pth"))
-        if (paths.torch_cache / "hub" / "checkpoints").exists()
-        else False,
+        "raft_small": any(torch_ckpts.glob("raft_small*.pth")) if torch_ckpts.exists() else False,
     }
     return {
         "python": sys.version.split()[0],
@@ -301,6 +311,7 @@ def _cmd_export_clip_bundle(params: dict[str, Any], host: ModelHost) -> dict[str
         audio_events=params.get("audio_events"),
         semantic_hits=params.get("semantic_hits"),
         entities=params.get("entities"),
+        entities_meta=params.get("entities_meta"),
         tracks_summary=params.get("tracks_summary"),
         transcript_excerpt=params.get("transcript_excerpt"),
         max_height=int(params.get("max_height", 720)),
@@ -346,6 +357,7 @@ def dispatch_request(req: Any, host: ModelHost) -> tuple[dict[str, Any], bool]:
     fn = _DISPATCH.get(method)
     if fn is None:
         return {"id": req_id, "ok": False, "error": f"Unknown L3 worker method: {method!r}"}, False
+    err_resp: dict[str, Any] | None = None
     try:
         t0 = time.perf_counter()
         res = fn(params, host)
@@ -359,11 +371,24 @@ def dispatch_request(req: Any, host: ModelHost) -> tuple[dict[str, Any], bool]:
         tb = traceback.format_exc()
         sys.stderr.write(f"[l3-worker] error in {method}: {tb}\n")
         sys.stderr.flush()
-        return {
+        err_resp = {
             "id": req_id,
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}",
-        }, False
+        }
+
+    # Flush CUDA allocator AFTER exiting `except:` so crashed traceback frames release all GPU tensors!
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    return err_resp, False
 
 
 def _run_stdio_loop(idle_timeout: float) -> int:

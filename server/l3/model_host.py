@@ -137,6 +137,7 @@ class ModelHost:
         self._cpu_cache: dict[str, Any] = {}
         self._gpu_stage_depth: int = 0
         self._gpu_stage_model: str | None = None
+        self._pending_cuda_flush: bool = False
         self.history: list[StageMemoryReport] = []
 
     @property
@@ -414,6 +415,16 @@ class ModelHost:
                 # Preserve warm reuse when the exact same model is already resident (`unload_after=False`).
                 if self._active_model is not None and self._active_name != model_name:
                     self.unload()
+                elif self._pending_cuda_flush:
+                    # Flush any caching-allocator blocks stranded while a prior exception traceback unwound
+                    gc.collect()
+                    torch_f = _try_import_torch()
+                    if torch_f is not None and torch_f.cuda.is_available():
+                        try:
+                            torch_f.cuda.empty_cache()
+                        except Exception:
+                            pass
+                    self._pending_cuda_flush = False
                 self.ensure_cuda_guard()
 
             torch = _try_import_torch()
@@ -521,6 +532,8 @@ class ModelHost:
                             logger.debug("CPU ModelHost cleanup for %s failed: %s", model_name, exc)
                 elif not is_nested_same and (unload_after or had_error):
                     self.unload()
+                    if had_error:
+                        self._pending_cuda_flush = True
 
 
 _GLOBAL_HOST_LOCK = threading.Lock()
