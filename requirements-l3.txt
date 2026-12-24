@@ -1,20 +1,26 @@
 # Route B (L3 General Dynamic Vision) zero-compile Python 3.12 dependency recipe
 # Tested on Windows 11 + NVIDIA RTX 5070 Laptop GPU (Blackwell sm_120, Compute Cap 12.0)
 #
-# Install PyTorch CUDA 13.0 wheels FIRST (no nvcc / no MSVC build tools needed):
-#   pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 torchvision==0.29.1+cu130
-# (Do NOT install torchaudio or onnxruntime-gpu — torchaudio>=2.9 requires system FFmpeg DLLs
-#  and onnxruntime-gpu conflicts with PyTorch cu130 CUDA runtime on Windows!)
+# Prerequisites:
+#   - `git` on PATH (required for PEP-508 commit-pinned `cotracker` and `clip` VCS dependencies)
+#   - Install PyTorch CUDA 13.0 wheels FIRST (no nvcc / no MSVC build tools needed):
+#       pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 torchvision==0.29.1+cu130
+#     (Do NOT install torchaudio or onnxruntime-gpu — torchaudio>=2.9 requires system FFmpeg DLLs
+#      and onnxruntime-gpu conflicts with PyTorch cu130 CUDA runtime on Windows!)
 
 transformers==5.27.1
 huggingface_hub>=0.30.0
 sentencepiece==0.2.3
 ultralytics==8.4.250
-cotracker==3.0
-git+https://github.com/ultralytics/CLIP.git
+mediapipe==1.5.0
+cotracker @ git+https://github.com/facebookresearch/co-tracker.git@82e02e8029753ad4ef13cf06be7f4fc5facdda4d
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40
 onnxruntime==1.32.0
 av==19.1.0
+# Keep opencv-python and opencv-contrib-python strictly co-pinned to the EXACT same version
+# (ultralytics requires opencv-python while mediapipe requires opencv-contrib-python; both share `cv2/`).
 opencv-python==5.1.0.95
+opencv-contrib-python==5.1.0.95
 scipy==1.18.1
 numpy>=2.0.0
 pillow>=10.0.0

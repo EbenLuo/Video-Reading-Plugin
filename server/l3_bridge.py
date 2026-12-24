@@ -237,6 +237,7 @@ class L3WorkerClient:
                 env=env,
                 creationflags=creationflags,
             )
+            self._cached_health = None
             self._stderr_thread = threading.Thread(
                 target=self._drain_stderr, args=(self._proc.stderr,), daemon=True, name="l3-bridge-stderr"
             )
@@ -342,6 +343,9 @@ class L3WorkerClient:
             if "obj" in res_holder:
                 resp = dict(res_holder["obj"])
                 resp.setdefault("available", True)
+                # Refresh cached health TTL on any successful warm RPC so active sessions avoid spurious health pings
+                if resp.get("ok") and self._cached_health is not None and self._cached_health.get("ok"):
+                    self._cached_health_at = time.monotonic()
                 return resp
 
             rc = proc.poll()

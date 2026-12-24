@@ -1,7 +1,7 @@
 """Pillar 1 Tier-2: Camera-decoupled Dense Optical Flow (RAFT-Small / DIS fallback)
 & Long-Range Cross-Occlusion Point Tracking (CoTracker3 Online, BF16).
 
-Strictly serial GPU execution via ModelHost (<= 1.8 GB VRAM on RTX 5070 sm_120):
+Strictly serial GPU execution via ModelHost (<= 1.8 GB peak reserved VRAM on RTX 5070 sm_120):
 - Dense Flow: torchvision `raft_small` (zero-compile pure PyTorch CUDA 13.0) with automatic
   OpenCV DIS CPU fallback -> separates global background camera motion (RANSAC Homography)
   from foreground dynamic object motion (`residual_flow_map` + moving object proposals).
@@ -328,6 +328,7 @@ def compute_dense_residual_flow(
     vram_report: dict[str, Any] = {}
 
     if use_gpu:
+        raft_err: str | None = None
         try:
             import torch
 
@@ -367,8 +368,20 @@ def compute_dense_residual_flow(
                 backend = "torchvision_raft_small_cuda"
                 vram_report = rep.to_dict()
         except Exception as exc:
-            logger.debug("RAFT-Small GPU unavailable (%s); falling back to OpenCV DIS CPU flow", exc)
+            raft_err = str(exc)
+            logger.debug("RAFT-Small GPU unavailable (%s); falling back to OpenCV DIS CPU flow", raft_err)
             flows.clear()
+        if raft_err is not None:
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     if not flows:
         dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
@@ -691,7 +704,18 @@ def track_points_cotracker3(
     grid_size = max(2, int(grid_size))
     norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
     h0, w0 = norm_frames[0].shape[:2]
-    nh, nw = _align_dims(h0, w0, max_width=max_width, align=16)
+    # Clamp GPU CoTracker3 input width to 384px (matches CoTracker3's native internal scale & keeps
+    # peak reserved VRAM <= 1.65 GB across 1-8 shots), while keeping full `max_width` for CPU PyrLK!
+    eff_max_width = int(max_width)
+    if use_gpu:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                eff_max_width = min(eff_max_width, 384)
+        except Exception:
+            pass
+    nh, nw = _align_dims(h0, w0, max_width=eff_max_width, align=16)
     work_frames = [
         f if (f.shape[0] == nh and f.shape[1] == nw) else cv2.resize(f, (nw, nh), interpolation=cv2.INTER_AREA)
         for f in norm_frames
@@ -701,6 +725,18 @@ def track_points_cotracker3(
     q_px: list[tuple[int, float, float]] | None = None
     all_q_px: list[tuple[int, float, float]] | None = None
     n_user_pts: int | None = None
+    bg_shot_ids: list[int] = []
+    # Partition timeline into shots via `cut_timestamps` (shared by per-shot support anchoring & cam_shift masking)
+    ct_cuts_pre = [float(c) for c in (cut_timestamps or []) if math.isfinite(float(c))]
+    frame_shot_id = [0] * t_len
+    if ct_cuts_pre:
+        cur_s = 0
+        for ti in range(t_len - 1):
+            t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
+            if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in ct_cuts_pre):
+                cur_s += 1
+            frame_shot_id[ti + 1] = cur_s
+
     if query_points_norm:
         q_px = [
             (
@@ -710,19 +746,59 @@ def track_points_cotracker3(
             )
             for fi, xn, yn in query_points_norm
         ]
-        # Anchor background support grid at the earliest query frame (avoids Shot-0 cut destruction for Shot-1+ queries!)
-        bg_anchor_fi = min(fi for fi, _, _ in q_px)
-        bg_ys = np.linspace(nh * 0.08, nh * 0.92, 6)
-        bg_xs = np.linspace(nw * 0.08, nw * 0.92, 6)
+        # Anchor a fresh background support grid in EVERY shot (>=2 frames) containing user queries (no [:3] cap!)
+        shot_frame_counts: dict[int, int] = {}
+        for s_f in frame_shot_id:
+            shot_frame_counts[s_f] = shot_frame_counts.get(s_f, 0) + 1
+        earliest_fi_by_shot: dict[int, int] = {}
+        for fi, _, _ in q_px:
+            sid_q = frame_shot_id[fi]
+            if shot_frame_counts.get(sid_q, 0) < 2:
+                continue
+            if sid_q not in earliest_fi_by_shot or fi < earliest_fi_by_shot[sid_q]:
+                earliest_fi_by_shot[sid_q] = fi
+
+        shot_anchors = [earliest_fi_by_shot[s] for s in sorted(earliest_fi_by_shot.keys())]
+        grid_side = (
+            6 if len(shot_anchors) <= 1 else (4 if len(shot_anchors) <= 3 else (3 if len(shot_anchors) <= 6 else 2))
+        )
+        bg_ys = np.linspace(nh * 0.08, nh * 0.92, grid_side)
+        bg_xs = np.linspace(nw * 0.08, nw * 0.92, grid_side)
         min_sep = max(16.0, 0.06 * min(nw, nh))
-        bg_all = [(bg_anchor_fi, float(x), float(y)) for y in bg_ys for x in bg_xs]
-        bg_far = [
-            pt for pt in bg_all
-            if all(math.hypot(pt[1] - qx, pt[2] - qy) >= min_sep for _, qx, qy in q_px)
-        ]
-        bg_support = bg_far if len(bg_far) >= 8 else bg_all
+        bg_support: list[tuple[int, float, float]] = []
+        for anchor_fi in shot_anchors:
+            sid_a = frame_shot_id[anchor_fi]
+            shot_q_px = [(fi, qx, qy) for fi, qx, qy in q_px if frame_shot_id[fi] == sid_a]
+            bg_all = [(anchor_fi, float(x), float(y)) for y in bg_ys for x in bg_xs]
+            bg_far = [
+                pt for pt in bg_all
+                if all(math.hypot(pt[1] - qx, pt[2] - qy) >= min_sep for _, qx, qy in shot_q_px)
+            ]
+            chosen_bg = bg_far if len(bg_far) >= min(6, len(bg_all)) else bg_all
+            bg_support.extend(chosen_bg)
+            bg_shot_ids.extend([sid_a] * len(chosen_bg))
         n_user_pts = len(q_px)
         all_q_px = q_px + bg_support
+    elif ct_cuts_pre and max(frame_shot_id) > 0:
+        # Uniform grid mode across multiple shots (RT2 P2-4): anchor a per-shot grid in EVERY shot (>=2 frames)
+        # so Shot 0's grid never leaks across cuts and Shot 1+ tracks & camera compensation remain valid!
+        shot_first_fi: dict[int, int] = {}
+        shot_counts_u: dict[int, int] = {}
+        for fi_u, sid_u in enumerate(frame_shot_id):
+            shot_counts_u[sid_u] = shot_counts_u.get(sid_u, 0) + 1
+            if sid_u not in shot_first_fi:
+                shot_first_fi[sid_u] = fi_u
+        valid_u_sids = [s for s in sorted(shot_first_fi.keys()) if shot_counts_u.get(s, 0) >= 2]
+        if valid_u_sids:
+            u_side = max(3, min(grid_size, int(round(grid_size / math.sqrt(len(valid_u_sids))))))
+            u_ys = np.linspace(nh * 0.08, nh * 0.92, u_side)
+            u_xs = np.linspace(nw * 0.08, nw * 0.92, u_side)
+            all_q_px = [
+                (shot_first_fi[sid_u], float(x), float(y))
+                for sid_u in valid_u_sids
+                for y in u_ys
+                for x in u_xs
+            ]
 
     tracks_xy: np.ndarray | None = None
     vis_tn: np.ndarray | None = None
@@ -826,9 +902,23 @@ def track_points_cotracker3(
                 backend = "cotracker3_online_bf16"
                 vram_report = rep.to_dict()
         except Exception as exc:
-            logger.debug("CoTracker3 GPU unavailable (%s); falling back to CPU PyrLK", exc)
+            ct_err = str(exc)
+            logger.debug("CoTracker3 GPU unavailable (%s); falling back to CPU PyrLK", ct_err)
             tracks_xy = None
             vis_tn = None
+        else:
+            ct_err = None
+        if ct_err is not None:
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     if tracks_xy is None or vis_tn is None:
         tracks_xy, vis_tn = _track_points_lk_cpu_fallback(
@@ -836,32 +926,46 @@ def track_points_cotracker3(
         )
         backend = "opencv_lk_cpu"
 
-    # Enforce strict causal visibility mask for CoTracker3 Online queries seeded at fi > 0
-    # (prevents hallucinated pre-query visibility inside the 16-frame online sliding window!)
-    if backend == "cotracker3_online_bf16" and all_q_px is not None:
+    # Enforce strict causal & intra-shot visibility masks for ALL queries (user queries + bg_support, GPU + CPU):
+    # - Prevents CoTracker3 Online 16-frame window from hallucinating pre-query visibility (`ti < q_fi`).
+    # - Prevents EVERY query seeded in Shot `k` from leaking visibility, displacement, or direction across
+    #   shot cuts into Shots `!= k` (both forward on GPU and backward/forward on CPU PyrLK)!
+    if all_q_px is not None:
+        has_multi_shots = bool(ct_cuts_pre) and (max(frame_shot_id) > 0)
+        f_sid_arr = np.asarray(frame_shot_id, dtype=np.int32) if has_multi_shots else None
         for pi_q, (q_fi, _, _) in enumerate(all_q_px):
-            if pi_q < vis_tn.shape[1] and q_fi > 0:
+            if pi_q >= vis_tn.shape[1]:
+                break
+            if backend == "cotracker3_online_bf16" and q_fi > 0:
                 vis_tn[:q_fi, pi_q] = 0.0
+            if f_sid_arr is not None:
+                q_sid = frame_shot_id[max(0, min(t_len - 1, int(q_fi)))]
+                vis_tn[f_sid_arr != q_sid, pi_q] = 0.0
 
     # Camera-compensated trajectory analytics & occlusion/re-entry counts
     full_step_vecs = np.diff(tracks_xy, axis=0)  # (T-1, N_all, 2)
     full_step_vis = (vis_tn[:-1] > 0.5) & (vis_tn[1:] > 0.5)
     # Break cross-cut transitions so hard camera cuts never create bogus speeds or occlusion re-entries
-    ct_cuts = [float(c) for c in (cut_timestamps or [])]
     cut_step_mask = np.zeros((t_len - 1,), dtype=bool)
-    if ct_cuts:
+    if ct_cuts_pre:
         for ti in range(t_len - 1):
-            t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
-            if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in ct_cuts):
+            if frame_shot_id[ti] != frame_shot_id[ti + 1]:
                 cut_step_mask[ti] = True
                 full_step_vis[ti, :] = False
     dts = np.maximum(0.01, np.diff(np.asarray(timestamps, dtype=np.float32)))  # (T-1,)
 
-    # Estimate per-step background camera shift strictly from background support tracks
-    # when custom foreground queries were supplied (prevents cancelling foreground entity motion!).
+    # Estimate per-step background camera shift strictly from IN-SHOT background support tracks
+    # (prevents Shot 0/1 background tracks from contaminating Shot 1/2/3+ camera compensation!)
     if n_user_pts is not None and tracks_xy.shape[1] > n_user_pts:
         bg_vecs = full_step_vecs[:, n_user_pts:, :]
-        bg_vis = full_step_vis[:, n_user_pts:]
+        bg_vis = full_step_vis[:, n_user_pts:].copy()
+        if len(bg_shot_ids) == bg_vis.shape[1]:
+            bg_sid_arr = np.asarray(bg_shot_ids, dtype=np.int32)
+            for ti in range(t_len - 1):
+                if frame_shot_id[ti] == frame_shot_id[ti + 1]:
+                    bg_vis[ti, bg_sid_arr != frame_shot_id[ti]] = False
+                else:
+                    bg_vis[ti, :] = False
     else:
         bg_vecs = full_step_vecs
         bg_vis = full_step_vis

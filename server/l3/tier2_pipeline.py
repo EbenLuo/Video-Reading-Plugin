@@ -210,6 +210,16 @@ def run_tier2_window_analysis(
             audio_events=audio_events,
             semantic_hits=semantic_hits,
             entities=entity_res.get("entities") or [],
+            entities_meta={
+                "discovery_mode": entity_res.get("discovery_mode"),
+                "detector_backend": entity_res.get("detector_backend"),
+                "hoi_backend": entity_res.get("hoi_backend"),
+                "reid_backend": entity_res.get("reid_backend"),
+                "hand_interacted_count": int(entity_res.get("hand_interacted_count") or 0),
+                "cross_cut_reid_count": int(entity_res.get("cross_cut_reid_count") or 0),
+            }
+            if entity_res
+            else {},
             tracks_summary={k: v for k, v in tracks_res.items() if k != "vram_telemetry"} if tracks_res else {},
             transcript_excerpt=transcript_excerpt,
         )
