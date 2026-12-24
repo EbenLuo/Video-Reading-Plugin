@@ -469,6 +469,7 @@ def detect_entities_yoloe_pf(
     host: ModelHost | None = None,
     unload_after: bool = True,
     return_masks: bool = True,
+    aux_masks_out: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Runs native 4,585-class Prompt-Free YOLOE (`yoloe-26s-seg-pf.pt`, zero MobileCLIP) with pixel masks.
 
@@ -552,8 +553,7 @@ def detect_entities_yoloe_pf(
                         cid = int(clss[bi])
                         lbl = str(names.get(cid, f"obj_{cid}")).strip()
                         cf = float(confs[bi])
-                        if _is_pf_scene_or_verb_label(lbl):
-                            continue
+                        is_scene_lbl = _is_pf_scene_or_verb_label(lbl)
 
                         x0, y0, x1, y1 = [float(v) for v in xyxy_all[bi]]
                         x0 = max(0.0, min(float(max(0, w - 2)), x0))
@@ -562,10 +562,6 @@ def detect_entities_yoloe_pf(
                         y1 = min(float(h), max(y0 + 2.0, y1))
                         bn = [round(x0 / w, 4), round(y0 / h, 4), round(x1 / w, 4), round(y1 / h, 4)]
                         box_area = ((x1 - x0) * (y1 - y0)) / max(1.0, float(w * h))
-
-                        # Allow tiny objects (>=0.03% area) like drones/rackets/pucks when conf >= 0.38!
-                        if box_area < 0.0003 or (box_area < 0.002 and cf < 0.38):
-                            continue
 
                         b_sides = int(bn[0] <= 0.02) + int(bn[1] <= 0.02) + int(bn[2] >= 0.98) + int(bn[3] >= 0.98)
                         pm_bool: np.ndarray | None = None
@@ -579,20 +575,29 @@ def detect_entities_yoloe_pf(
                             if not pm_bool.any():
                                 continue
                             mask_area = float(pm_bool.mean())
-                            if mask_area < 0.00025:
-                                continue
 
-                        # Reject full-frame background slabs geometrically using exact pixel mask area & border span
-                        # (preserves close-up foreground subjects like koala whose box > 0.58 while b_sides <= 2)
                         bw_n = bn[2] - bn[0]
                         bh_n = bn[3] - bn[1]
-                        if (
+                        is_bg_slab = (
                             mask_area >= 0.62
                             or (b_sides == 4 and mask_area >= 0.35)
                             or (b_sides >= 3 and mask_area >= 0.45)
                             or (b_sides >= 3 and (bw_n >= 0.92 or bh_n >= 0.92) and box_area >= 0.50)
                             or (pm_bool is None and box_area >= 0.72)
-                        ):
+                        )
+                        if is_scene_lbl or is_bg_slab:
+                            # Preserve high-conf architectural/terrain pixel masks so downstream optical-flow
+                            # parallax blobs & SAM 2.1 rescue never re-invent a filtered wall/road/floor slab!
+                            if aux_masks_out is not None and pm_bool is not None and cf >= 0.45 and mask_area >= 0.02:
+                                sm_map = aux_masks_out.setdefault("scene_masks_by_frame", {})
+                                prev_sm = sm_map.get(int(fi))
+                                sm_map[int(fi)] = pm_bool.copy() if prev_sm is None else np.logical_or(prev_sm, pm_bool)
+                            continue
+
+                        # Allow tiny objects (>=0.03% area) like drones/rackets/pucks when conf >= 0.38!
+                        if box_area < 0.0003 or (box_area < 0.002 and cf < 0.38):
+                            continue
+                        if pm_bool is not None and mask_area < 0.00025:
                             continue
 
                         det_d: dict[str, Any] = {
@@ -609,6 +614,12 @@ def detect_entities_yoloe_pf(
                         if return_masks and pm_bool is not None:
                             det_d["_mask"] = pm_bool
                         raw_dets.append(det_d)
+                        # Preserve per-anchor raw foreground masks BEFORE cross-anchor `dt <= 6` dedup so
+                        # downstream HOI / SAM 2.1 rescue has complete person & existing masks on EVERY anchor!
+                        if aux_masks_out is not None and pm_bool is not None and lbl.lower() != "hand":
+                            aux_masks_out.setdefault("raw_fg_by_frame", {}).setdefault(int(fi), []).append(
+                                {"label": lbl, "bbox_norm": bn, "_mask": pm_bool, "conf": cf}
+                            )
                 rep.extra.update({"anchors": anchor_idxs, "raw_detections": len(raw_dets), "num_classes": len(names)})
             finally:
                 del preds, r0, boxes, masks_obj, model

@@ -1,7 +1,7 @@
 """Pillar 1 Tier-2: Camera-decoupled Dense Optical Flow (RAFT-Small / DIS fallback)
 & Long-Range Cross-Occlusion Point Tracking (CoTracker3 Online, BF16).
 
-Strictly serial GPU execution via ModelHost (<= 2.0 GB peak reserved VRAM on RTX 5070 sm_120):
+Strictly serial GPU execution via ModelHost (<= 1.8 GB peak reserved VRAM on RTX 5070 sm_120):
 - Dense Flow: torchvision `raft_small` (zero-compile pure PyTorch CUDA 13.0) with automatic
   OpenCV DIS CPU fallback -> separates global background camera motion (RANSAC Homography)
   from foreground dynamic object motion (`residual_flow_map` + moving object proposals).
@@ -704,7 +704,18 @@ def track_points_cotracker3(
     grid_size = max(2, int(grid_size))
     norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
     h0, w0 = norm_frames[0].shape[:2]
-    nh, nw = _align_dims(h0, w0, max_width=max_width, align=16)
+    # Clamp GPU CoTracker3 input width to 384px (matches CoTracker3's native internal scale & keeps
+    # peak reserved VRAM <= 1.65 GB across 1-8 shots), while keeping full `max_width` for CPU PyrLK!
+    eff_max_width = int(max_width)
+    if use_gpu:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                eff_max_width = min(eff_max_width, 384)
+        except Exception:
+            pass
+    nh, nw = _align_dims(h0, w0, max_width=eff_max_width, align=16)
     work_frames = [
         f if (f.shape[0] == nh and f.shape[1] == nw) else cv2.resize(f, (nw, nh), interpolation=cv2.INTER_AREA)
         for f in norm_frames
@@ -768,6 +779,26 @@ def track_points_cotracker3(
             bg_shot_ids.extend([sid_a] * len(chosen_bg))
         n_user_pts = len(q_px)
         all_q_px = q_px + bg_support
+    elif ct_cuts_pre and max(frame_shot_id) > 0:
+        # Uniform grid mode across multiple shots (RT2 P2-4): anchor a per-shot grid in EVERY shot (>=2 frames)
+        # so Shot 0's grid never leaks across cuts and Shot 1+ tracks & camera compensation remain valid!
+        shot_first_fi: dict[int, int] = {}
+        shot_counts_u: dict[int, int] = {}
+        for fi_u, sid_u in enumerate(frame_shot_id):
+            shot_counts_u[sid_u] = shot_counts_u.get(sid_u, 0) + 1
+            if sid_u not in shot_first_fi:
+                shot_first_fi[sid_u] = fi_u
+        valid_u_sids = [s for s in sorted(shot_first_fi.keys()) if shot_counts_u.get(s, 0) >= 2]
+        if valid_u_sids:
+            u_side = max(3, min(grid_size, int(round(grid_size / math.sqrt(len(valid_u_sids))))))
+            u_ys = np.linspace(nh * 0.08, nh * 0.92, u_side)
+            u_xs = np.linspace(nw * 0.08, nw * 0.92, u_side)
+            all_q_px = [
+                (shot_first_fi[sid_u], float(x), float(y))
+                for sid_u in valid_u_sids
+                for y in u_ys
+                for x in u_xs
+            ]
 
     tracks_xy: np.ndarray | None = None
     vis_tn: np.ndarray | None = None

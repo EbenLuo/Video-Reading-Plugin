@@ -595,6 +595,28 @@ def test_swarm_round2_p0_p1_regressions() -> None:
     assert _is_pf_scene_or_verb_label("shop window") is True
     assert _is_pf_scene_or_verb_label("face close-up") is True
     assert _is_pf_scene_or_verb_label("aqueduct") is True
+
+    # 9. Scene-parallax moving_object guard via `scene_masks_by_frame` + uniform-grid CoTracker3 cross-cut isolation
+    sc_mask = np.zeros((h, w), dtype=bool)
+    sc_mask[100:220, 120:260] = True
+    mo_box = {
+        "seed_frame_idx": 1,
+        "label": "moving_object",
+        "conf": 0.90,
+        "bbox_norm": [130 / w, 120 / h, 240 / w, 200 / h],
+        "area_norm": 0.09,
+        "motion_frames": 3,
+        "discovery_source": "motion_salient",
+    }
+    out_sc = annotate_hand_object_interactions(
+        frames, [mo_box], mp_hand, use_gpu=False, scene_masks_by_frame={1: sc_mask}
+    )
+    assert out_sc[0].get("hand_touched") is not True, "Scene-parallax moving_object overlapping scene mask must NOT get HOI!"
+
+    res_ugrid = track_points_cotracker3(
+        f_iso, ts_iso, grid_size=6, query_points_norm=None, cut_timestamps=[0.9], use_gpu=False
+    ).to_dict()
+    assert res_ugrid["track_count"] >= 8
     print("PASS test_swarm_round2_p0_p1_regressions")
 
 
