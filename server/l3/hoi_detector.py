@@ -894,6 +894,16 @@ def is_candidate_person(
                         (hits >= 4 and iou_p >= 0.45) or (hits >= 6 and iou_p >= 0.32)
                     ):
                         return True
+                    # For unlabeled optical-flow `moving_object` body-part blobs (e.g. a rider's upper torso/arms
+                    # contained inside their pose box), >=4 keypoints inside the mask + >=70% box containment -> person!
+                    if lbl == "moving_object" and hits >= 4 and c_area <= 1.85 * p_area:
+                        ix0_c = max(c_bn_f[0], p_bn_clean[0])
+                        iy0_c = max(c_bn_f[1], p_bn_clean[1])
+                        ix1_c = min(c_bn_f[2], p_bn_clean[2])
+                        iy1_c = min(c_bn_f[3], p_bn_clean[3])
+                        cont_in_p = (max(0.0, ix1_c - ix0_c) * max(0.0, iy1_c - iy0_c)) / c_area
+                        if cont_in_p >= 0.70:
+                            return True
                     continue
         # Fallback when pixel mask or keypoints are absent (box-only candidate)
         if iou_p >= 0.55 and (0.45 * p_area <= c_area <= 1.85 * p_area):

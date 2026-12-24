@@ -617,6 +617,76 @@ def test_swarm_round2_p0_p1_regressions() -> None:
         f_iso, ts_iso, grid_size=6, query_points_norm=None, cut_timestamps=[0.9], use_gpu=False
     ).to_dict()
     assert res_ugrid["track_count"] >= 8
+
+    # 10. Cycle-1: Per-hand 2D occlusion disambiguation (dynamic foreground object beats static wall behind same hand!)
+    dyn_m = np.zeros((h, w), dtype=bool)
+    dyn_m[120:200, 140:220] = True
+    wall_cab_m = np.zeros((h, w), dtype=bool)
+    wall_cab_m[110:168, 120:170] = True  # grazed on upper-left edge by same hand at [155..185, 155..185]
+    out_comp = annotate_hand_object_interactions(
+        frames,
+        [
+            {
+                "seed_frame_idx": 1,
+                "label": "bicycle",
+                "conf": 0.80,
+                "bbox_norm": [140 / w, 120 / h, 220 / w, 200 / h],
+                "border_sides": 0,
+                "_mask": dyn_m,
+                "motion_px": 5.0,
+                "discovery_source": "motion+yoloe",
+            },
+            {
+                "seed_frame_idx": 1,
+                "label": "cabinet",
+                "conf": 0.65,
+                "bbox_norm": [120 / w, 110 / h, 170 / w, 168 / h],
+                "border_sides": 0,
+                "_mask": wall_cab_m,
+                "motion_px": 0.0,
+                "discovery_source": "yoloe_generic",
+            },
+        ],
+        mp_hand,
+        use_gpu=False,
+    )
+    assert out_comp[0].get("hand_touched") is True and out_comp[1].get("hand_touched") is not True, (
+        f"Static background cabinet behind moving bicycle must lose per-hand competition: {out_comp}"
+    )
+
+    # 11. Cycle-1: Generic `moving_object` rider torso subpart inside pose box with >=4 keypoints -> `is_person=True`
+    torso_m = np.zeros((h, w), dtype=bool)
+    torso_m[40:120, 100:190] = True  # smaller than 0.45 * full pose box, yet 5 keypoints sit inside!
+    torso_pose = {
+        "bbox_norm": [80 / w, 20 / h, 220 / w, 230 / h],
+        "keypoints_xy": [[140.0, 55.0], [125.0, 70.0], [160.0, 70.0], [120.0, 95.0], [165.0, 95.0], [130.0, 190.0]],
+        "keypoints_conf": [0.95] * 6,
+    }
+    assert is_candidate_person(
+        {"label": "moving_object", "bbox_norm": [100 / w, 40 / h, 190 / w, 120 / h], "_mask": torso_m},
+        [torso_pose],
+        frame_hw=(h, w),
+    ) is True
+
+    # 12. Cycle-1: Open-world synonym duplicate tracks (`bungee` vs `air line`) merge when `open_vocab_pf=True`
+    m_line_a = np.zeros((60, 80), dtype=bool)
+    m_line_a[10:40, 10:40] = True
+    m_line_b = np.zeros((60, 80), dtype=bool)
+    m_line_b[12:40, 12:38] = True  # IoU ~ 0.81 / containment ~ 1.0 under different open-vocab synonyms
+    prop_syn = {
+        "entities": [
+            {"obj_id": 1, "label": "bungee", "visible_frames": 4, "seed_conf": 0.82},
+            {"obj_id": 2, "label": "air line", "visible_frames": 4, "seed_conf": 0.78},
+        ],
+        "entity_count": 2,
+        "masks_by_frame": {fi_s: {1: m_line_a.copy(), 2: m_line_b.copy()} for fi_s in range(4)},
+    }
+    smap_syn = {
+        1: {"label": "bungee", "conf": 0.82, "open_vocab_pf": True, "is_person": False, "hand_touched": True},
+        2: {"label": "air line", "conf": 0.78, "open_vocab_pf": True, "is_person": False, "hand_touched": True},
+    }
+    _deduplicate_shot_propagated_tracks(prop_syn, smap_syn)
+    assert len(prop_syn["entities"]) == 1, f"Expected synonym open-vocab duplicates to merge: {prop_syn['entities']}"
     print("PASS test_swarm_round2_p0_p1_regressions")
 
 

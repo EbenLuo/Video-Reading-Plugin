@@ -602,6 +602,7 @@ def annotate_hand_object_interactions(
     # Track distinct `pose_wrist` contacts per candidate (needed for large/wide ridden/held objects
     # such as motorcycles/bicycles/strollers vs single-frame background bench pass-bys!)
     pw_contacts_by_cand: dict[int, list[tuple[int, str, int]]] = {}
+    n_pose_wrist_frames = len({int(h["seed_frame_idx"]) for h in clean_hands if str(h.get("source") or "") == "pose_wrist"})
 
     for h_idx, hdet in enumerate(clean_hands):
         h_fi = hdet["seed_frame_idx"]
@@ -610,14 +611,17 @@ def annotate_hand_object_interactions(
         is_pose_only = h_src == "pose_wrist"
         if is_pose_only:
             # Coarse pose wrist extrapolation (when MediaPipe saw no fingers): NaN-safe confidence check!
+            # In single-anchor close-ups where the person's torso/face is cropped off-frame (e.g. partial arm
+            # holding a foreground subject), allow pose_conf >= 0.45 (strictly gated below by conf>=0.72 + motion + core_ov).
             try:
                 w_cf_v = float(hdet.get("conf", 0.0))
                 p_cf_v = float(hdet.get("pose_conf", 1.0))
             except (TypeError, ValueError):
                 continue
-            if (not math.isfinite(w_cf_v)) or w_cf_v < 0.68:
+            min_pose_cf = 0.45 if n_pose_wrist_frames <= 1 else 0.60
+            if (not math.isfinite(w_cf_v)) or w_cf_v < 0.65:
                 continue
-            if (not math.isfinite(p_cf_v)) or p_cf_v < 0.60:
+            if (not math.isfinite(p_cf_v)) or p_cf_v < min_pose_cf:
                 continue
 
         zone_bn = _expand_box_norm(h_bn, frac=0.35 if is_pose_only else 0.50, min_pad=0.03 if is_pose_only else 0.05)
@@ -628,7 +632,9 @@ def annotate_hand_object_interactions(
         h_contact_mask = _build_hand_contact_mask(hdet, h, w, dilate_px=contact_dil)
         h_contact_area = max(1, int(h_contact_mask.sum()))
 
-        matched_any = False
+        # Collect all valid hits for THIS single hand so 2D occlusion competition can prevent a hand
+        # gripping a dynamic foreground object from also tagging a static wall/cabinet behind it!
+        hand_hits: list[tuple[int, dict[str, Any], int, int, bool]] = []
         for cand_i, cand in enumerate(candidates):
             c_bn = _sanitize_box_norm(cand.get("bbox_norm"))
             if c_bn is None:
@@ -661,6 +667,7 @@ def annotate_hand_object_interactions(
             c_bh = c_bn[3] - c_bn[1]
             c_conf = float(cand.get("conf") or 0.0)
             c_mot = float(cand.get("motion_px") or 0.0)
+            c_is_dyn = (c_mot >= 1.5) or ("motion" in str(cand.get("discovery_source") or ""))
 
             c_mask = cand.get("_mask")
             if c_mask is not None and isinstance(c_mask, np.ndarray) and c_mask.any():
@@ -679,9 +686,10 @@ def annotate_hand_object_interactions(
                 if overlap_px >= max(6, int(0.00005 * h * w)):
                     c_area_n = c_area_px / float(max(1, h * w))
                     # Physical plausibility across ALL hand sources (including MediaPipe):
-                    # - Cannot pick up >28% backdrop, 3-border slabs, or border-anchored (>=2 borders) >=10% walls/grounds!
+                    # - Close-up non-border subjects (<=1 border) may span up to 34%; >=2 borders capped at 10%!
                     # - Reject low-conf (<0.32) hallucinated RAM++ labels (e.g. `0.197 "blessing"` stage lights).
-                    if c_area_n > 0.28 or c_bs >= 3 or (c_bs >= 2 and c_area_n >= 0.10):
+                    max_area_ok = 0.34 if c_bs <= 1 else 0.28
+                    if c_area_n > max_area_ok or c_bs >= 3 or (c_bs >= 2 and c_area_n >= 0.10):
                         continue
                     if c_lbl not in GENERIC_ENTITY_LABELS and c_conf < 0.32:
                         continue
@@ -691,21 +699,22 @@ def annotate_hand_object_interactions(
                         is_large_or_wide = c_area_n > 0.12 or c_bw >= 0.50 or c_bh >= 0.50
                         if is_large_or_wide:
                             # Large/wide object under coarse `pose_wrist` only: require strong semantic conf >= 0.55
-                            # AND multi-wrist / multi-frame contact (>=2 contacts; passes two-handed handlebars while
-                            # rejecting single-wrist pass-by over a wide stationary bench!)
+                            # AND multi-wrist / multi-frame contact (>=2 contacts), EXCEPT close-up single-anchor
+                            # high-conf dynamic foreground subjects directly overlapping the wrist core!
                             if c_conf < 0.55:
                                 continue
                             recs = pw_contacts_by_cand.setdefault(cand_i, [])
                             recs.append((h_fi, h_src, overlap_px))
-                            if len(recs) < 2:
+                            closeup_single_ok = (
+                                n_pose_wrist_frames <= 1
+                                and c_bs <= 1
+                                and c_conf >= 0.72
+                                and c_is_dyn
+                                and core_ov >= max(100, int(0.0007 * h * w))
+                            )
+                            if len(recs) < 2 and not closeup_single_ok:
                                 continue
-                    cand["hand_touched"] = True
-                    cand["hand_contact_frame_idx"] = h_fi
-                    cand["hand_contact_source"] = h_src
-                    src = str(cand.get("discovery_source") or "yoloe_pf")
-                    if "hand" not in src:
-                        cand["discovery_source"] = f"{src}+hand_interaction"
-                    matched_any = True
+                    hand_hits.append((cand_i, cand, core_ov, overlap_px, c_is_dyn))
                 continue
 
             # Box-only candidate (e.g. optical-flow `motion_salient` or CPU test candidate without pixel mask)
@@ -748,13 +757,36 @@ def annotate_hand_object_interactions(
                     or (c_conf < 0.55 and c_mot < 2.0)
                 ):
                     continue
-                cand["hand_touched"] = True
-                cand["hand_contact_frame_idx"] = h_fi
-                cand["hand_contact_source"] = h_src
-                src = str(cand.get("discovery_source") or "yoloe")
-                if "hand" not in src:
-                    cand["discovery_source"] = f"{src}+hand_interaction"
-                matched_any = True
+                box_ov = int(round(_box_iou(c_bn, h_bn) * 1000))
+                hand_hits.append((cand_i, cand, box_ov, max(10, box_ov), c_is_dyn))
+
+        # Per-hand 2D occlusion disambiguation: when a single non-override hand strongly grips a dynamic foreground
+        # object (`core_ov >= 12`) AND merely grazes a static background object behind it, suppress the static graze!
+        if len(hand_hits) >= 2 and h_src != "caller_override":
+            hand_hits.sort(key=lambda x: (1 if (x[4] and x[2] >= 12) else 0, x[2], x[3]), reverse=True)
+            best_hit = hand_hits[0]
+            if best_hit[4] and best_hit[2] >= 12:
+                best_core = max(1, best_hit[2])
+                best_ov = max(1, best_hit[3])
+                hand_hits = [
+                    ht
+                    for ht in hand_hits
+                    if ht[4] or (ht[2] >= int(0.65 * best_core) and ht[3] >= int(0.65 * best_ov))
+                ]
+
+        matched_any = bool(hand_hits)
+        for _, cand, _, _, _ in hand_hits:
+            cand["hand_touched"] = True
+            cand["hand_contact_frame_idx"] = h_fi
+            cand["hand_contact_source"] = h_src
+            h_fset = set(cand.get("hand_contact_frames") or [])
+            h_fset.add(int(h_fi))
+            cand["hand_contact_frames"] = sorted(h_fset)
+            if "mediapipe" in h_src:
+                cand["hand_contact_has_mp"] = True
+            src = str(cand.get("discovery_source") or "yoloe_pf")
+            if "hand" not in src:
+                cand["discovery_source"] = f"{src}+hand_interaction"
 
         if not matched_any:
             if eff_gpu:
@@ -978,7 +1010,7 @@ def discover_shot_entities(
         if lbl_l == "hand":
             continue
         d_fi = int(d.get("seed_frame_idx", 0))
-        d["is_person"] = is_candidate_person(d, poses_by_frame.get(d_fi))
+        d["is_person"] = is_candidate_person(d, poses_by_frame.get(d_fi), frame_hw=(h, w))
         d["is_wear_or_anatomy"] = is_candidate_wear_or_anatomy(d)
         if d["is_person"] and float(d.get("conf", 0.0)) < static_conf_floor:
             continue
@@ -1875,6 +1907,15 @@ def _deduplicate_shot_propagated_tracks(
             same_or_compat_dup = (mean_iou >= 0.55) and (
                 _are_labels_compatible(lbl_a, lbl_b) or b_is_generic or (lbl_a in GENERIC_ENTITY_LABELS)
             )
+            # Open-world 4,585-class synonym & subpart deduplication: different anchor frames frequently label
+            # the EXACT same physical object with neighbor tags (`bungee` vs `air line`, `saddlebag` vs `backpack`
+            # vs `mountaineering bag`). Require matching `is_person` role so a person NEVER absorbs a held object!
+            a_is_p = bool(sd_a.get("is_person"))
+            b_is_p = bool(sd_b.get("is_person"))
+            both_pf_same_role = bool(sd_a.get("open_vocab_pf") and sd_b.get("open_vocab_pf") and (a_is_p == b_is_p))
+            pf_synonym_dup = both_pf_same_role and (
+                mean_iou >= 0.50 or ((not a_is_p) and mean_cont_b >= 0.78 and mean_iou >= 0.25)
+            )
             # Absorb generic `moving_object` subparts contained inside a semantic track (e.g. moving limbs/torso
             # of an inverted breakdancer). NEVER absorb SAM2/CPU rescued `hand_manipulated_object` or
             # `sam2_auto_object` (or caller-override hand targets) held in front of a person's chest!
@@ -1886,9 +1927,9 @@ def _deduplicate_shot_propagated_tracks(
                 or ((not sd_b.get("hand_touched")) and (mean_cont_b >= 0.65 or max_iou >= 0.52))
             )
             extreme_mask_dup = mean_iou >= 0.72
-            if same_or_compat_dup or generic_subpart_dup or extreme_mask_dup:
+            if same_or_compat_dup or pf_synonym_dup or generic_subpart_dup or extreme_mask_dup:
                 merged_into_a = oid_a
-                merge_union = mean_iou >= 0.55
+                merge_union = (mean_iou >= 0.55) or (pf_synonym_dup and mean_iou >= 0.35)
                 absorbed_generic_subpart = bool(
                     lbl_b == "moving_object" and (not b_caller_hand) and mean_cont_b >= 0.78 and mean_iou < 0.55
                 )
@@ -1903,21 +1944,27 @@ def _deduplicate_shot_propagated_tracks(
                 # Never copy `hand_touched` onto a person or from an absorbed body-limb `moving_object` subpart!
                 if (
                     sd_b.get("hand_touched")
-                    and not sd_a.get("hand_touched")
                     and not sd_a.get("is_person")
                     and not absorbed_generic_subpart
                 ):
-                    sd_a["hand_touched"] = True
-                    if sd_b.get("hand_contact_source"):
-                        sd_a["hand_contact_source"] = sd_b.get("hand_contact_source")
-                    if sd_b.get("hand_contact_frame_idx") is not None:
-                        sd_a["hand_contact_frame_idx"] = sd_b.get("hand_contact_frame_idx")
-                    src_a = str(sd_a.get("discovery_source") or "yoloe_pf")
-                    if "hand" not in src_a:
-                        sd_a["discovery_source"] = f"{src_a}+hand_interaction"
+                    if not sd_a.get("hand_touched"):
+                        sd_a["hand_touched"] = True
+                        if sd_b.get("hand_contact_source"):
+                            sd_a["hand_contact_source"] = sd_b.get("hand_contact_source")
+                        if sd_b.get("hand_contact_frame_idx") is not None:
+                            sd_a["hand_contact_frame_idx"] = sd_b.get("hand_contact_frame_idx")
+                        src_a = str(sd_a.get("discovery_source") or "yoloe_pf")
+                        if "hand" not in src_a:
+                            sd_a["discovery_source"] = f"{src_a}+hand_interaction"
+                    merged_hf = set(sd_a.get("hand_contact_frames") or []) | set(sd_b.get("hand_contact_frames") or [])
+                    if merged_hf:
+                        sd_a["hand_contact_frames"] = sorted(merged_hf)
+                    if sd_b.get("hand_contact_has_mp"):
+                        sd_a["hand_contact_has_mp"] = True
                 if "motion" in str(sd_b.get("discovery_source", "")) and "motion" not in str(sd_a.get("discovery_source", "")):
-                    if sd_a.get("discovery_source") == "yoloe_generic":
-                        sd_a["discovery_source"] = "motion+yoloe"
+                    src_a_m = str(sd_a.get("discovery_source") or "")
+                    if src_a_m.startswith("yoloe_generic"):
+                        sd_a["discovery_source"] = src_a_m.replace("yoloe_generic", "motion+yoloe", 1)
             for f_dict in s_masks.values():
                 mb = f_dict.pop(oid_b, None)
                 if merge_union and mb is not None and mb.any():
@@ -2431,7 +2478,7 @@ def track_entities_auto_reid(
             )
             _deduplicate_shot_propagated_tracks(prop, seed_map)
 
-            # Post-SAM2 multi-frame pixel-mask HOI & `is_person` verification (<1 ms CPU):
+            # Post-SAM2 multi-frame pixel-mask HOI, backdrop-slab & 3D kinematic verification (<2 ms CPU):
             # Runs uniformly for auto/hybrid AND caller `hand_boxes_by_frame` (including CPU tests!);
             # Pass 1 ALWAYS runs when poses exist (even if 0 hands!), correcting `is_person` & clearing false HOI.
             sh_hoi_tup = shot_hoi_by_sid.get(sid)
@@ -2442,6 +2489,15 @@ def track_entities_auto_reid(
                 if s_masks_prop and (sh_hands or sh_poses_bf):
                     sh_h, sh_w = s_frames[0].shape[:2]
                     diag_sh = math.hypot(sh_h, sh_w)
+                    n_pw_raw_anchors = len(
+                        {
+                            int(hd.get("seed_frame_idx", -1))
+                            for hd in sh_hands
+                            if str(hd.get("source") or "") == "pose_wrist"
+                            and 0 <= int(hd.get("seed_frame_idx", -1)) < len(s_frames)
+                        }
+                    )
+                    min_pose_cf_post = 0.45 if n_pw_raw_anchors <= 1 else 0.60
                     valid_h_masks: list[tuple[int, dict[str, Any], np.ndarray, np.ndarray, int, bool]] = []
                     for hd in sh_hands:
                         try:
@@ -2458,7 +2514,7 @@ def track_entities_auto_reid(
                                 p_cf_v = float(hd.get("pose_conf", 1.0))
                             except (TypeError, ValueError):
                                 continue
-                            if (not math.isfinite(w_cf_v)) or w_cf_v < 0.68 or (not math.isfinite(p_cf_v)) or p_cf_v < 0.60:
+                            if (not math.isfinite(w_cf_v)) or w_cf_v < 0.65 or (not math.isfinite(p_cf_v)) or p_cf_v < min_pose_cf_post:
                                 continue
                         hc = _build_hand_contact_mask(hd, sh_h, sh_w, dilate_px=2)
                         hcon = _build_hand_contact_mask(
@@ -2466,17 +2522,74 @@ def track_entities_auto_reid(
                         )
                         valid_h_masks.append((h_fi, hd, hc, hcon, max(1, int(hc.sum())), is_pw))
 
+                    def _clear_hoi_flags(sd_x: dict[str, Any]) -> None:
+                        sd_x["hand_touched"] = False
+                        sd_x.pop("hand_contact_source", None)
+                        sd_x.pop("hand_contact_frame_idx", None)
+                        sd_x.pop("hand_contact_frames", None)
+                        sd_x.pop("hand_contact_has_mp", None)
+                        sd_x["discovery_source"] = str(sd_x.get("discovery_source") or "").replace("+hand_interaction", "")
+
+                    ent_by_loid: dict[int, dict[str, Any]] = {}
+                    blocked_oids: set[int] = set()
+                    # Per-entity cached trajectory stats (centroid + bbox per visible frame) for Pass 1b & Pass 3
+                    ent_centroids: dict[int, dict[int, tuple[float, float]]] = {}
+                    ent_bboxes: dict[int, dict[int, list[float]]] = {}
+
                     for ent_p in prop.get("entities") or []:
                         l_oid = int(ent_p["obj_id"])
+                        ent_by_loid[l_oid] = ent_p
                         sd_p = seed_map.get(l_oid)
                         if sd_p is None:
                             continue
                         lbl_p = str(ent_p.get("label") or sd_p.get("label") or "").strip().lower()
-                        # Pass 1: Area-weighted pose-anchor vote for `is_person` BEFORE area skip:
+                        hc_src_p = str(sd_p.get("hand_contact_source") or "")
+                        is_protected_hoi = hc_src_p == "caller_override" or str(sd_p.get("discovery_source") or "") == "hand_contact_sam2"
+
+                        # Compute per-frame mask geometry & centroids ONCE per entity
+                        areas_all: list[float] = []
+                        n_bs3 = 0
+                        n_bs2_10 = 0
+                        n_wide_strip = 0
+                        c_map: dict[int, tuple[float, float]] = {}
+                        b_map: dict[int, list[float]] = {}
+                        for fi_m, f_dict in s_masks_prop.items():
+                            pm_f = f_dict.get(l_oid)
+                            if pm_f is None or not isinstance(pm_f, np.ndarray) or not pm_f.any():
+                                continue
+                            if pm_f.shape != (sh_h, sh_w):
+                                pm_f = cv2.resize(pm_f.astype(np.uint8), (sh_w, sh_h), interpolation=cv2.INTER_NEAREST) > 0
+                            ys_f, xs_f = np.where(pm_f)
+                            if ys_f.size == 0:
+                                continue
+                            a_f = float(ys_f.size) / float(max(1, sh_h * sh_w))
+                            bn_f = [
+                                float(xs_f.min()) / sh_w,
+                                float(ys_f.min()) / sh_h,
+                                float(xs_f.max() + 1) / sh_w,
+                                float(ys_f.max() + 1) / sh_h,
+                            ]
+                            c_map[int(fi_m)] = (float(xs_f.mean()) / sh_w, float(ys_f.mean()) / sh_h)
+                            b_map[int(fi_m)] = bn_f
+                            areas_all.append(a_f)
+                            bs_f = int(bn_f[0] <= 0.03) + int(bn_f[1] <= 0.03) + int(bn_f[2] >= 0.97) + int(bn_f[3] >= 0.97)
+                            bw_f = bn_f[2] - bn_f[0]
+                            bh_f = bn_f[3] - bn_f[1]
+                            if bs_f >= 3:
+                                n_bs3 += 1
+                            if bs_f >= 2 and a_f >= 0.10:
+                                n_bs2_10 += 1
+                            if bs_f >= 1 and bw_f >= 0.72 and bh_f >= 0.28 and a_f >= 0.14:
+                                n_wide_strip += 1
+                        ent_centroids[l_oid] = c_map
+                        ent_bboxes[l_oid] = b_map
+
+                        # Pass 1: Bidirectional area-weighted pose-anchor vote for `is_person` BEFORE area skip:
                         # Prevents a ridden/held object (motorcycle/bicycle/horse) from being falsely flipped to
-                        # `is_person=True` on a single tiny distant frame (`1.4%`) when the close-up frame (`23%`)
-                        # clearly shows it is NOT a person!
-                        if not sd_p.get("is_person") and sh_poses_bf:
+                        # `is_person=True` on a single tiny distant frame (`1.4%`) AND reverses single-frame false
+                        # `is_person=True` seed tags when larger/multi-anchor frames prove it is NOT a person!
+                        lbl_is_person_word = is_candidate_person({"label": lbl_p}, None)
+                        if (not lbl_is_person_word) and sh_poses_bf:
                             person_area_sum = 0.0
                             non_person_area_sum = 0.0
                             for p_fi, p_list in sh_poses_bf.items():
@@ -2487,22 +2600,25 @@ def track_entities_auto_reid(
                                     continue
                                 if pm_pf.shape != (sh_h, sh_w):
                                     pm_pf = cv2.resize(pm_pf.astype(np.uint8), (sh_w, sh_h), interpolation=cv2.INTER_NEAREST) > 0
-                                ys_pp, xs_pp = np.where(pm_pf)
-                                bn_pf = [float(xs_pp.min()) / sh_w, float(ys_pp.min()) / sh_h, float(xs_pp.max() + 1) / sh_w, float(ys_pp.max() + 1) / sh_h]
+                                bn_pf = b_map.get(int(p_fi))
+                                if bn_pf is None:
+                                    ys_pp, xs_pp = np.where(pm_pf)
+                                    bn_pf = [float(xs_pp.min()) / sh_w, float(ys_pp.min()) / sh_h, float(xs_pp.max() + 1) / sh_w, float(ys_pp.max() + 1) / sh_h]
                                 area_pf = float(pm_pf.mean())
                                 if is_candidate_person({"label": lbl_p, "bbox_norm": bn_pf, "_mask": pm_pf}, p_list, frame_hw=(sh_h, sh_w)):
                                     person_area_sum += area_pf
                                 else:
                                     non_person_area_sum += area_pf
-                            if person_area_sum > 0.0 and person_area_sum >= non_person_area_sum:
-                                sd_p["is_person"] = True
-                                if sd_p.get("hand_touched"):
-                                    sd_p["hand_touched"] = False
-                                    sd_p.pop("hand_contact_source", None)
-                                    sd_p.pop("hand_contact_frame_idx", None)
-                                    sd_p["discovery_source"] = str(sd_p.get("discovery_source") or "").replace("+hand_interaction", "")
-                        # Pass 1b: Clear transient `pose_wrist` HOI on short-lived (<30% visibility) box-only `moving_object` glitches,
-                        # OR `moving_object` tracks whose propagated mask sits >=45% inside a known YOLOE-PF scene/architecture mask!
+                            if (person_area_sum + non_person_area_sum) > 0.0:
+                                if person_area_sum >= non_person_area_sum:
+                                    sd_p["is_person"] = True
+                                    if sd_p.get("hand_touched"):
+                                        _clear_hoi_flags(sd_p)
+                                else:
+                                    sd_p["is_person"] = False
+
+                        # Pass 1b: Global multi-frame backdrop/wall/ground slab guard + scene-parallax/transient `moving_object` guard.
+                        # Runs on ALL auto tracks (including Pre-SAM2 `hand_touched` tracks whose SAM2 mask bled into a backdrop!)
                         vis_ratio_p = float(ent_p.get("visible_frames") or 0) / float(max(1, len(s_frames)))
                         is_scene_parallax_mo = False
                         if lbl_p == "moving_object" and sh_scene_masks:
@@ -2517,44 +2633,80 @@ def track_entities_auto_reid(
                                 scene_ovs.append(float(np.logical_and(pm_sc, sc_hw).sum()) / float(max(1, int(pm_sc.sum()))))
                             if scene_ovs and float(np.mean(scene_ovs)) >= 0.45:
                                 is_scene_parallax_mo = True
-                        if sd_p.get("hand_touched") and lbl_p == "moving_object" and (
-                            is_scene_parallax_mo
-                            or (str(sd_p.get("hand_contact_source") or "") == "pose_wrist" and vis_ratio_p < 0.30)
-                        ):
-                            sd_p["hand_touched"] = False
-                            sd_p.pop("hand_contact_source", None)
-                            sd_p.pop("hand_contact_frame_idx", None)
-                            sd_p["discovery_source"] = str(sd_p.get("discovery_source") or "").replace("+hand_interaction", "")
-                        if sd_p.get("hand_touched") or sd_p.get("is_person") or is_scene_parallax_mo or not valid_h_masks:
-                            continue
-                        if lbl_p == "hand" or is_candidate_wear_or_anatomy({"label": lbl_p}):
-                            continue
-                        c_conf_p = float(ent_p.get("seed_conf", sd_p.get("conf", 0.5)))
-                        c_mot_p = float(sd_p.get("motion_px") or 0.0)
-                        if lbl_p not in GENERIC_ENTITY_LABELS and c_conf_p < 0.32:
-                            continue
-                        pw_large_hits: list[tuple[int, str]] = []
+
+                        n_vis_a = max(1, len(areas_all))
+                        med_area_a = float(np.median(areas_all)) if areas_all else 0.0
+                        is_backdrop_slab = (not is_protected_hoi) and bool(areas_all) and (
+                            med_area_a > 0.34
+                            or (n_bs3 / float(n_vis_a)) >= 0.50
+                            or (n_bs2_10 / float(n_vis_a)) >= 0.55
+                            or (n_wide_strip / float(n_vis_a)) >= 0.55
+                        )
+                        if is_backdrop_slab or is_scene_parallax_mo or sd_p.get("is_person") or lbl_p == "hand" or is_candidate_wear_or_anatomy({"label": lbl_p}):
+                            blocked_oids.add(l_oid)
+                            if sd_p.get("hand_touched") and not is_protected_hoi:
+                                _clear_hoi_flags(sd_p)
+                        elif sd_p.get("hand_touched") and lbl_p == "moving_object" and hc_src_p == "pose_wrist" and vis_ratio_p < 0.30:
+                            _clear_hoi_flags(sd_p)
+
+                    # Pass 2: Post-SAM2 per-hand pixel contact & 2D occlusion disambiguation across all anchor hands
+                    if valid_h_masks:
+                        n_pw_frames_post = len({h_fi for h_fi, _, _, _, _, is_pw in valid_h_masks if is_pw})
+                        pw_large_hits_by_oid: dict[int, list[tuple[int, str]]] = {}
+                        touched_frames_by_oid: dict[int, set[int]] = {}
+                        touched_mp_by_oid: dict[int, bool] = {}
+                        touch_events_by_oid: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+                        competition_suppressed_oids: set[int] = set()
+
                         for h_fi, hd, hc, hcon, hc_area, is_pw in valid_h_masks:
-                            pm_fi = (s_masks_prop.get(h_fi) or {}).get(l_oid)
-                            if pm_fi is None or not isinstance(pm_fi, np.ndarray) or not pm_fi.any():
-                                continue
-                            if pm_fi.shape != (sh_h, sh_w):
-                                pm_fi = cv2.resize(pm_fi.astype(np.uint8), (sh_w, sh_h), interpolation=cv2.INTER_NEAREST) > 0
-                            m_area_px = max(1, int(pm_fi.sum()))
-                            m_area_n = m_area_px / float(max(1, sh_h * sh_w))
-                            if m_area_n > 0.28:
-                                continue
-                            ys_p, xs_p = np.where(pm_fi)
-                            bn_fi = [float(xs_p.min()) / sh_w, float(ys_p.min()) / sh_h, float(xs_p.max() + 1) / sh_w, float(ys_p.max() + 1) / sh_h]
-                            bs_fi = int(bn_fi[0] <= 0.02) + int(bn_fi[1] <= 0.02) + int(bn_fi[2] >= 0.98) + int(bn_fi[3] >= 0.98)
-                            if bs_fi >= 3 or (bs_fi >= 2 and m_area_n >= 0.10):
-                                continue
-                            # Bounded hand-self rejection (preserves tiny held objects < 0.30*h_core)
-                            core_ov = int(np.logical_and(pm_fi, hc).sum())
-                            if core_ov / float(m_area_px) >= 0.70 and (0.30 * hc_area <= m_area_px <= 1.8 * hc_area):
-                                continue
-                            ov_px = int(np.logical_and(pm_fi, hcon).sum())
-                            if ov_px >= max(6, int(0.00005 * sh_h * sh_w)):
+                            h_src_cur = str(hd.get("source") or "detector")
+                            per_hand_hits: list[tuple[int, int, int, bool, bool]] = []
+                            for l_oid, ent_p in ent_by_loid.items():
+                                if l_oid in blocked_oids:
+                                    continue
+                                sd_p = seed_map.get(l_oid)
+                                if sd_p is None:
+                                    continue
+                                lbl_p = str(ent_p.get("label") or sd_p.get("label") or "").strip().lower()
+                                c_conf_p = float(ent_p.get("seed_conf", sd_p.get("conf", 0.5)))
+                                c_mot_p = float(sd_p.get("motion_px") or 0.0)
+                                if lbl_p not in GENERIC_ENTITY_LABELS and c_conf_p < 0.32:
+                                    continue
+                                pm_fi = (s_masks_prop.get(h_fi) or {}).get(l_oid)
+                                if pm_fi is None or not isinstance(pm_fi, np.ndarray) or not pm_fi.any():
+                                    continue
+                                if pm_fi.shape != (sh_h, sh_w):
+                                    pm_fi = cv2.resize(pm_fi.astype(np.uint8), (sh_w, sh_h), interpolation=cv2.INTER_NEAREST) > 0
+                                m_area_px = max(1, int(pm_fi.sum()))
+                                m_area_n = m_area_px / float(max(1, sh_h * sh_w))
+                                bn_fi = ent_bboxes.get(l_oid, {}).get(h_fi)
+                                if bn_fi is None:
+                                    ys_p, xs_p = np.where(pm_fi)
+                                    bn_fi = [float(xs_p.min()) / sh_w, float(ys_p.min()) / sh_h, float(xs_p.max() + 1) / sh_w, float(ys_p.max() + 1) / sh_h]
+                                bs_fi = int(bn_fi[0] <= 0.02) + int(bn_fi[1] <= 0.02) + int(bn_fi[2] >= 0.98) + int(bn_fi[3] >= 0.98)
+                                max_area_fi = 0.34 if bs_fi <= 1 else 0.28
+                                if m_area_n > max_area_fi or bs_fi >= 3 or (bs_fi >= 2 and m_area_n >= 0.10):
+                                    continue
+                                # Bounded hand-self rejection (preserves tiny held objects < 0.30*h_core)
+                                core_ov = int(np.logical_and(pm_fi, hc).sum())
+                                if core_ov / float(m_area_px) >= 0.70 and (0.30 * hc_area <= m_area_px <= 1.8 * hc_area):
+                                    continue
+                                ov_px = int(np.logical_and(pm_fi, hcon).sum())
+                                if ov_px < max(6, int(0.00005 * sh_h * sh_w)):
+                                    continue
+
+                                vis_ratio_p = float(ent_p.get("visible_frames") or 0) / float(max(1, len(s_frames)))
+                                c_map_o = ent_centroids.get(l_oid) or {}
+                                disp_o = 0.0
+                                if len(c_map_o) >= 2:
+                                    f_keys = sorted(c_map_o.keys())
+                                    disp_o = math.hypot(
+                                        c_map_o[f_keys[-1]][0] - c_map_o[f_keys[0]][0],
+                                        c_map_o[f_keys[-1]][1] - c_map_o[f_keys[0]][1],
+                                    )
+                                is_dyn_p = (c_mot_p >= 1.5) or ("motion" in str(sd_p.get("discovery_source") or "")) or (disp_o >= 0.08)
+
+                                pw_pending_large = False
                                 if is_pw:
                                     bw_fi = bn_fi[2] - bn_fi[0]
                                     bh_fi = bn_fi[3] - bn_fi[1]
@@ -2569,16 +2721,213 @@ def track_entities_auto_reid(
                                     if is_large_wide_p:
                                         if c_conf_p < 0.55:
                                             continue
-                                        pw_large_hits.append((h_fi, str(hd.get("source") or "pose_wrist")))
-                                        if len(pw_large_hits) < 2:
-                                            continue
-                                sd_p["hand_touched"] = True
-                                sd_p["hand_contact_frame_idx"] = h_fi
-                                sd_p["hand_contact_source"] = str(hd.get("source") or "detector")
-                                src_p = str(sd_p.get("discovery_source") or "yoloe_pf")
-                                if "hand" not in src_p:
-                                    sd_p["discovery_source"] = f"{src_p}+hand_interaction"
-                                break
+                                        closeup_single_p = (
+                                            n_pw_frames_post <= 1
+                                            and bs_fi <= 1
+                                            and c_conf_p >= 0.72
+                                            and is_dyn_p
+                                            and core_ov >= max(100, int(0.0007 * sh_h * sh_w))
+                                        )
+                                        if not closeup_single_p:
+                                            pw_large_hits_by_oid.setdefault(l_oid, []).append((h_fi, h_src_cur))
+                                            if len(pw_large_hits_by_oid[l_oid]) < 2:
+                                                pw_pending_large = True
+                                per_hand_hits.append((l_oid, core_ov, ov_px, is_dyn_p, pw_pending_large))
+
+                            # Per-hand 2D occlusion disambiguation across propagated masks:
+                            # When a single hand strongly grips a dynamic foreground object (`core_ov >= 12`),
+                            # suppress secondary static background objects grazed behind it in 2D projection!
+                            surviving_hits = per_hand_hits
+                            if len(per_hand_hits) >= 2 and h_src_cur != "caller_override":
+                                ranked_h = sorted(
+                                    per_hand_hits,
+                                    key=lambda x: (1 if (x[3] and x[1] >= 12) else 0, x[1], x[2]),
+                                    reverse=True,
+                                )
+                                best_h = ranked_h[0]
+                                if best_h[3] and best_h[1] >= 12:
+                                    best_c_ov = max(1, best_h[1])
+                                    best_o_ov = max(1, best_h[2])
+                                    surviving_hits = []
+                                    for ht in ranked_h:
+                                        if ht[3] or (ht[1] >= int(0.65 * best_c_ov) and ht[2] >= int(0.65 * best_o_ov)):
+                                            surviving_hits.append(ht)
+                                        else:
+                                            competition_suppressed_oids.add(ht[0])
+
+                            for l_oid, _, _, _, pw_pending in surviving_hits:
+                                touched_frames_by_oid.setdefault(l_oid, set()).add(h_fi)
+                                if "mediapipe" in h_src_cur:
+                                    touched_mp_by_oid[l_oid] = True
+                                touch_events_by_oid.setdefault(l_oid, []).append((h_fi, hd))
+                                sd_p = seed_map.get(l_oid)
+                                if sd_p is not None and (not sd_p.get("hand_touched")) and (not pw_pending):
+                                    sd_p["hand_touched"] = True
+                                    sd_p["hand_contact_frame_idx"] = h_fi
+                                    sd_p["hand_contact_source"] = h_src_cur
+                                    src_p = str(sd_p.get("discovery_source") or "yoloe_pf")
+                                    if "hand" not in src_p:
+                                        sd_p["discovery_source"] = f"{src_p}+hand_interaction"
+
+                        # Clear Pre-SAM2 `hand_touched` if an auto track explicitly lost per-hand competition with 0 surviving touches!
+                        for l_oid in competition_suppressed_oids:
+                            if l_oid not in touched_frames_by_oid:
+                                sd_p = seed_map.get(l_oid)
+                                if sd_p is not None and sd_p.get("hand_touched"):
+                                    hc_s = str(sd_p.get("hand_contact_source") or "")
+                                    if hc_s != "caller_override" and str(sd_p.get("discovery_source") or "") != "hand_contact_sam2":
+                                        _clear_hoi_flags(sd_p)
+
+                        # Pass 3: 3D Kinematic Consistency Gate (rejects 2D depth-occlusion pass-bys!)
+                        hand_anchor_frames = sorted({h_fi for h_fi, _, _, _, _, _ in valid_h_masks})
+                        hands_by_fi: dict[int, list[dict[str, Any]]] = {}
+                        for h_fi, hd, _, _, _, _ in valid_h_masks:
+                            hands_by_fi.setdefault(h_fi, []).append(hd)
+                        person_oids = [
+                            oid_x for oid_x, sd_x in seed_map.items() if sd_x.get("is_person") and ent_centroids.get(oid_x)
+                        ]
+
+                        for l_oid, ent_p in ent_by_loid.items():
+                            sd_p = seed_map.get(l_oid)
+                            if sd_p is None or not sd_p.get("hand_touched"):
+                                continue
+                            hc_s = str(sd_p.get("hand_contact_source") or "")
+                            if hc_s == "caller_override" or str(sd_p.get("discovery_source") or "") == "hand_contact_sam2":
+                                continue
+                            t_frames = set(touched_frames_by_oid.get(l_oid) or []) | set(sd_p.get("hand_contact_frames") or [])
+                            sd_p["hand_contact_frames"] = sorted(t_frames)
+                            if touched_mp_by_oid.get(l_oid):
+                                sd_p["hand_contact_has_mp"] = True
+
+                            if len(hand_anchor_frames) >= 2 and len(t_frames) >= 1:
+                                ref_fi = min(t_frames)
+                                c_map_o = ent_centroids.get(l_oid) or {}
+                                b_map_o = ent_bboxes.get(l_oid) or {}
+                                has_mot_src = "motion" in str(sd_p.get("discovery_source") or "")
+
+                                # 3a. Divergent person-object trajectory check (pure 3D kinematics!):
+                                # - Single-anchor pass-by: rel_drift >= 0.22
+                                # - Multi-anchor opposite-direction crossing (e.g. oncoming truck vs pedestrian):
+                                #   rel_drift >= 0.28 & dot(d_obj, d_person) < -0.005
+                                # - Multi-anchor panning static-backdrop pass-by (e.g. fountain behind jumping dancer):
+                                #   rel_drift >= 0.24 & static (`"motion"` not in discovery_source)
+                                rel_drift_exceeded = False
+                                evs_o = touch_events_by_oid.get(l_oid) or []
+                                p_bn_ref = None
+                                p_ref_fi = ref_fi
+                                for e_fi, e_hd in evs_o:
+                                    if e_hd.get("person_bbox_norm"):
+                                        p_bn_ref = e_hd["person_bbox_norm"]
+                                        p_ref_fi = int(e_fi)
+                                        break
+                                if p_bn_ref is None and sh_poses_bf.get(p_ref_fi):
+                                    ref_hb = evs_o[0][1]["bbox_norm"] if evs_o else b_map_o.get(p_ref_fi)
+                                    if ref_hb is not None:
+                                        best_pd = min(
+                                            sh_poses_bf[p_ref_fi],
+                                            key=lambda pd: _box_edge_distance(ref_hb, pd["bbox_norm"]),
+                                        )
+                                        if _box_edge_distance(ref_hb, best_pd["bbox_norm"]) <= 0.12:
+                                            p_bn_ref = best_pd["bbox_norm"]
+
+                                p_traj: dict[int, tuple[float, float]] = {}
+                                if p_bn_ref is not None:
+                                    best_p_oid = None
+                                    best_p_iou = 0.0
+                                    for p_oid in person_oids:
+                                        p_b_at = ent_bboxes.get(p_oid, {}).get(p_ref_fi)
+                                        if p_b_at is not None:
+                                            iv = _box_iou(p_bn_ref, p_b_at)
+                                            if iv > best_p_iou:
+                                                best_p_iou = iv
+                                                best_p_oid = p_oid
+                                    if best_p_oid is not None and best_p_iou >= 0.30:
+                                        p_traj = ent_centroids.get(best_p_oid) or {}
+                                    else:
+                                        ref_cx = 0.5 * (p_bn_ref[0] + p_bn_ref[2])
+                                        ref_cy = 0.5 * (p_bn_ref[1] + p_bn_ref[3])
+                                        p_traj[p_ref_fi] = (ref_cx, ref_cy)
+                                        for a_fi, p_list in sh_poses_bf.items():
+                                            if a_fi == p_ref_fi or not p_list:
+                                                continue
+                                            if len(p_list) == 1:
+                                                pb = p_list[0]["bbox_norm"]
+                                                p_traj[a_fi] = (0.5 * (pb[0] + pb[2]), 0.5 * (pb[1] + pb[3]))
+                                            else:
+                                                near_p = min(
+                                                    p_list,
+                                                    key=lambda pd: math.hypot(
+                                                        0.5 * (pd["bbox_norm"][0] + pd["bbox_norm"][2]) - ref_cx,
+                                                        0.5 * (pd["bbox_norm"][1] + pd["bbox_norm"][3]) - ref_cy,
+                                                    ),
+                                                )
+                                                pb = near_p["bbox_norm"]
+                                                if math.hypot(0.5 * (pb[0] + pb[2]) - ref_cx, 0.5 * (pb[1] + pb[3]) - ref_cy) <= 0.35:
+                                                    p_traj[a_fi] = (0.5 * (pb[0] + pb[2]), 0.5 * (pb[1] + pb[3]))
+
+                                shared_fs = sorted(set(c_map_o.keys()) & set(p_traj.keys()))
+                                if len(shared_fs) >= 2 and (shared_fs[-1] - shared_fs[0]) >= 4:
+                                    f_lo, f_hi = shared_fs[0], shared_fs[-1]
+                                    dx_o = c_map_o[f_hi][0] - c_map_o[f_lo][0]
+                                    dy_o = c_map_o[f_hi][1] - c_map_o[f_lo][1]
+                                    dx_p = p_traj[f_hi][0] - p_traj[f_lo][0]
+                                    dy_p = p_traj[f_hi][1] - p_traj[f_lo][1]
+                                    rel_drift = math.hypot(dx_o - dx_p, dy_o - dy_p)
+                                    disp_o_mag = math.hypot(dx_o, dy_o)
+                                    disp_p_mag = math.hypot(dx_p, dy_p)
+                                    dot_op = dx_o * dx_p + dy_o * dy_p
+                                    med_bw_o = float(np.median([b[2] - b[0] for b in b_map_o.values()])) if b_map_o else 0.0
+                                    med_bh_o = float(np.median([b[3] - b[1] for b in b_map_o.values()])) if b_map_o else 0.0
+                                    cos_op = dot_op / max(1e-6, disp_o_mag * disp_p_mag)
+                                    if len(t_frames) == 1 and rel_drift >= 0.22:
+                                        rel_drift_exceeded = True
+                                    elif (
+                                        rel_drift >= 0.28
+                                        and disp_o_mag >= 0.12
+                                        and disp_p_mag >= 0.12
+                                        and cos_op <= -0.35
+                                    ):
+                                        rel_drift_exceeded = True
+                                    elif (
+                                        (not has_mot_src)
+                                        and rel_drift >= 0.24
+                                        and disp_o_mag >= 0.20
+                                        and disp_p_mag <= 0.10
+                                        and dot_op <= 0.01
+                                        and (med_bw_o >= 0.50 or med_bh_o >= 0.50)
+                                    ):
+                                        rel_drift_exceeded = True
+
+                                # 3b. Static background abandoned / single-anchor pass-by (e.g. hands briefly cross
+                                # static wall flowers/post while hands are >=18% (1-anchor) or >=32% (<=2-anchor) away elsewhere!)
+                                static_passby = False
+                                if (not rel_drift_exceeded) and len(hand_anchor_frames) >= 3 and len(t_frames) <= 2:
+                                    f_all_o = sorted(c_map_o.keys())
+                                    full_disp_o = (
+                                        math.hypot(
+                                            c_map_o[f_all_o[-1]][0] - c_map_o[f_all_o[0]][0],
+                                            c_map_o[f_all_o[-1]][1] - c_map_o[f_all_o[0]][1],
+                                        )
+                                        if len(f_all_o) >= 2
+                                        else 0.0
+                                    )
+                                    if (not has_mot_src) and full_disp_o < 0.06:
+                                        other_min_dists: list[float] = []
+                                        for oth_fi in hand_anchor_frames:
+                                            if oth_fi in t_frames:
+                                                continue
+                                            ob_oth = b_map_o.get(oth_fi)
+                                            h_oth = hands_by_fi.get(oth_fi) or []
+                                            if ob_oth is not None and h_oth:
+                                                other_min_dists.append(
+                                                    min(_box_edge_distance(ob_oth, ohd["bbox_norm"]) for ohd in h_oth)
+                                                )
+                                        dist_thr_s = 0.18 if len(t_frames) == 1 else 0.32
+                                        if other_min_dists and max(other_min_dists) >= dist_thr_s:
+                                            static_passby = True
+
+                                if rel_drift_exceeded or static_passby:
+                                    _clear_hoi_flags(sd_p)
 
             shot_prop_results[sid] = prop
             if prop.get("backend"):
@@ -2647,6 +2996,8 @@ def track_entities_auto_reid(
                     if (ht_s and seed_d.get("hand_contact_frame_idx") is not None)
                     else None
                 ),
+                "_hand_contact_frame_count": len(seed_d.get("hand_contact_frames") or []) if ht_s else 0,
+                "_hand_contact_has_mp": bool(seed_d.get("hand_contact_has_mp")) if ht_s else False,
                 "shot_ids_present": [sid],
                 "occlusion_events": list(ent_d.get("occlusion_events") or []),
                 "cross_cut_reid_events": [],
@@ -3018,15 +3369,24 @@ def track_entities_auto_reid(
             ent_rec["hand_contact_frame_idx"] = int(gm["hand_contact_frame_idx"])
         entities_out.append(ent_rec)
 
-    # Step 4b: Re-rank single-shot auto/hybrid entities after Post-SAM2 HOI upgrades & transient clearing
-    # so Post-SAM2 hand-interacted objects naturally rise to their true salience rank (`obj_id = 1..K` + masks remapped!).
+    # Step 4b: Re-rank single-shot auto/hybrid entities after Post-SAM2 HOI upgrades & kinematic clearing
+    # so actively manipulated multi-frame / moving foreground objects rise naturally to Rank-1 (`obj_id = 1..K`).
     if n_shots == 1 and discovery_mode != "explicit_prompt" and len(entities_out) >= 2:
-        def _final_rank_key(e_d: dict[str, Any]) -> tuple[int, int, float, float]:
+        def _final_rank_key(e_d: dict[str, Any]) -> tuple[int, int, float, float, float]:
+            oid_e = int(e_d["obj_id"])
+            gm_e = global_meta.get(oid_e) or {}
             is_ht = 1 if e_d.get("hand_touched") else 0
             is_spec = 0 if str(e_d.get("label") or "").strip().lower() in GENERIC_ENTITY_LABELS else 1
             vis_r = float(e_d.get("visible_ratio") or 0.0)
-            # Keep original relative ordering among tied items by giving original rank a gentle bonus
-            return (is_ht, is_spec if is_ht else 0, round(vis_r >= 0.30, 1), -int(e_d["obj_id"]))
+            hoi_strength = 0.0
+            if is_ht:
+                n_hf = int(gm_e.get("_hand_contact_frame_count") or 1)
+                has_mp = 1 if gm_e.get("_hand_contact_has_mp") else 0
+                cd = e_d.get("centroid_disp_norm") or [0.0, 0.0]
+                disp_m = math.hypot(float(cd[0]), float(cd[1]))
+                is_mot = 1 if (disp_m >= 0.08 or "motion" in str(e_d.get("discovery_source") or "")) else 0
+                hoi_strength = float(min(3, n_hf)) + 0.8 * float(is_mot) + 0.4 * float(has_mp)
+            return (is_ht, is_spec if is_ht else 0, round(vis_r >= 0.30, 1), round(hoi_strength, 2), -float(oid_e))
 
         reordered = sorted(entities_out, key=_final_rank_key, reverse=True)
         if [e["obj_id"] for e in reordered] != [e["obj_id"] for e in entities_out]:
