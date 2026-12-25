@@ -43,6 +43,14 @@ from knowledge_store import (
     lint_study_note_advisories,
     lint_study_note_evidence,
 )
+from l3_action_store import (
+    action_events_path,
+    format_segment_l3_foveation_markdown,
+    is_l3_event_type,
+    search_action_events_local,
+    seed_action_events_from_tier1,
+    upsert_tier2_verified_event,
+)
 from l3_bridge import classify_video_routing, get_l3_client
 from motion_synthesis import build_motion_composite, stitch_scroll_panorama
 from ocr_index import (
@@ -458,32 +466,122 @@ def _maybe_ensure_l3_audio(
         return None
 
 
-def _find_session_media_paths(sdir: Path) -> tuple[Path | None, Path | None]:
-    """Finds locally cached complete video/audio files under `<session>/media/` for optional L3 worker analysis."""
+def _find_session_media_paths(
+    sdir: Path,
+    *,
+    session: dict[str, Any] | None = None,
+    target: ResolvedVideoTarget | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Finds locally cached complete video/audio files under `<session>/media/` (or direct `platform=='local'` source)."""
     mdir = sdir / "media"
-    if not mdir.is_dir():
-        return None, None
     vid: Path | None = None
     aud: Path | None = None
-    for pat in ("video_720p.*", "video_1080p.*", "video.*", "*.mp4", "*.mov", "*.mkv", "*.webm"):
-        found = sorted(
-            p
-            for p in mdir.glob(pat)
-            if _is_complete_media_file(p, _L3_VIDEO_EXTS) and not p.name.lower().startswith("audio")
+    if mdir.is_dir():
+        for pat in ("video_720p.*", "video_1080p.*", "video.*", "*.mp4", "*.mov", "*.mkv", "*.webm"):
+            found = sorted(
+                p
+                for p in mdir.glob(pat)
+                if _is_complete_media_file(p, _L3_VIDEO_EXTS) and not p.name.lower().startswith("audio")
+            )
+            if found:
+                vid = found[0]
+                break
+        for pat in ("audio.*", "*_audio.*", "*.m4a", "*.m4s", "*.mp3", "*.opus", "*.wav"):
+            found = sorted(
+                p
+                for p in mdir.glob(pat)
+                if _is_complete_media_file(p, _L3_AUDIO_EXTS) and p != vid and "video" not in p.name.lower()
+            )
+            if found:
+                aud = found[0]
+                break
+
+    # Direct local media resolution when `target.platform == "local"` (zero file copy in `<session>/media/`)
+    if vid is None:
+        sess_obj = session
+        if sess_obj is None and (sdir / "session.json").is_file():
+            try:
+                sess_obj = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+            except Exception:
+                sess_obj = None
+        sess_target = (sess_obj or {}).get("target") or {}
+        sess_meta = (sess_obj or {}).get("metadata") or {}
+        plat = (
+            (target.platform if target is not None else "")
+            or str((sess_obj or {}).get("platform") or sess_target.get("platform") or sess_meta.get("platform") or "")
         )
-        if found:
-            vid = found[0]
-            break
-    for pat in ("audio.*", "*_audio.*", "*.m4a", "*.m4s", "*.mp3", "*.opus", "*.wav"):
-        found = sorted(
-            p
-            for p in mdir.glob(pat)
-            if _is_complete_media_file(p, _L3_AUDIO_EXTS) and p != vid and "video" not in p.name.lower()
+        canon = (
+            (target.canonical_url if target is not None else "")
+            or str(
+                (sess_obj or {}).get("canonical_url")
+                or sess_target.get("canonical_url")
+                or sess_meta.get("canonical_url")
+                or ""
+            )
         )
-        if found:
-            aud = found[0]
-            break
+        if plat == "local" and canon:
+            local_p = Path(canon)
+            if local_p.is_file():
+                vid = local_p.resolve()
+                if aud is None:
+                    has_aud = sess_meta.get("has_audio")
+                    if has_aud is None:
+                        has_aud = _video_has_audio_stream(vid)
+                    if has_aud:
+                        aud = vid
+
     return vid, aud
+
+
+def _target_from_session(session: dict[str, Any]) -> ResolvedVideoTarget:
+    """Reconstructs `ResolvedVideoTarget` safely from a cached session without re-probing unmounted or `#`-named local paths."""
+    t_info = session.get("target") or {}
+    s_meta = session.get("metadata") or {}
+    plat = str(t_info.get("platform") or s_meta.get("platform") or "").strip()
+    canon = str(t_info.get("canonical_url") or s_meta.get("canonical_url") or "").strip()
+    vid = str(t_info.get("video_id") or s_meta.get("video_id") or session.get("video_key") or "").strip()
+    part = int(t_info.get("part") or s_meta.get("part") or 1)
+    vkey = str(session.get("video_key") or "").strip()
+    if plat == "local":
+        return ResolvedVideoTarget(
+            platform="local",
+            canonical_url=canon,
+            video_id=vid,
+            part=part,
+            video_key=vkey,
+        )
+    if canon:
+        resolved = resolve_video_target(canon, part=part)
+        if vkey and resolved.video_key != vkey:
+            resolved.video_key = vkey
+        return resolved
+    return ResolvedVideoTarget(
+        platform=plat or "generic",
+        canonical_url=canon,
+        video_id=vid,
+        part=part,
+        video_key=vkey,
+    )
+
+
+def _is_local_cache_stale(target: ResolvedVideoTarget, cached_session: dict[str, Any] | None) -> bool:
+    """Returns True when a cached `platform=='local'` session's underlying video file changed `(size, mtime_ns)` on disk."""
+    if target.platform != "local" or not cached_session:
+        return False
+    p = Path(target.canonical_url)
+    if not p.is_file():
+        return False
+    prev_stat = ((cached_session.get("metadata") or {}).get("source_stat")) or {}
+    if not isinstance(prev_stat, dict) or "size" not in prev_stat or "mtime_ns" not in prev_stat:
+        return True
+    try:
+        cur_st = p.stat()
+    except OSError:
+        return False
+    return (
+        int(prev_stat.get("size", -1)) != int(cur_st.st_size)
+        or int(prev_stat.get("mtime_ns", -1)) != int(cur_st.st_mtime_ns)
+    )
 
 
 def _ensure_l3_tier1(
@@ -499,18 +597,30 @@ def _ensure_l3_tier1(
     """Loads or builds cached L3 Tier-1 index via the decoupled Python 3.12 GPU worker."""
     l3_dir = sdir / "l3"
     t1_path = l3_dir / "l3_tier1.json"
+    legacy_t1: dict[str, Any] | None = None
     if (not force_refresh) and t1_path.is_file():
         try:
-            return json.loads(t1_path.read_text(encoding="utf-8")), ""
+            t1_cached = json.loads(t1_path.read_text(encoding="utf-8"))
+            if isinstance(t1_cached, dict):
+                if "action_hotspots" in t1_cached:
+                    seed_action_events_from_tier1(sdir, vk, t1_cached, force_replace_tier1=False)
+                    return t1_cached, ""
+                legacy_t1 = t1_cached
         except Exception:
-            pass
+            legacy_t1 = None
 
-    vpath, apath = _find_session_media_paths(sdir)
+    vpath, apath = _find_session_media_paths(sdir, session=session, target=target)
     if vpath is None:
+        if legacy_t1 is not None:
+            seed_action_events_from_tier1(sdir, vk, legacy_t1, force_replace_tier1=False)
+            return legacy_t1, ""
         return None, "本地缓存目录暂无完整视频流文件（仅抽取了雪碧图或无本地媒体），已保持路线 A 轻量模式。"
 
     client = get_l3_client(get_data_dir())
     if not client.is_available():
+        if legacy_t1 is not None:
+            seed_action_events_from_tier1(sdir, vk, legacy_t1, force_replace_tier1=False)
+            return legacy_t1, ""
         return None, "未检测到已启用的 Python 3.12 L3 GPU Worker（可运行 `install.ps1 -EnableL3` 或设置 `L3_PYTHON_EXE`），已自动回退至路线 A。"
 
     # For subtitled YouTube/Bilibili videos cached as video-only DASH, fetch lightweight audio best-effort
@@ -545,9 +655,12 @@ def _ensure_l3_tier1(
         return None, f"L3 Tier-1 索引调用失败（{resp.get('error', 'unknown')}），已回退路线 A。"
 
     t1 = resp.get("result") or {}
+    seed_action_events_from_tier1(sdir, vk, t1, force_replace_tier1=force_refresh)
     session["l3_tier1_ref"] = {
         "dir": str(l3_dir),
         "tier1_json": str(t1_path),
+        "action_events_json": str(action_events_path(sdir)),
+        "action_hotspot_count": len(t1.get("action_hotspots") or []),
         "semantic_npz": (t1.get("semantic_summary") or {}).get("npz_path"),
         "audio_npz": t1.get("audio_npz_path"),
         "dominant_mode": (t1.get("camera_motion") or {}).get("dominant_mode"),
@@ -569,6 +682,25 @@ def _format_l3_tier1_markdown(t1: dict[str, Any], target: ResolvedVideoTarget, r
         f"SigLIP2 语义帧: `{sem.get('indexed_frames', 0)}` | 非语音声学事件: `{aud.get('event_count', 0)}` 条",
         f"- **L3 遥测**: 总耗时 `{tel.get('total_elapsed_sec', 0)}s` | 峰值显存 `{tel.get('effective_vram_peak_mb', 0)} MB`",
     ]
+    hotspots = t1.get("action_hotspots") or []
+    if hotspots:
+        top_hs = sorted(hotspots, key=lambda h: -float(h.get("score", 0.0)))[:4]
+        hs_bits: list[str] = []
+        for h in top_hs:
+            hst = float(h.get("start_sec", 0.0))
+            hen = float(h.get("end_sec", hst))
+            hpk = float(h.get("peak_sec", 0.5 * (hst + hen)))
+            hlk = build_timestamp_url(target, hpk)
+            z_ts = str(h.get("recommended_zoom_timestamps") or f"{format_timestamp(hst)}-{format_timestamp(hen)}")
+            z_md = str(h.get("recommended_zoom_mode") or "l3_track")
+            why_short = str(h.get("why_zh") or h.get("kind") or "动态焦点")
+            if len(why_short) > 45:
+                why_short = why_short[:44] + "…"
+            hs_bits.append(
+                f"[`{format_timestamp(hpk)}`]({hlk}) `{h.get('kind', 'l3_action')}` ({why_short}) "
+                f"→ `zoom_timestamps=\"{z_ts}\", zoom_mode=\"{z_md}\"`"
+            )
+        lines.append(f"- **L3 动态导视焦点（共 {len(hotspots)} 处，Top-{len(top_hs)}）**: " + "；".join(hs_bits))
     events = aud.get("events") or []
     if events:
         top_ev = sorted(events, key=lambda e: -float(e.get("peak_prob", 0.0)))[:6]
@@ -773,8 +905,14 @@ def prepare_full_video(
     session_file = sdir / "session.json"
 
     existing_cached = _load_cached_session(target.video_key) if session_file.exists() else None
+    local_stale = _is_local_cache_stale(target, existing_cached)
+    if local_stale:
+        existing_cached = None
+        (sdir / "l3" / "l3_tier1.json").unlink(missing_ok=True)
+        action_events_path(sdir).unlink(missing_ok=True)
+    eff_force_refresh = bool(force_refresh or local_stale)
     session: dict[str, Any] | None = None
-    if not force_refresh and existing_cached and existing_cached.get("segments"):
+    if not eff_force_refresh and existing_cached and existing_cached.get("segments"):
         has_v20_visuals = (not include_visuals) or (
             bool(existing_cached.get("storyboards"))
             and existing_cached.get("schema_version") in ("1.8", "2.0")
@@ -1013,7 +1151,16 @@ def prepare_full_video(
 
     # Smart Route A vs Route B (L3) routing: screen tutorials stay 100% lightweight CPU Route A;
     # live-action / 3D / high-motion videos (or explicit l3_mode="on") invoke decoupled Python 3.12 L3 GPU worker.
+    t1_data: dict[str, Any] | None = None
     route_info = classify_video_routing(session, requested_mode=l3_mode)
+    is_explicit_l3_off = route_info.get("reason") == "explicit_route_a"
+    prev_l3_disabled = bool(session.get("l3_disabled"))
+    session["l3_disabled"] = is_explicit_l3_off
+    if eff_force_refresh and is_explicit_l3_off:
+        (sdir / "l3" / "l3_tier1.json").unlink(missing_ok=True)
+        action_events_path(sdir).unlink(missing_ok=True)
+        session.pop("l3_tier1_ref", None)
+
     if route_info["route"] == "route_b_l3":
         t1_data, l3_note = _ensure_l3_tier1(
             target.video_key,
@@ -1022,7 +1169,7 @@ def prepare_full_video(
             target=target,
             cookies_from_browser=effective_browser,
             cookie_file=effective_cookie_file,
-            force_refresh=force_refresh,
+            force_refresh=eff_force_refresh,
         )
         if t1_data:
             out.append(_format_l3_tier1_markdown(t1_data, target, route_info))
@@ -1051,9 +1198,62 @@ def prepare_full_video(
         if cog_md:
             out.append(cog_md)
 
+    l3_hotspots: list[dict[str, Any]] = (t1_data or {}).get("action_hotspots") or []
+    dur_h = float(meta.get("duration_sec") or 0.0)
+    session_dirty_l3 = prev_l3_disabled != is_explicit_l3_off
+
+    if route_info["route"] == "route_a_screen":
+        has_stale_l3_hints = any(
+            str(h.get("kind") or "").startswith("l3_") or h.get("zoom_mode") == "l3_track"
+            for h in (session.get("attention_hints") or [])
+        )
+        if has_stale_l3_hints:
+            clean_ra_hints = build_attention_hints(
+                session.get("audio_anchors") or [],
+                visual_events=session.get("visual_events") or [],
+                keyframes=keyframes,
+                total_duration=dur_h,
+                max_hints=recommended_attention_budget(dur_h),
+                goal="",
+                cognitive_hints=cog_hints or None,
+                l3_hotspots=None,
+            )
+            session["attention_hints"] = clean_ra_hints
+            session["chapter_hierarchy"] = build_hierarchical_chapter_index(
+                segments,
+                world_model=session.get("screen_world_model"),
+                visual_events=session.get("visual_events"),
+                attention_hints=clean_ra_hints,
+            )
+            session_dirty_l3 = True
+
+    if l3_hotspots:
+        # Always persist goal-neutral L3-enriched hints + chapter hierarchy for subsequent `read_video_segment` calls
+        base_l3_hints = build_attention_hints(
+            session.get("audio_anchors") or [],
+            visual_events=session.get("visual_events") or [],
+            keyframes=keyframes,
+            total_duration=dur_h,
+            max_hints=recommended_attention_budget(dur_h),
+            goal="",
+            cognitive_hints=cog_hints or None,
+            l3_hotspots=l3_hotspots,
+        )
+        base_l3_hier = build_hierarchical_chapter_index(
+            segments,
+            world_model=session.get("screen_world_model"),
+            visual_events=session.get("visual_events"),
+            attention_hints=base_l3_hints,
+        )
+        session["attention_hints"] = base_l3_hints
+        session["chapter_hierarchy"] = base_l3_hier
+        session_dirty_l3 = True
+
+    if session_dirty_l3:
+        _save_session_atomic(sdir, session)
+
     eff_hints = session.get("attention_hints") or []
-    if goal_str or cog_hints:
-        dur_h = float(meta.get("duration_sec") or 0.0)
+    if goal_str or (cog_hints and not l3_hotspots):
         eff_hints = build_attention_hints(
             session.get("audio_anchors") or [],
             visual_events=session.get("visual_events") or [],
@@ -1061,7 +1261,8 @@ def prepare_full_video(
             total_duration=dur_h,
             max_hints=recommended_attention_budget(dur_h),
             goal=goal_str,
-            cognitive_hints=cog_hints,
+            cognitive_hints=cog_hints or None,
+            l3_hotspots=l3_hotspots or None,
         )
     if goal_str:
         out.append(f"\n> 🎯 **目标驱动模式（Goal）**: `{goal_str}`（已按目标重排重点审看清单并开启针对性认知核查）")
@@ -1070,12 +1271,20 @@ def prepare_full_video(
     if hints_md:
         out.append("\n" + hints_md)
 
-    ch_hier = session.get("chapter_hierarchy") or build_hierarchical_chapter_index(
-        segments,
-        world_model=session.get("screen_world_model"),
-        visual_events=session.get("visual_events"),
-        attention_hints=session.get("attention_hints"),
-    )
+    if goal_str or (cog_hints and not l3_hotspots):
+        ch_hier = build_hierarchical_chapter_index(
+            segments,
+            world_model=session.get("screen_world_model"),
+            visual_events=session.get("visual_events"),
+            attention_hints=eff_hints,
+        )
+    else:
+        ch_hier = session.get("chapter_hierarchy") or build_hierarchical_chapter_index(
+            segments,
+            world_model=session.get("screen_world_model"),
+            visual_events=session.get("visual_events"),
+            attention_hints=session.get("attention_hints"),
+        )
     hier_md = format_hierarchical_index_markdown(ch_hier)
     if hier_md:
         out.append("\n" + hier_md)
@@ -1198,9 +1407,8 @@ def read_video_segment(
         )
 
     if zoom_timestamps.strip():
-        t_info = session["target"]
-        target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
-        sdir = _session_dir(target.video_key)
+        target = _target_from_session(session)
+        sdir = _session_dir(session["video_key"])
         z_mode = (zoom_mode or "auto").strip().lower()
         eff_browser = _resolve_cookies_from_browser(cookies_from_browser, session=session)
         eff_cookie = _resolve_cookie_file(cookie_file)
@@ -1215,7 +1423,7 @@ def read_video_segment(
 
         if want_l3_tier2:
             clip_span = _parse_clip_interval(zoom_timestamps)
-            vpath_l3, apath_l3 = _find_session_media_paths(sdir)
+            vpath_l3, apath_l3 = _find_session_media_paths(sdir, session=session, target=target)
             l3_client = get_l3_client(get_data_dir())
             if clip_span is not None and vpath_l3 is not None and l3_client.is_available():
                 apath_l3 = _maybe_ensure_l3_audio(
@@ -1303,16 +1511,12 @@ def read_video_segment(
                     )
                     if resp_b.get("ok"):
                         bd = resp_b.get("result") or {}
-                        out.append(
-                            _format_l3_tier2_markdown(
-                                {
-                                    "window": {"start_sec": c_st, "end_sec": c_en},
-                                    "clip_bundle": bd,
-                                    "telemetry": {"total_elapsed_sec": resp_b.get("worker_elapsed_sec", 0), "max_stage_vram_mb": 0},
-                                },
-                                target,
-                            )
-                        )
+                        b_wrap = {
+                            "window": {"start_sec": c_st, "end_sec": c_en},
+                            "clip_bundle": bd,
+                            "telemetry": {"total_elapsed_sec": resp_b.get("worker_elapsed_sec", 0), "max_stage_vram_mb": 0},
+                        }
+                        out.append(_format_l3_tier2_markdown(b_wrap, target))
                         if notes_l3:
                             out.append("> " + " ".join(notes_l3))
                         handled_by_l3 = True
@@ -1338,7 +1542,9 @@ def read_video_segment(
                         timeout_sec=180.0,
                     )
                     if resp_t2.get("ok"):
-                        out.append(_format_l3_tier2_markdown(resp_t2.get("result") or {}, target))
+                        t2_res = resp_t2.get("result") or {}
+                        upsert_tier2_verified_event(sdir, session["video_key"], t2_res)
+                        out.append(_format_l3_tier2_markdown(t2_res, target))
                         if notes_l3:
                             out.append("> " + " ".join(notes_l3))
                         handled_by_l3 = True
@@ -1535,6 +1741,9 @@ def read_video_segment(
         attention_hints=session.get("attention_hints"),
     )
     hier_by_idx = {int(n.get("segment_index") or 0): n for n in hier_nodes}
+    sdir_seg = _session_dir(session["video_key"])
+    target_seg = _target_from_session(session)
+    has_l3_events_store = (not bool(session.get("l3_disabled"))) and action_events_path(sdir_seg).is_file()
 
     for idx in range(st_idx - 1, et_idx):
         seg = segments[idx]
@@ -1570,15 +1779,26 @@ def read_video_segment(
                 out.append(f"- **本段屏幕状态**: `{' → '.join(hnode['state_ids'][:10])}`")
             local_hints = hnode.get("local_hints") or []
             if local_hints:
-                lh_str = "；".join(
-                    f"`{lh['kind']}` `{lh['zoom']}`（{lh['why']}）" for lh in local_hints[:3]
-                )
-                out.append(f"- **本段重点审看**: {lh_str}")
+                lh_parts: list[str] = []
+                for lh in local_hints[:3]:
+                    zm_s = f', zoom_mode="{lh["zoom_mode"]}"' if lh.get("zoom_mode") else ""
+                    lh_parts.append(f'`{lh["kind"]}` `{lh["zoom"]}`{zm_s}（{lh["why"]}）')
+                out.append(f"- **本段重点审看**: {'；'.join(lh_parts)}")
         spark = seg.get("activity_sparkline") or build_activity_sparkline(
             v_timeline, float(seg["start_time"]), float(seg["end_time"])
         )
         if spark:
             out.append(f"- **视觉活跃度** `{seg['start_label']}→{seg['end_label']}`: `{spark}`")
+        if has_l3_events_store:
+            l3_seg_md = format_segment_l3_foveation_markdown(
+                sdir_seg,
+                target_seg,
+                float(seg["start_time"]),
+                float(seg["end_time"]),
+                is_last_segment=(int(seg["segment_index"]) == total),
+            )
+            if l3_seg_md:
+                out.append(l3_seg_md)
 
         if use_interleaved and (all_cues or all_events or kfs):
             out.append("\n### 音画交织稿")
@@ -1629,8 +1849,7 @@ def search_in_video(
     if not session:
         return f"未找到 `{video_key}` 的缓存，请先调用 `prepare_full_video`。"
 
-    t_info = session["target"]
-    target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
+    target = _target_from_session(session)
     limit = max(1, int(max_hits))
     sdir = _session_dir(vk)
     visual_dir = sdir / "visuals"
@@ -1641,20 +1860,52 @@ def search_in_video(
     if (state_id or "").strip():
         return query_screen_state(session, target, state_id=state_id)
 
-    # 2. Direct Visual Event / Audio Anchor filter (`event_type="correction"` / `"uncovered_screen"` / `"silent_active"` ...)
-    if (event_type or "").strip() and not (keyword or "").strip() and not (visual_query or "").strip() and not aq:
-        ev_hits = query_visual_events(session, target, event_type=event_type, max_hits=limit)
-        if not ev_hits:
+    vq = (visual_query or "").strip()
+    ev_type = (event_type or "").strip()
+    is_l3_ev = is_l3_event_type(ev_type)
+    l3_t1_file = sdir / "l3" / "l3_tier1.json"
+    l3_act_file = action_events_path(sdir)
+    l3_explicit = l3_flag in ("on", "l3", "true", "1")
+    l3_disabled = (l3_flag in ("off", "route_a", "a", "false", "0")) or (
+        l3_flag == "auto" and bool(session.get("l3_disabled"))
+    )
+
+    # Ensure `l3_action_events.json` is lazily seeded whenever `l3_tier1.json` already exists on disk
+    if (not l3_disabled) and l3_t1_file.is_file() and (not l3_act_file.is_file()):
+        try:
+            seed_action_events_from_tier1(sdir, vk, json.loads(l3_t1_file.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+
+    # 2. Direct Visual Event / Audio Anchor / L3 Action & HOI Event filter (`event_type=...` only)
+    if ev_type and not (keyword or "").strip() and not vq and not aq:
+        if is_l3_event_type(ev_type) and (not l3_disabled) and (not l3_act_file.is_file()):
+            _ensure_l3_tier1(vk, session, sdir, target=target, force_refresh=False)
+        l3_ev_lines: list[str] = []
+        if (not l3_disabled) and l3_act_file.is_file():
+            l3_ev_lines, _ = search_action_events_local(
+                sdir, target, query="", event_type=ev_type, max_hits=min(limit, 10)
+            )
+        ev_hits = query_visual_events(session, target, event_type=ev_type, max_hits=limit)
+        if not ev_hits and not l3_ev_lines:
             return f"在 `{vk}` 中未找到类型为 `{event_type}` 的视觉事件或语音锚点。"
+        if l3_ev_lines and not ev_hits:
+            return (
+                f"# 视频事件检索：`{event_type}`（命中 {len(l3_ev_lines)} 处）\n\n"
+                f"## L3 动态动作与手物交互事件命中（{len(l3_ev_lines)} 处）\n" + "\n".join(l3_ev_lines)
+            )
+        if l3_ev_lines and ev_hits:
+            return (
+                f"# 视频事件检索：`{event_type}`（命中 {len(ev_hits) + len(l3_ev_lines)} 处）\n\n"
+                + "\n".join(ev_hits)
+                + f"\n\n## L3 动态动作与手物交互事件命中（{len(l3_ev_lines)} 处）\n"
+                + "\n".join(l3_ev_lines)
+            )
         return f"# 视频事件检索：`{event_type}`（命中 {len(ev_hits)} 处）\n\n" + "\n".join(ev_hits)
 
-    # 3. Direct Visual Semantic Search (`visual_query=...`) when neither keyword, audio_query, event_type, nor L3 visual search is active
-    vq = (visual_query or "").strip()
-    l3_t1_file = sdir / "l3" / "l3_tier1.json"
-    l3_explicit = l3_flag in ("on", "l3", "true", "1")
-    l3_disabled = l3_flag in ("off", "route_a", "a", "false", "0")
-    l3_can_handle_vq = (not l3_disabled) and search_visuals and (l3_explicit or l3_t1_file.is_file())
-    if vq and not (keyword or "").strip() and not (event_type or "").strip() and not aq and not l3_can_handle_vq:
+    # 3. Direct Visual Semantic Search (`visual_query=...`) when neither keyword, audio_query, event_type, nor L3 visual/action search is active
+    l3_can_handle_vq = (not l3_disabled) and search_visuals and (l3_explicit or l3_t1_file.is_file() or l3_act_file.is_file())
+    if vq and not (keyword or "").strip() and not ev_type and not aq and not l3_can_handle_vq:
         sem_hits, sem_note, _ = search_visual_semantic(
             session, visual_dir, vq, target, top_k=min(limit, 8), min_sim=0.068, allow_download=True
         )
@@ -1724,8 +1975,29 @@ def search_in_video(
         if ocr_hits:
             sections.append(f"## 画面文字命中（全关键帧 OCR，{len(ocr_hits)} 处）{ocr_note}\n" + "\n".join(ocr_hits))
 
+    # Layer B2: Local L3 Action & HOI Event Store search (`< 1 ms`, ranks Tier-2 verified tracks above Tier-1 hotspots).
+    # When `keyword` is empty and ONLY `visual_query` (`vq`) is provided (without `event_type` or `audio_query`),
+    # restrict Layer B2 lexical hits strictly to `tier2_verified` entity/HOI records so unverified Tier-1 hotspots
+    # never produce false lexical hits before SigLIP2 NaFlex runs!
+    if is_l3_ev and (not l3_disabled) and (not l3_act_file.is_file()):
+        _ensure_l3_tier1(vk, session, sdir, target=target, force_refresh=False)
+    l3_act_hits: list[str] = []
+    act_query = (keyword or vq or aq).strip()
+    vq_only_untyped = bool(vq) and not (keyword or "").strip() and not ev_type and not aq
+    if (not l3_disabled) and l3_act_file.is_file():
+        l3_act_hits, _ = search_action_events_local(
+            sdir,
+            target,
+            query=act_query,
+            event_type=ev_type,
+            max_hits=min(limit, 10),
+            require_verified=vq_only_untyped,
+        )
+        if l3_act_hits:
+            sections.append(f"## L3 动态动作与手物交互事件命中（{len(l3_act_hits)} 处）\n" + "\n".join(l3_act_hits))
+
     # Layer E (run before Route A Layer C when L3 is active so we avoid duplicate visual queries & surprise ONNX downloads):
-    # Gate strictly so plain keyword searches with existing text/OCR hits or search_visuals=False NEVER trigger a GPU storm!
+    # Gate strictly so plain keyword searches with existing text/OCR hits, Route-A event_types, or search_visuals=False NEVER trigger a GPU storm!
     want_l3_search = (not l3_disabled) and (
         bool(aq)
         or l3_explicit
@@ -1735,13 +2007,28 @@ def search_in_video(
             and search_visuals
             and (bool(vq) or (not text_hits and not ocr_hits))
         )
+        or (
+            l3_flag == "auto"
+            and l3_act_file.is_file()
+            and (is_l3_ev or (search_visuals and not text_hits and not ocr_hits))
+        )
     )
     l3_hits_count = 0
     l3_handled_visual = False
     if want_l3_search:
-        t1_data, l3_err = _ensure_l3_tier1(vk, session, sdir, target=target, force_refresh=False)
-        if t1_data:
-            l3_client = get_l3_client(get_data_dir())
+        allow_tier1_build = l3_explicit or bool(aq) or (is_l3_ev and not l3_act_file.is_file())
+        t1_data: dict[str, Any] | None = None
+        l3_err = ""
+        if allow_tier1_build:
+            t1_data, l3_err = _ensure_l3_tier1(vk, session, sdir, target=target, force_refresh=False)
+        elif l3_t1_file.is_file():
+            try:
+                t1_data = json.loads(l3_t1_file.read_text(encoding="utf-8"))
+            except Exception:
+                t1_data = None
+        l3_client = get_l3_client(get_data_dir())
+        if t1_data or (l3_act_file.is_file() and l3_client.is_available()):
+            t1_eff = t1_data or {}
             ocr_cands = search_ocr_records(session.get("ocr_index"), keyword, max_hits=10) if terms else []
             # Reuse Layer A's multi-term ranked cues (not chronological first-10)
             tr_cands = [
@@ -1763,11 +2050,15 @@ def search_in_video(
                     l3_vq = vq
                 elif (not aq) and (l3_explicit or (not text_hits and not ocr_hits)):
                     l3_vq = keyword.strip()
+            npz_p = (t1_eff.get("semantic_summary") or {}).get("npz_path")
             resp_s = l3_client.call(
                 "semantic_search",
                 {
-                    "semantic_npz_path": (t1_data.get("semantic_summary") or {}).get("npz_path"),
-                    "tier1_json_path": str(l3_t1_file),
+                    "semantic_npz_path": npz_p,
+                    "tier1_json_path": str(l3_t1_file) if l3_t1_file.is_file() else None,
+                    "action_events_json_path": str(l3_act_file) if l3_act_file.is_file() else "",
+                    "action_query": act_query,
+                    "event_type": ev_type,
                     "visual_query": l3_vq,
                     "audio_query": aq,
                     "ocr_candidates": ocr_cands,
@@ -1781,7 +2072,7 @@ def search_in_video(
                 v_hits_l3 = sres.get("visual_hits") or []
                 a_hits_l3 = sres.get("audio_hits") or []
                 fused_l3 = sres.get("fused_hits") or []
-                if l3_vq and (t1_data.get("semantic_summary") or {}).get("npz_path"):
+                if l3_vq and npz_p and Path(str(npz_p)).is_file():
                     l3_handled_visual = True
                 if a_hits_l3:
                     a_lines = [
@@ -1790,7 +2081,13 @@ def search_in_video(
                     ]
                     sections.append(f"## L3 非语音声学事件命中（CED-Mini，{len(a_lines)} 处）\n" + "\n".join(a_lines))
                     l3_hits_count += len(a_lines)
-                if fused_l3 and (l3_vq or aq or len(fused_l3[0].get("modalities") or {}) >= 2):
+                if l3_act_hits and fused_l3:
+                    fused_l3 = [
+                        fh
+                        for fh in fused_l3
+                        if set((fh.get("modalities") or {}).keys()) != {"l3_action"}
+                    ]
+                if fused_l3 and (l3_vq or aq or is_l3_ev or len(fused_l3[0].get("modalities") or {}) >= 2):
                     f_lines = []
                     for fh in fused_l3[: min(limit, 8)]:
                         t_anc = float(fh["anchor_t"])
@@ -1859,17 +2156,36 @@ def search_in_video(
         extra_tip = f" {ocr_note}" if ocr_note else ""
         return f"在 `{vk}` 全片逐字稿、画面 OCR 与本地视觉语义中均未找到包含 `{keyword or vq or aq}` 的内容。{extra_tip}"
 
-    total_found = len(text_hits) + len(ocr_hits) + len(sem_hits) + len(ev_hits) + l3_hits_count
-    q_parts = [p for p in (keyword.strip(), f"视觉:{vq}" if vq else "", f"声学:{aq}" if aq else "") if p]
+    total_found = len(text_hits) + len(ocr_hits) + len(sem_hits) + len(ev_hits) + len(l3_act_hits) + l3_hits_count
+    q_parts = [p for p in (keyword.strip(), f"视觉:{vq}" if vq else "", f"声学:{aq}" if aq else "", f"事件:{ev_type}" if ev_type else "") if p]
     query_label = " / ".join(q_parts)
     return f"# 视频内跨模态检索 `{query_label}`（共命中 {total_found} 处，优先多词全匹配）\n\n" + "\n\n".join(sections)
+
+
+def _split_legacy_colon_step(a_str: str, b_str: str) -> tuple[str, str]:
+    """Safely splits legacy `:step` suffixes (`"120-140:5"`, `"01:10-01:12:0.5"`) WITHOUT corrupting
+    1-hour boundary ranges like `"59:55-01:00:03"` where `a_str` is `MM:SS` and `b_str` is `HH:MM:SS`."""
+    if ":" not in b_str or b_str.count(":") <= a_str.count(":"):
+        return b_str, ""
+    b_cand, _, step_cand = b_str.rpartition(":")
+    try:
+        is_legacy_step = (
+            b_str.count(":") >= 3
+            or a_str.count(":") == 0
+            or parse_timestamp_str(b_cand) >= parse_timestamp_str(a_str)
+        )
+    except ValueError:
+        return b_str, ""
+    if is_legacy_step:
+        return b_cand, step_cand
+    return b_str, ""
 
 
 def _parse_clip_interval(spec: str) -> tuple[float, float] | None:
     """Parses a raw `[start, end]` interval for `zoom_mode="clip"` without discrete stepping or 36-frame caps.
 
-    Handles reversed endpoints (`"00:20-00:14"` -> `(14.0, 20.0)`), sub-second bounds (`"00:09.2-00:11.8"`),
-    burst syntax (`"00:02-00:12@0.1"` -> `(2.0, 12.0)`), comma pairs (`"00:10, 00:16"`), and single points.
+    Handles reversed endpoints (`"00:20-00:14"` -> `(14.0, 20.0)`), 1-hour crossings (`"59:55-01:00:03"` -> `(3595.0, 3603.0)`),
+    sub-second bounds (`"00:09.2-00:11.8"`), burst syntax (`"00:02-00:12@0.1"` -> `(2.0, 12.0)`), comma pairs, and single points.
     """
     pts: list[float] = []
     for raw_tok in (spec or "").split(","):
@@ -1880,8 +2196,8 @@ def _parse_clip_interval(spec: str) -> tuple[float, float] | None:
             range_str = tok.rpartition("@")[0] if "@" in tok else tok
             if range_str.count("-") == 1:
                 a_str, b_str = range_str.split("-", 1)
-                if "@" not in tok and ":" in b_str and b_str.count(":") > a_str.count(":"):
-                    b_str = b_str.rpartition(":")[0]
+                if "@" not in tok:
+                    b_str, _ = _split_legacy_colon_step(a_str, b_str)
                 try:
                     pts.append(max(0.0, float(parse_timestamp_str(a_str))))
                     pts.append(max(0.0, float(parse_timestamp_str(b_str))))
@@ -1898,7 +2214,7 @@ def _parse_clip_interval(spec: str) -> tuple[float, float] | None:
 
 
 def _parse_timestamp_spec(spec: str) -> list[float]:
-    """Parses timestamps ('01:20, 95.5') and dense motion burst ranges ('08:47-08:50@0.25', '120-140:5').
+    """Parses timestamps ('01:20, 95.5') and dense motion burst ranges ('08:47-08:50@0.25', '120-140:5', '59:55-01:00:03').
 
     Supports sub-second steps down to 0.1s and up to 36 frames per burst for continuous motion inspection.
     """
@@ -1915,11 +2231,8 @@ def _parse_timestamp_spec(spec: str) -> list[float]:
                 range_str, _, step_str = tok.rpartition("@")
             if range_str.count("-") == 1:
                 a_str, b_str = range_str.split("-", 1)
-                # Backward compat: '120-140:5' or '01:10-01:12:0.5' when '@' is omitted
-                if not step_str and ":" in b_str:
-                    # If start has fewer colons than end (e.g. '120' vs '140:5', or '01:10' vs '01:12:0.5'), last colon is step
-                    if b_str.count(":") > a_str.count(":"):
-                        b_str, _, step_str = b_str.rpartition(":")
+                if not step_str:
+                    b_str, step_str = _split_legacy_colon_step(a_str, b_str)
                 try:
                     st = parse_timestamp_str(a_str)
                     et = parse_timestamp_str(b_str)
@@ -1995,11 +2308,9 @@ def verify_video_code(
     if vk:
         session = _load_cached_session(vk)
         if session:
-            t_info = session.get("target") or {}
-            if t_info.get("canonical_url"):
-                target = resolve_video_target(t_info["canonical_url"], part=int(t_info.get("part") or 1))
-                if ts_sec is not None:
-                    deep_link = build_timestamp_url(target, ts_sec)
+            target = _target_from_session(session)
+            if ts_sec is not None and target.canonical_url:
+                deep_link = build_timestamp_url(target, ts_sec)
 
             kfs: list[dict[str, Any]] = session.get("keyframes") or []
             nearest_kf: dict[str, Any] | None = None

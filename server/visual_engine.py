@@ -155,6 +155,9 @@ def resolve_direct_video_stream_urls(
     Used by `extract_precision_frames` and `extract_video_clip` for PyAV HTTP-Range seeking so zooming
     3 seconds of a 2-hour video transfers ~1-3 MB instead of downloading a multi-GB full 1080p file.
     """
+    if target.platform == "local":
+        return [], {}, "local_file_direct"
+
     browser_norm = cookies_from_browser.strip().lower()
     cookie_sig = _cookie_file_sig(cookie_file)
     min_h = max(0, int(min_height))
@@ -281,6 +284,12 @@ def ensure_video_stream(
 
     Returns (video_path_or_none, error_message_if_failed).
     """
+    if target.platform == "local":
+        local_p = Path(target.canonical_url)
+        if local_p.is_file():
+            return local_p.resolve(), ""
+        return None, f"Local video file not found: {target.canonical_url}"
+
     media_cache_dir.mkdir(parents=True, exist_ok=True)
     cached = _find_cached_video_stream(media_cache_dir, max_height=max_height)
     if cached is not None:
@@ -2380,8 +2389,20 @@ def extract_precision_frames(
     source_tier = ""
     err = ""
 
+    # Tier 0 (Local file): Decode directly from local media path with zero copying or network
+    if target.platform == "local":
+        local_src = Path(target.canonical_url)
+        if local_src.is_file():
+            decoded = _decode_frames_at_timestamps(local_src.resolve(), clamped)
+            if decoded:
+                source_tier = "local_file"
+            else:
+                return [], f"Failed to decode requested timestamps from local file: {local_src}"
+        else:
+            return [], f"Local video file not found: {target.canonical_url}"
+
     # Tier 1: Already cached local 1080p stream
-    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080)
+    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080) if not decoded else None
     if local_1080 is not None:
         decoded = _decode_frames_at_timestamps(local_1080, clamped)
         if decoded:
@@ -2718,8 +2739,20 @@ def extract_video_clip(
     source_tier = ""
     err = ""
 
+    # Tier 0 (Local file): Cut directly from local media file with zero copying or network
+    if target.platform == "local":
+        local_src = Path(target.canonical_url)
+        if local_src.is_file():
+            meta, err = _cut_clip_pyav(local_src.resolve(), out_path, st, en, crop_box=crop_box)
+            if meta:
+                source_tier = "local_file"
+            else:
+                return None, err or f"Failed to export MP4 clip from local file: {local_src}"
+        else:
+            return None, f"Local video file not found: {target.canonical_url}"
+
     # Tier 1: Local cached 1080p
-    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080)
+    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080) if meta is None else None
     if local_1080 is not None:
         meta, err = _cut_clip_pyav(local_1080, out_path, st, en, crop_box=crop_box)
         if meta:

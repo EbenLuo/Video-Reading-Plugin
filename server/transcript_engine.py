@@ -170,9 +170,28 @@ def deduplicate_and_compact_cues(
     return compacted
 
 
+def _read_subtitle_text_auto_encoding(path: Path) -> str:
+    """Decodes subtitle files across UTF-16 (LE/BE BOM), UTF-8/UTF-8-BOM, and Windows GB18030/GBK cleanly."""
+    raw_bytes = path.read_bytes()
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw_bytes.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw_bytes.decode("gb18030")
+    except UnicodeDecodeError:
+        pass
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def parse_subtitle_file(path: Path) -> list[dict[str, Any]]:
     """Parses json3, Bilibili json, vtt, or srt subtitle files into [{start, end, text}]."""
-    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    raw_text = _read_subtitle_text_auto_encoding(path)
     suffix = path.suffix.lower()
 
     # JSON3 (YouTube) or Bilibili subtitle JSON
@@ -608,6 +627,132 @@ def choose_adaptive_whisper_model(
     return "base"
 
 
+def _try_local_subtitles(
+    video_path: Path,
+    lang_prefs: list[str],
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Extracts subtitles for a local video file: checks sibling `.srt`/`.vtt` first, then PyAV embedded text subtitles."""
+    parent = video_path.parent
+    stem = video_path.stem
+    stem_low = stem.lower()
+
+    candidates: list[tuple[int, int, str, Path]] = []
+    if parent.is_dir():
+        try:
+            entries = list(parent.iterdir())
+        except OSError:
+            entries = []
+        for cand in entries:
+            if not cand.is_file():
+                continue
+            ext = cand.suffix.lower()
+            if ext not in (".srt", ".vtt"):
+                continue
+            name_no_ext = cand.name[: -len(ext)]
+            lang_tag = ""
+            if name_no_ext.lower() == stem_low:
+                lang_rank = len(lang_prefs)  # Right after explicit preferred-language sibling tracks
+                lang_tag = "default"
+            elif (
+                len(name_no_ext) > len(stem) + 1
+                and name_no_ext[: len(stem)].lower() == stem_low
+                and name_no_ext[len(stem)] == "."
+            ):
+                lang_tag = name_no_ext[len(stem) + 1 :].strip()
+                lang_low = lang_tag.lower()
+                lang_rank = len(lang_prefs) + 1
+                for idx, pref in enumerate(lang_prefs):
+                    p_low = pref.lower()
+                    if lang_low == p_low or lang_low.startswith(p_low + "-") or p_low.startswith(lang_low + "-"):
+                        lang_rank = idx
+                        break
+            else:
+                continue
+            ext_rank = 0 if ext == ".vtt" else 1
+            candidates.append((lang_rank, ext_rank, lang_tag, cand))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[3].name.lower()))
+    for _, _, lang_tag, sub_path in candidates:
+        try:
+            cues = parse_subtitle_file(sub_path)
+            if cues:
+                det_lang = lang_tag
+                if det_lang in ("", "default", "und"):
+                    sample_txt = " ".join(c["text"] for c in cues[:15])
+                    det_lang = "zh" if re.search(r"[\u4e00-\u9fff]", sample_txt) else "en"
+                return cues, "local_subtitle_file", det_lang
+        except Exception as exc:
+            logger.debug("Failed to parse sibling subtitle %s: %s", sub_path, exc)
+
+    # Tier 1b: Embedded text subtitle stream inside MKV/MP4/MOV container via PyAV
+    try:
+        import av
+
+        with av.open(str(video_path), mode="r") as container:
+            sub_streams = list(container.streams.subtitles)
+            if sub_streams:
+                chosen_s = sub_streams[0]
+                best_rank = 999
+                for s in sub_streams:
+                    s_lang = str((s.metadata or {}).get("language") or "").lower()
+                    for idx, pref in enumerate(lang_prefs):
+                        if s_lang and (s_lang == pref.lower() or pref.lower().startswith(s_lang)):
+                            if idx < best_rank:
+                                best_rank = idx
+                                chosen_s = s
+                            break
+                tb = float(chosen_s.time_base) if chosen_s.time_base else 0.001
+                raw_cues: list[dict[str, Any]] = []
+                ass_dialogue_re = re.compile(r"^(?:[^,]*,){8}(.*)$")
+                ass_override_re = re.compile(r"\{\\[^}]*\}")
+                for pkt in container.demux(chosen_s):
+                    if pkt.pts is None:
+                        continue
+                    st = max(0.0, float(pkt.pts) * tb)
+                    dur = max(0.5, float(pkt.duration) * tb) if pkt.duration else 2.0
+                    txt_parts: list[str] = []
+                    decoded_ok = False
+                    try:
+                        for sub_set in pkt.decode():
+                            rects = getattr(sub_set, "rects", None) or sub_set
+                            for rect in rects:
+                                r_txt = getattr(rect, "text", None) or getattr(rect, "ass", None)
+                                if r_txt:
+                                    s_val = r_txt.decode("utf-8", errors="replace") if isinstance(r_txt, bytes) else str(r_txt)
+                                    m_ass = ass_dialogue_re.match(s_val.strip())
+                                    if m_ass:
+                                        s_val = m_ass.group(1)
+                                    s_val = ass_override_re.sub("", s_val).replace("\\N", " ").replace("\\n", " ")
+                                    txt_parts.append(s_val)
+                                    decoded_ok = True
+                    except Exception:
+                        decoded_ok = False
+                    if not decoded_ok:
+                        raw_bytes = bytes(pkt)
+                        if raw_bytes:
+                            s_val = raw_bytes.decode("utf-8", errors="ignore").strip()
+                            # mov_text prefixes a 2-byte big-endian length; strip non-printable control chars
+                            s_val = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", s_val)
+                            m_ass = ass_dialogue_re.match(s_val.strip())
+                            if m_ass:
+                                s_val = m_ass.group(1)
+                            s_val = ass_override_re.sub("", s_val).replace("\\N", " ").replace("\\n", " ")
+                            if s_val.strip():
+                                txt_parts.append(s_val)
+                    joined = _clean_caption_text(" ".join(txt_parts))
+                    if joined:
+                        raw_cues.append({"start": st, "end": st + dur, "text": joined})
+                if raw_cues:
+                    compacted = deduplicate_and_compact_cues(raw_cues)
+                    if compacted:
+                        s_lang = str((chosen_s.metadata or {}).get("language") or "auto")
+                        return compacted, "local_embedded_subtitle", s_lang
+    except Exception as exc:
+        logger.debug("Embedded PyAV subtitle probe skipped for %s: %s", video_path, exc)
+
+    return [], "", ""
+
+
 def ensure_audio_file(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -616,6 +761,21 @@ def ensure_audio_file(
     cookie_file: str = "",
 ) -> Path | None:
     """Ensures a lightweight audio track (`audio.*`) is cached locally for ASR and L3 Pillar 4 audio events."""
+    if target.platform == "local":
+        local_p = Path(target.canonical_url)
+        if not local_p.is_file():
+            return None
+        try:
+            import av
+
+            with av.open(str(local_p), mode="r") as container:
+                if container.streams.audio:
+                    return local_p.resolve()
+                return None
+        except Exception as exc:
+            logger.debug("Local media audio stream check failed for %s: %s", local_p, exc)
+            return None
+
     media_cache_dir.mkdir(parents=True, exist_ok=True)
     existing_audio = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part") and p.stat().st_size > 0]
     if existing_audio:
@@ -693,6 +853,8 @@ def _transcribe_with_local_whisper(
         assert audio_path is not None
         try:
             audio_input = _decode_audio_to_16k_mono(audio_path)
+            if hasattr(audio_input, "size") and int(audio_input.size) == 0:
+                return [], "", ""
         except Exception as dec_exc:
             logger.warning("Custom PyAV decode fallback to file path (%s)", dec_exc)
             audio_input = str(audio_path)
@@ -787,19 +949,25 @@ def extract_full_transcript(
     source = ""
     lang = ""
 
-    # Tier 1: YouTube Transcript API
-    if target.platform == "youtube":
-        cues, source, lang = _try_youtube_transcript_api(target.video_id, lang_prefs)
+    # Tier 0: Local video file -> sibling `.srt`/`.vtt` first, then embedded PyAV text subtitle stream
+    if target.platform == "local":
+        local_p = Path(target.canonical_url)
+        if local_p.is_file():
+            cues, source, lang = _try_local_subtitles(local_p.resolve(), lang_prefs)
+    else:
+        # Tier 1: YouTube Transcript API
+        if target.platform == "youtube":
+            cues, source, lang = _try_youtube_transcript_api(target.video_id, lang_prefs)
 
-    # Tier 2: Bilibili CC / AI JSON API
-    if not cues and target.platform == "bilibili":
-        cues, source, lang = _try_bilibili_subtitles(metadata, lang_prefs)
+        # Tier 2: Bilibili CC / AI JSON API
+        if not cues and target.platform == "bilibili":
+            cues, source, lang = _try_bilibili_subtitles(metadata, lang_prefs)
 
-    # Tier 3: yt-dlp subtitle tracks
-    if not cues:
-        cues, source, lang = _try_ytdlp_subtitles(
-            target, lang_prefs, cookies_from_browser=cookies_from_browser, cookie_file=cookie_file
-        )
+        # Tier 3: yt-dlp subtitle tracks
+        if not cues:
+            cues, source, lang = _try_ytdlp_subtitles(
+                target, lang_prefs, cookies_from_browser=cookies_from_browser, cookie_file=cookie_file
+            )
 
     # Tier 4: Offline Whisper ASR fallback for videos with NO subtitles
     if not cues and enable_asr_fallback:

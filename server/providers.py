@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -490,12 +491,176 @@ def download_bilibili_public_stream(
     return None
 
 
+def _discover_local_sibling_subtitles(video_path: Path) -> list[dict[str, Any]]:
+    """Discovers sibling `.srt` / `.vtt` files next to `video_path` without glob bracket pitfalls."""
+    parent = video_path.parent
+    if not parent.is_dir():
+        return []
+    stem = video_path.stem
+    stem_low = stem.lower()
+    found: list[dict[str, Any]] = []
+    try:
+        entries = sorted(parent.iterdir(), key=lambda c: c.name.lower())
+    except OSError:
+        return []
+    for cand in entries:
+        if not cand.is_file():
+            continue
+        ext = cand.suffix.lower()
+        if ext not in (".srt", ".vtt"):
+            continue
+        name_no_ext = cand.name[: -len(ext)]
+        if name_no_ext.lower() == stem_low:
+            found.append(
+                {
+                    "lang": "default",
+                    "source": "local_subtitle",
+                    "path": str(cand.resolve()),
+                }
+            )
+        elif len(name_no_ext) > len(stem) + 1 and name_no_ext[: len(stem)].lower() == stem_low and name_no_ext[len(stem)] == ".":
+            lang_tag = name_no_ext[len(stem) + 1 :].strip() or "und"
+            found.append(
+                {
+                    "lang": lang_tag,
+                    "source": "local_subtitle",
+                    "path": str(cand.resolve()),
+                }
+            )
+    return found
+
+
+def fetch_local_video_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
+    """Probes a local video file via PyAV (with OpenCV fallback) with zero network calls."""
+    p = Path(target.canonical_url).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Local video file does not exist: {p}")
+
+    dur = 0.0
+    width = 0
+    height = 0
+    has_audio = False
+    container_desc = ""
+    chapters: list[dict[str, Any]] = []
+    embedded_subs: list[dict[str, Any]] = []
+
+    try:
+        import av
+
+        with av.open(str(p), mode="r") as container:
+            if container.duration is not None and container.duration > 0:
+                dur = float(container.duration) / float(av.time_base)
+            if container.streams.video:
+                vs = container.streams.video[0]
+                width = int(vs.width or 0)
+                height = int(vs.height or 0)
+                if dur <= 0.0 and vs.duration is not None and vs.time_base:
+                    dur = float(vs.duration * vs.time_base)
+            has_audio = bool(container.streams.audio)
+            if dur <= 0.0 and container.streams.audio:
+                aus = container.streams.audio[0]
+                if aus.duration is not None and aus.time_base:
+                    dur = float(aus.duration * aus.time_base)
+
+            c_meta = container.metadata or {}
+            container_desc = str(c_meta.get("description") or c_meta.get("comment") or "").strip()
+
+            raw_chaps = getattr(container, "chapters", None) or []
+            for idx, ch in enumerate(raw_chaps, start=1):
+                try:
+                    tb = float(ch.time_base) if getattr(ch, "time_base", None) else 1.0
+                    st = max(0.0, float(ch.start) * tb)
+                    et = max(st, float(ch.end) * tb)
+                    if et <= st:
+                        continue
+                    ch_meta = getattr(ch, "metadata", None) or {}
+                    ch_title = str(ch_meta.get("title") or f"Chapter {idx}").strip()
+                    chapters.append(
+                        {
+                            "index": idx,
+                            "title": ch_title,
+                            "start_time": round(st, 2),
+                            "end_time": round(et, 2),
+                            "start_label": format_timestamp(st),
+                            "end_label": format_timestamp(et),
+                        }
+                    )
+                except Exception:
+                    continue
+
+            for s_idx, sub_s in enumerate(container.streams.subtitles, start=1):
+                s_meta = sub_s.metadata or {}
+                s_lang = str(s_meta.get("language") or f"track_{s_idx}")
+                embedded_subs.append({"lang": s_lang, "source": "embedded_subtitle"})
+    except Exception as exc:
+        logger.debug("PyAV local metadata probe fallback to OpenCV for %s: %s", p, exc)
+
+    if dur <= 0.0 or width <= 0 or height <= 0:
+        try:
+            import cv2
+
+            cap = cv2.VideoCapture(str(p))
+            try:
+                if cap.isOpened():
+                    width = width or int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                    height = height or int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    cnt = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+                    if dur <= 0.0 and fps > 0.0 and cnt > 0.0:
+                        dur = cnt / fps
+            finally:
+                cap.release()
+        except Exception as cv_exc:
+            logger.debug("OpenCV local metadata fallback failed for %s: %s", p, cv_exc)
+
+    dur = max(0.0, round(dur, 3))
+    if not chapters and container_desc:
+        chapters = extract_chapters_from_description(container_desc, dur)
+
+    sibling_subs = _discover_local_sibling_subtitles(p)
+    available_subs = [{"lang": s["lang"], "source": s["source"]} for s in sibling_subs] + embedded_subs
+    st_info = p.stat()
+    size_mb = round(st_info.st_size / (1024.0 * 1024.0), 2)
+    res_tag = f"{width}x{height}, " if (width > 0 and height > 0) else ""
+    desc = container_desc or f"Local video file: {p.name} ({res_tag}{size_mb} MB)"
+
+    return {
+        "platform": "local",
+        "video_key": target.video_key,
+        "video_id": target.video_id,
+        "part": 1,
+        "total_parts": 1,
+        "pages": [],
+        "title": p.stem,
+        "canonical_url": str(p),
+        "author": "local_file",
+        "upload_date": "",
+        "duration_sec": dur,
+        "duration": format_timestamp(dur),
+        "width": width,
+        "height": height,
+        "has_audio": has_audio,
+        "source_stat": {
+            "size": int(st_info.st_size),
+            "mtime_ns": int(st_info.st_mtime_ns),
+        },
+        "description": desc,
+        "stats": {},
+        "chapters": chapters,
+        "available_subtitles": available_subs,
+        "_local_subtitles": sibling_subs,
+    }
+
+
 def fetch_video_metadata(
     target: ResolvedVideoTarget,
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> dict[str, Any]:
     """Fetches comprehensive metadata, multi-part info, chapters, and subtitle tracks."""
+    if target.platform == "local":
+        return fetch_local_video_metadata(target)
+
     if target.platform == "bilibili":
         try:
             bili_meta = fetch_bilibili_api_metadata(target)

@@ -775,6 +775,8 @@ def annotate_hand_object_interactions(
                 ]
 
         matched_any = bool(hand_hits)
+        h_det_score = float(hdet.get("conf") or hdet.get("score") or 0.75)
+        h_det_score = min(1.0, max(0.05, h_det_score if math.isfinite(h_det_score) else 0.75))
         for _, cand, _, _, _ in hand_hits:
             cand["hand_touched"] = True
             cand["hand_contact_frame_idx"] = h_fi
@@ -782,6 +784,7 @@ def annotate_hand_object_interactions(
             h_fset = set(cand.get("hand_contact_frames") or [])
             h_fset.add(int(h_fi))
             cand["hand_contact_frames"] = sorted(h_fset)
+            cand["hoi_score"] = max(float(cand.get("hoi_score") or 0.0), h_det_score)
             if "mediapipe" in h_src:
                 cand["hand_contact_has_mp"] = True
             src = str(cand.get("discovery_source") or "yoloe_pf")
@@ -1959,6 +1962,9 @@ def _deduplicate_shot_propagated_tracks(
                     merged_hf = set(sd_a.get("hand_contact_frames") or []) | set(sd_b.get("hand_contact_frames") or [])
                     if merged_hf:
                         sd_a["hand_contact_frames"] = sorted(merged_hf)
+                    if sd_b.get("hoi_score") is not None or sd_b.get("hand_score") is not None:
+                        b_hs = float(sd_b.get("hoi_score") or sd_b.get("hand_score") or 0.0)
+                        sd_a["hoi_score"] = max(float(sd_a.get("hoi_score") or 0.0), b_hs)
                     if sd_b.get("hand_contact_has_mp"):
                         sd_a["hand_contact_has_mp"] = True
                 if "motion" in str(sd_b.get("discovery_source", "")) and "motion" not in str(sd_a.get("discovery_source", "")):
@@ -2528,6 +2534,8 @@ def track_entities_auto_reid(
                         sd_x.pop("hand_contact_frame_idx", None)
                         sd_x.pop("hand_contact_frames", None)
                         sd_x.pop("hand_contact_has_mp", None)
+                        sd_x.pop("hoi_score", None)
+                        sd_x.pop("hand_score", None)
                         sd_x["discovery_source"] = str(sd_x.get("discovery_source") or "").replace("+hand_interaction", "")
 
                     ent_by_loid: dict[int, dict[str, Any]] = {}
@@ -2761,13 +2769,17 @@ def track_entities_auto_reid(
                                     touched_mp_by_oid[l_oid] = True
                                 touch_events_by_oid.setdefault(l_oid, []).append((h_fi, hd))
                                 sd_p = seed_map.get(l_oid)
-                                if sd_p is not None and (not sd_p.get("hand_touched")) and (not pw_pending):
-                                    sd_p["hand_touched"] = True
-                                    sd_p["hand_contact_frame_idx"] = h_fi
-                                    sd_p["hand_contact_source"] = h_src_cur
-                                    src_p = str(sd_p.get("discovery_source") or "yoloe_pf")
-                                    if "hand" not in src_p:
-                                        sd_p["discovery_source"] = f"{src_p}+hand_interaction"
+                                if sd_p is not None and (not pw_pending):
+                                    hd_sc = float(hd.get("conf") or hd.get("score") or 0.75)
+                                    hd_sc = min(1.0, max(0.05, hd_sc if math.isfinite(hd_sc) else 0.75))
+                                    sd_p["hoi_score"] = max(float(sd_p.get("hoi_score") or 0.0), hd_sc)
+                                    if not sd_p.get("hand_touched"):
+                                        sd_p["hand_touched"] = True
+                                        sd_p["hand_contact_frame_idx"] = h_fi
+                                        sd_p["hand_contact_source"] = h_src_cur
+                                        src_p = str(sd_p.get("discovery_source") or "yoloe_pf")
+                                        if "hand" not in src_p:
+                                            sd_p["discovery_source"] = f"{src_p}+hand_interaction"
 
                         # Clear Pre-SAM2 `hand_touched` if an auto track explicitly lost per-hand competition with 0 surviving touches!
                         for l_oid in competition_suppressed_oids:
@@ -2966,6 +2978,40 @@ def track_entities_auto_reid(
                 return round(max(in_window), 3)
         return round(max(before_t, t_bound), 3)
 
+    def _extract_seed_hoi_stats(seed_d: dict[str, Any], ent_d: dict[str, Any], ht: bool) -> tuple[int, float]:
+        if not ht:
+            return 0, 0.0
+        raw_hcf = seed_d.get("hand_contact_frames")
+        if isinstance(raw_hcf, (list, tuple, set)):
+            hf_cnt = len(raw_hcf)
+        elif raw_hcf is not None:
+            try:
+                hf_cnt = int(float(raw_hcf))
+            except (TypeError, ValueError):
+                hf_cnt = 0
+        else:
+            try:
+                hf_cnt = int(float(seed_d.get("hoi_frames") or 0))
+            except (TypeError, ValueError):
+                hf_cnt = 0
+        hf_cnt = max(1, hf_cnt)
+
+        raw_pk = (
+            seed_d.get("hoi_peak_score")
+            or seed_d.get("hoi_score")
+            or seed_d.get("hand_score")
+            or ent_d.get("seed_conf")
+            or seed_d.get("conf")
+            or 0.75
+        )
+        try:
+            pk_sc = float(raw_pk)
+            if not math.isfinite(pk_sc) or pk_sc <= 0.0:
+                pk_sc = 0.75
+        except (TypeError, ValueError):
+            pk_sc = 0.75
+        return hf_cnt, min(1.0, max(0.05, pk_sc))
+
     if n_shots <= 1:
         sh = shot_ranges[0]
         sid = int(sh["shot_id"])
@@ -2983,6 +3029,7 @@ def track_entities_auto_reid(
                 if local_oid in f_dict:
                     global_masks_by_frame[int(sh["start_idx"]) + int(fi_local)][gid] = f_dict[local_oid]
             ht_s = bool(seed_d.get("hand_touched", False))
+            seg_hf_cnt, seg_hoi_pk = _extract_seed_hoi_stats(seed_d, ent_d, ht_s)
             global_meta[gid] = {
                 "label": str(ent_d.get("label") or seed_d.get("label") or f"obj_{gid}"),
                 "conf": float(ent_d.get("seed_conf", seed_d.get("conf", 1.0))),
@@ -2996,7 +3043,8 @@ def track_entities_auto_reid(
                     if (ht_s and seed_d.get("hand_contact_frame_idx") is not None)
                     else None
                 ),
-                "_hand_contact_frame_count": len(seed_d.get("hand_contact_frames") or []) if ht_s else 0,
+                "_hand_contact_frame_count": seg_hf_cnt,
+                "_hoi_peak_score": seg_hoi_pk,
                 "_hand_contact_has_mp": bool(seed_d.get("hand_contact_has_mp")) if ht_s else False,
                 "shot_ids_present": [sid],
                 "occlusion_events": list(ent_d.get("occlusion_events") or []),
@@ -3141,6 +3189,7 @@ def track_entities_auto_reid(
                 spans = ent_d.get("visible_spans") or []
                 first_t_cur = float(spans[0][0]) if spans else float(timestamps[s0])
                 last_t_cur = float(spans[-1][1]) if spans else float(timestamps[int(sh["end_idx"])])
+                seg_hf_cnt, seg_hoi_pk = _extract_seed_hoi_stats(seed_d, ent_d, bool(app_cur.hand_touched))
 
                 if ti in matched_map:
                     gid, s_val, sem_c, col_s = matched_map[ti]
@@ -3148,10 +3197,15 @@ def track_entities_auto_reid(
                     prev_t = gallery_last_t[gid]
                     gm = global_meta[gid]
                     gm["shot_ids_present"].append(sid)
-                    if app_cur.hand_touched and not gm["hand_touched"]:
-                        gm["hand_touched"] = True
-                        if "hand" not in str(gm["discovery_source"]):
-                            gm["discovery_source"] = f"{gm['discovery_source']}+hand_interaction"
+                    if app_cur.hand_touched:
+                        gm["_hand_contact_frame_count"] = int(gm.get("_hand_contact_frame_count") or 0) + seg_hf_cnt
+                        gm["_hoi_peak_score"] = max(float(gm.get("_hoi_peak_score") or 0.0), seg_hoi_pk)
+                        if seed_d.get("hand_contact_has_mp"):
+                            gm["_hand_contact_has_mp"] = True
+                        if not gm["hand_touched"]:
+                            gm["hand_touched"] = True
+                            if "hand" not in str(gm["discovery_source"]):
+                                gm["discovery_source"] = f"{gm['discovery_source']}+hand_interaction"
                     if gm["label"].lower() in GENERIC_ENTITY_LABELS and app_cur.label.lower() not in GENERIC_ENTITY_LABELS:
                         gm["label"] = app_cur.label
                         gm["conf"] = max(gm["conf"], app_cur.conf)
@@ -3220,6 +3274,9 @@ def track_entities_auto_reid(
                             if (app_cur.hand_touched and seed_d.get("hand_contact_frame_idx") is not None)
                             else None
                         ),
+                        "_hand_contact_frame_count": seg_hf_cnt,
+                        "_hoi_peak_score": seg_hoi_pk,
+                        "_hand_contact_has_mp": bool(seed_d.get("hand_contact_has_mp")) if app_cur.hand_touched else False,
                         "shot_ids_present": [sid],
                         "occlusion_events": list(ent_d.get("occlusion_events") or []),
                         "cross_cut_reid_events": [],
@@ -3363,10 +3420,13 @@ def track_entities_auto_reid(
             "mean_area_pct": round(mean_area, 2),
             "trajectory_samples": traj_samples,
         }
-        if gm["hand_touched"] and gm.get("hand_contact_source"):
-            ent_rec["hand_contact_source"] = str(gm["hand_contact_source"])
-        if gm["hand_touched"] and gm.get("hand_contact_frame_idx") is not None:
-            ent_rec["hand_contact_frame_idx"] = int(gm["hand_contact_frame_idx"])
+        if gm["hand_touched"]:
+            ent_rec["hoi_frames"] = max(1, int(gm.get("_hand_contact_frame_count") or 1))
+            ent_rec["hoi_peak_score"] = round(float(gm.get("_hoi_peak_score") or 0.75), 3)
+            if gm.get("hand_contact_source"):
+                ent_rec["hand_contact_source"] = str(gm["hand_contact_source"])
+            if gm.get("hand_contact_frame_idx") is not None:
+                ent_rec["hand_contact_frame_idx"] = int(gm["hand_contact_frame_idx"])
         entities_out.append(ent_rec)
 
     # Step 4b: Re-rank single-shot auto/hybrid entities after Post-SAM2 HOI upgrades & kinematic clearing

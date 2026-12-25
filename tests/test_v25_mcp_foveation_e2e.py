@@ -1,0 +1,835 @@
+"""End-to-end & Red-Team Regression Suite for v2.5 Active Foveation, L3 Action/HOI Store & Local Video Support.
+
+Covers:
+1. First-class `platform="local"` video support (`resolve_video_target` for Windows paths, `#` filenames,
+   and `file:///...` URIs, `build_timestamp_url` `#t=` deep links, offline PyAV/OpenCV `fetch_video_metadata`
+   with `source_stat` cache invalidation, UTF-8/GBK/UTF-16 sibling `.srt` loading including bracketed filenames,
+   zero-copy `ensure_video_stream` / zoom / clip export, silent video handling, and full offline MCP E2E).
+2. Proactive L3 Dynamic Foveation Hints in `attention.py` & `world_model.py` (`zoom_mode="l3_track"`,
+   dynamic/3D goal boost, family diversity, and bit-for-bit preservation of Route-A hints when `l3_hotspots=None`).
+3. Host-side `l3_action_store.py` (`seed_action_events_from_tier1` preserving `hotspot_id`, `upsert_tier2_verified_event`
+   with `[hand]` HOI, non-inflated `hoi_frames`, BGM exclusion, `actual_start_sec` fallback, Tier-2 preservation
+   across re-seed, IoU>=0.50 Tier-2 vs Tier-1 dedup, 27-group CN<->EN bilingual search, and strict ASCII word boundaries).
+4. Full MCP Foveation closed loop & Red-Team Audit regressions (P0-1 `save_study_note` `file://` linting,
+   P0-2 1-hour boundary `59:55-01:00:03` parsing & symmetric `HH:MM:SS` spans, P1-1 `l3_bundle` no bogus upsert,
+   P1-3 `l3_mode="off"` & `goal` state consistency, P1-4 `want_l3_search` GPU-storm guard & single-modality RRF dedup,
+   P1-5 `#` filenames + unmounted `_target_from_session` + GBK/UTF-16 SRT, P2-2 `source_stat` invalidation,
+   and P2-3 legacy `l3_tier1.json` upgrade + `zoom_mode` in segment `本段重点审看`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import cv2
+import httpx
+import numpy as np
+import yt_dlp
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SERVER_DIR = ROOT_DIR / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from attention import build_attention_hints, format_attention_hints_markdown  # noqa: E402
+from knowledge_store import lint_study_note, lint_study_note_advisories, lint_study_note_evidence  # noqa: E402
+from l3_action_store import (  # noqa: E402
+    _format_zoom_span,
+    action_events_path,
+    is_l3_event_type,
+    load_action_events,
+    search_action_events_local,
+    seed_action_events_from_tier1,
+    upsert_tier2_verified_event,
+)
+from providers import fetch_video_metadata  # noqa: E402
+from transcript_engine import ensure_audio_file, extract_full_transcript, parse_subtitle_file  # noqa: E402
+from utils import build_timestamp_url, resolve_video_target  # noqa: E402
+import video_reader_mcp  # noqa: E402
+
+
+def _synthesize_local_mp4(path: Path, *, duration_sec: float = 12.0, fps: float = 5.0, label_tag: str = "v1") -> None:
+    """Writes a deterministic 3-scene 640x360 MP4 for offline visual/keyframe/zoom/clip tests."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w, h = 640, 360
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    total_frames = int(round(duration_sec * fps))
+    try:
+        for fi in range(total_frames):
+            t = fi / fps
+            if t < 4.0:
+                img = np.full((h, w, 3), (242, 245, 250), dtype=np.uint8)
+                cv2.rectangle(img, (35, 40), (605, 130), (35, 70, 140), -1)
+                cv2.putText(img, f"Scene 1 ({label_tag}): Blender Viewport", (45, 95), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+                cv2.putText(img, "Modifier: Subdivision level = 2", (52, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (25, 30, 40), 2)
+            elif t < 8.5:
+                img = np.full((h, w, 3), (28, 34, 46), dtype=np.uint8)
+                dx = int((t - 4.0) * 55)
+                cv2.rectangle(img, (60 + dx, 90), (200 + dx, 230), (40, 185, 245), -1)
+                cv2.circle(img, (420 - dx // 2, 175), 48, (80, 220, 120), -1)
+                cv2.putText(img, "3D Orbit & Hand Grab Action", (48, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (240, 245, 250), 2)
+            else:
+                img = np.full((h, w, 3), (245, 248, 242), dtype=np.uint8)
+                cv2.rectangle(img, (35, 45), (605, 300), (255, 255, 255), -1)
+                cv2.rectangle(img, (35, 45), (605, 300), (40, 130, 90), 3)
+                cv2.putText(img, "Scene 3: Geometry Nodes Output", (55, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20, 80, 50), 2)
+                cv2.putText(img, "attr_radius = 0.375", (55, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 20, 20), 2)
+            writer.write(img)
+    finally:
+        writer.release()
+
+
+def test_local_video_resolution_and_zero_network_e2e() -> None:
+    """Verifies local `.mp4` + `.srt` support across overview, prepare, read_segment (zoom/clip), and search with ZERO network."""
+    assert "torch" not in sys.modules, "Host-side modules must never import torch in Python 3.13!"
+
+    assert resolve_video_target("dQw4w9WgXcQ").platform == "youtube"
+    assert resolve_video_target("BV1GJ411x7h7").platform == "bilibili"
+    assert resolve_video_target("missing_nonexistent_file_12345.mp4").platform != "local"
+
+    old_data_dir = video_reader_mcp.DATA_DIR
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            video_reader_mcp.DATA_DIR = tmp_root / "plugin_data"
+
+            media_folder = tmp_root / "local media"
+            mp4_path = media_folder / "blender_orbit_demo [720p].mp4"
+            srt_path = media_folder / "blender_orbit_demo [720p].zh.srt"
+            _synthesize_local_mp4(mp4_path, duration_sec=12.0, fps=5.0)
+            srt_path.write_text(
+                "1\n00:00:00,500 --> 00:00:03,800\n欢迎来到本地 Blender 几何节点与视口操作演示。\n\n"
+                "2\n00:00:04,200 --> 00:00:08,200\n看这里我们旋转 3D 视口并用双手抓取背包模型。\n\n"
+                "3\n00:00:08,600 --> 00:00:11,800\n最后确认输出参数 attr_radius 等于 0.375。\n",
+                encoding="utf-8",
+            )
+
+            t_win = resolve_video_target(str(mp4_path))
+            t_uri = resolve_video_target(mp4_path.resolve().as_uri())
+            assert t_win.platform == "local" and t_uri.platform == "local"
+            assert t_win.video_key == t_uri.video_key
+            assert t_win.video_key.startswith("local_blender_orbit_demo")
+            deep_link = build_timestamp_url(t_win, 6.8)
+            assert deep_link.startswith("file:///") and deep_link.endswith("#t=6"), f"Bad local deep link: {deep_link}"
+
+            def _forbid_network(*args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("Unexpected network / yt-dlp call during offline local video processing!")
+
+            with (
+                patch.object(httpx.Client, "get", side_effect=_forbid_network),
+                patch.object(yt_dlp, "YoutubeDL", side_effect=_forbid_network),
+            ):
+                meta = fetch_video_metadata(t_win)
+                assert meta["platform"] == "local"
+                assert meta["author"] == "local_file"
+                assert "source_stat" in meta and meta["source_stat"]["size"] > 0
+                assert 11.0 <= float(meta["duration_sec"]) <= 13.0
+                assert meta["width"] == 640 and meta["height"] == 360
+                assert any(s["source"] == "local_subtitle" for s in meta["available_subtitles"])
+
+                ov_md = video_reader_mcp.get_video_overview(str(mp4_path))
+                assert t_win.video_key in ov_md and "local_subtitle" in ov_md
+
+                prep_md = video_reader_mcp.prepare_full_video(
+                    mp4_path.resolve().as_uri(),
+                    include_visuals=True,
+                    l3_mode="off",
+                )
+                assert t_win.video_key in prep_md
+                assert "local_subtitle_file" in prep_md
+
+                sdir = video_reader_mcp._session_dir(t_win.video_key)
+                copied_videos = list((sdir / "media").glob("video*")) if (sdir / "media").exists() else []
+                assert not copied_videos, f"Local video should NOT be copied into cache/media: {copied_videos}"
+
+                v_direct, _ = video_reader_mcp._find_session_media_paths(sdir)
+                assert v_direct == mp4_path.resolve()
+
+                seg_zoom_md = video_reader_mcp.read_video_segment(
+                    t_win.video_key,
+                    start_segment=1,
+                    zoom_timestamps="00:02, 00:06",
+                    zoom_mode="frames",
+                )
+                assert "视觉放大镜高清帧" in seg_zoom_md and "#t=2" in seg_zoom_md
+
+                seg_clip_md = video_reader_mcp.read_video_segment(
+                    t_win.video_key,
+                    start_segment=1,
+                    zoom_timestamps="00:04-00:08",
+                    zoom_mode="clip",
+                )
+                assert "原生动态短视频切片" in seg_clip_md and "local_file" in seg_clip_md
+
+                srch_md = video_reader_mcp.search_in_video(
+                    t_win.video_key,
+                    keyword="背包模型",
+                    use_l3="off",
+                )
+                assert "逐字稿命中" in srch_md and "file:///" in srch_md
+
+                silent_mp4 = tmp_root / "silent_only.mp4"
+                _synthesize_local_mp4(silent_mp4, duration_sec=4.0, fps=4.0)
+                t_silent = resolve_video_target(str(silent_mp4))
+                assert ensure_audio_file(t_silent, tmp_root / "empty_media") is None
+                tr_silent = extract_full_transcript(
+                    t_silent,
+                    metadata=fetch_video_metadata(t_silent),
+                    media_cache_dir=tmp_root / "empty_media",
+                    enable_asr_fallback=True,
+                )
+                assert tr_silent["cue_count"] == 0
+    finally:
+        video_reader_mcp.DATA_DIR = old_data_dir
+
+
+def test_attention_hints_l3_foveation_and_route_a_preservation() -> None:
+    """Verifies L3 hotspot hints, `zoom_mode="l3_track"` formatting, goal boost, and bit-for-bit Route-A compatibility."""
+    route_a_events = [
+        {"type": "scroll", "start": 20.0, "end": 28.0, "dir": "down", "loc": "左半屏"},
+        {"type": "silent_active", "start": 45.0, "end": 55.0, "duration": 10.0, "loc": "中央"},
+        {"type": "continuous_motion", "start": 80.0, "end": 92.0, "loc": "全屏"},
+    ]
+    route_a_anchors = [
+        {"type": "correction", "t": 110.0, "start": 109.0, "end": 113.0, "matched": "不对", "text": "不对，这里参数写反了"},
+        {"type": "deictic", "t": 140.0, "start": 139.0, "end": 142.0, "matched": "看这里", "text": "大家看这里"},
+    ]
+
+    hints_default = build_attention_hints(route_a_anchors, visual_events=route_a_events, keyframes=[], total_duration=180.0, max_hints=6)
+    hints_none = build_attention_hints(
+        route_a_anchors, visual_events=route_a_events, keyframes=[], total_duration=180.0, max_hints=6, l3_hotspots=None
+    )
+    hints_empty = build_attention_hints(
+        route_a_anchors, visual_events=route_a_events, keyframes=[], total_duration=180.0, max_hints=6, l3_hotspots=[]
+    )
+    assert hints_default == hints_none == hints_empty
+    assert all("zoom_mode" not in h for h in hints_default)
+    md_route_a = format_attention_hints_markdown(hints_default)
+    assert 'zoom_mode="panorama"' in md_route_a
+    assert 'zoom_mode="l3_track"' not in md_route_a
+
+    l3_hotspots = [
+        {
+            "hotspot_id": "l3_hs_01",
+            "start_sec": 12.0,
+            "end_sec": 18.0,
+            "peak_sec": 14.5,
+            "score": 0.83,
+            "kind": "l3_3d_orbit",
+            "recommended_zoom_timestamps": "00:12-00:18",
+            "recommended_zoom_mode": "l3_track",
+            "why_zh": "L3 动态焦点（3D 视口环绕/视差 + 声画瞬态对齐）",
+        },
+        {
+            "hotspot_id": "l3_hs_02",
+            "start_sec": 62.0,
+            "end_sec": 68.0,
+            "peak_sec": 64.0,
+            "score": 0.81,
+            "kind": "l3_av_impact",
+            "recommended_zoom_timestamps": "01:02-01:08",
+            "recommended_zoom_mode": "l3_track",
+            "why_zh": "L3 声画碰撞瞬态（物理敲击峰值）",
+        },
+        {
+            "hotspot_id": "l3_hs_03",
+            "start_sec": 155.0,
+            "end_sec": 162.0,
+            "peak_sec": 158.0,
+            "score": 0.99,
+            "kind": "l3_cross_cut_action",
+            "recommended_zoom_timestamps": "02:35-02:42",
+            "recommended_zoom_mode": "l3_track",
+            "why_zh": "L3 跨切镜高动态动作区间",
+        },
+    ]
+    hints_no_goal = build_attention_hints(
+        route_a_anchors,
+        visual_events=route_a_events,
+        keyframes=[],
+        total_duration=180.0,
+        max_hints=8,
+        l3_hotspots=l3_hotspots,
+    )
+    by_kind_no_goal = {h["kind"]: h for h in hints_no_goal}
+    assert {"l3_3d_orbit", "l3_av_impact", "l3_cross_cut_action"}.issubset(by_kind_no_goal.keys())
+    assert by_kind_no_goal["l3_cross_cut_action"]["score"] == 0.97
+    assert by_kind_no_goal["l3_3d_orbit"]["zoom_mode"] == "l3_track"
+
+    hints_dyn_goal = build_attention_hints(
+        route_a_anchors,
+        visual_events=route_a_events,
+        keyframes=[],
+        total_duration=180.0,
+        max_hints=8,
+        goal="Blender 3D 视口运镜与手物动作追踪",
+        l3_hotspots=l3_hotspots,
+    )
+    by_kind_goal = {h["kind"]: h for h in hints_dyn_goal}
+    assert by_kind_goal["l3_3d_orbit"]["score"] >= round(by_kind_no_goal["l3_3d_orbit"]["score"] + 0.12, 3)
+    assert by_kind_goal["l3_av_impact"]["score"] >= round(by_kind_no_goal["l3_av_impact"]["score"] + 0.12, 3)
+
+    md_l3 = format_attention_hints_markdown(hints_dyn_goal)
+    assert 'zoom_timestamps="00:12-00:18", zoom_mode="l3_track"' in md_l3
+    assert 'zoom_mode="panorama"' in md_l3
+
+    # 3. Lexical leak regression: `goal="track high-energy combat action"` must NOT boost an unrelated hotspot
+    # via `zoom_mode="l3_track"` boilerplate in `why_zh`, and `goal="zoom_mode panorama"` must NOT boost scroll!
+    boiler_hotspots = [
+        {
+            "hotspot_id": "l3_hs_boiler",
+            "start_sec": 10.0,
+            "end_sec": 16.0,
+            "score": 0.80,
+            "kind": "l3_3d_orbit",
+            "why_zh": 'L3 视口旋转，建议 zoom_mode="l3_track" 审看',
+        },
+        {
+            "hotspot_id": "l3_hs_combat",
+            "start_sec": 30.0,
+            "end_sec": 36.0,
+            "score": 0.80,
+            "kind": "l3_dynamic_action",
+            "why_zh": "High-energy combat sequence",
+        },
+    ]
+    combat_hints = build_attention_hints(
+        [],
+        visual_events=route_a_events,
+        keyframes=[],
+        total_duration=120.0,
+        max_hints=6,
+        goal="track high-energy combat action",
+        l3_hotspots=boiler_hotspots,
+    )
+    ch_by_kind = {h["kind"]: h for h in combat_hints}
+    # Both L3 families get the +0.12 `is_dynamic_goal` boost (0.80 -> 0.92), ONLY `l3_hs_combat` gets the +0.10 `why` term boost (-> 0.99)!
+    assert ch_by_kind["l3_3d_orbit"]["score"] == 0.92, f"Boilerplate 'l3_track' leaked +0.10 why-boost: {ch_by_kind}"
+    assert ch_by_kind["l3_dynamic_action"]["score"] == 0.99, f"Genuine 'combat' why-match missed +0.10 boost: {ch_by_kind}"
+    scroll_base = next(h for h in hints_default if h["kind"] == "scroll")["score"]
+    scroll_boiler = next(
+        h
+        for h in build_attention_hints(
+            [], visual_events=route_a_events, keyframes=[], total_duration=120.0, max_hints=6, goal="zoom_mode panorama"
+        )
+        if h["kind"] == "scroll"
+    )["score"]
+    assert scroll_boiler == scroll_base, f"Boilerplate 'panorama' leaked why-boost on scroll: {scroll_boiler} != {scroll_base}"
+
+
+def test_l3_action_store_lifecycle_bilingual_and_word_boundaries() -> None:
+    """Verifies Tier-1 seeding (`hotspot_id`), Tier-2 HOI/Re-ID upsert (`hoi_frames` safety, BGM exclusion),
+    IoU>=0.50 dedup, CN<->EN entity equivalence, and strict ASCII word boundaries."""
+    with tempfile.TemporaryDirectory() as td:
+        sdir = Path(td) / "cache" / "youtube_StoreTest01"
+        target = resolve_video_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        t1_fixture = {
+            "action_hotspots": [
+                {
+                    "hotspot_id": "l3_hs_01",
+                    "start_sec": 12.0,
+                    "end_sec": 18.0,
+                    "peak_sec": 14.5,
+                    "score": 0.89,
+                    "kind": "l3_3d_orbit",
+                    "camera_mode": "3d_parallax_or_orbit",
+                    "event_tags": ["l3_action", "3d_orbit"],
+                    "audio_tags": ["Mouse click"],
+                    "speech_snippet": "注意这里旋转视角 zoom_mode l3_track",
+                    "recommended_zoom_timestamps": "00:12-00:18",
+                    "recommended_zoom_mode": "l3_track",
+                    "why_zh": "L3 动态焦点（3D 视口环绕/视差 + 声画瞬态对齐）",
+                }
+            ],
+            "audio_summary": {
+                "events": [
+                    {"group": "music", "label_zh": "音乐/BGM", "top_label": "Background music", "start_sec": 0.0, "end_sec": 40.0, "peak_sec": 10.0, "peak_prob": 0.92},
+                    {"group": "click_tap", "label_zh": "点击/轻敲", "top_label": "Clicking", "start_sec": 14.0, "end_sec": 15.5, "peak_sec": 14.5, "peak_prob": 0.65},
+                    {"group": "impact", "label_zh": "碰撞/爆炸", "top_label": "Hammer", "start_sec": 34.0, "end_sec": 37.0, "peak_sec": 35.2, "peak_prob": 0.71},
+                ]
+            },
+            "camera_motion": {
+                "dominant_mode": "3d_parallax_or_orbit",
+                "shots": [
+                    {"shot_id": 0, "start_sec": 11.5, "end_sec": 18.5, "camera_mode": "3d_parallax_or_orbit", "confidence": 0.9},
+                    {"shot_id": 1, "start_sec": 50.0, "end_sec": 56.0, "camera_mode": "3d_parallax_or_orbit", "confidence": 0.84},
+                ],
+            },
+        }
+
+        seeded = seed_action_events_from_tier1(sdir, "youtube_StoreTest01", t1_fixture)
+        assert action_events_path(sdir).is_file()
+        hs_rec = next(e for e in seeded["events"] if e["event_id"] == "t1_l3_hs_01")
+        assert hs_rec["hotspot_id"] == "l3_hs_01"
+
+        # P2-1: `onset_click` matches via `"Mouse click"` in `audio_tags`
+        _, click_hits = search_action_events_local(sdir, target, event_type="onset_click")
+        assert any(h["event_id"] == "t1_l3_hs_01" for h in click_hits)
+
+        # P1-1: Tier-2 upsert with `actual_start_sec`, BGM in audio_events, list `hand_contact_frames`, and missing `hoi_frames`
+        t2_fixture = {
+            "window": {"actual_start_sec": 12.0, "actual_end_sec": 18.0},
+            "camera_motion": {"dominant_mode": "3d_parallax_or_orbit"},
+            "dense_flow": {"peak_residual_t": 15.2},
+            "point_tracking": {"dominant_direction": "right"},
+            "audio_events": [
+                {"group": "music", "top_label": "Background music", "label_zh": "背景音乐", "peak_prob": 0.88}
+            ],
+            "entities_tracking": {
+                "cross_cut_reid_count": 1,
+                "total_occlusion_reentries": 1,
+                "entities": [
+                    {"obj_id": 1, "label": "person", "hand_touched": False, "visible_frames": 24, "direction": "right"},
+                    {
+                        "obj_id": 2,
+                        "label": "backpack",
+                        "hand_touched": True,
+                        "hand_contact_frames": [3, 4, 5, 6],  # list -> len == 4
+                        "visible_frames": 24,
+                        "hoi_peak_score": 0.82,
+                        "motion": {"direction": "right"},
+                        "cross_cut_reid_events": [{"from_shot": 0, "to_shot": 1, "cut_t": 15.0, "similarity": 0.84}],
+                        "occlusion_events": [{"disappeared_t": 13.5, "reappeared_t": 14.5}],
+                    },
+                    {
+                        "obj_id": 3,
+                        "label": "skateboard",
+                        "hand_touched": True,
+                        "visible_frames": 22,  # missing hoi_frames -> MUST default to 1, NEVER 22!
+                        "direction": "right",
+                    },
+                ],
+            },
+        }
+        t2_rec = upsert_tier2_verified_event(sdir, "youtube_StoreTest01", t2_fixture)
+        assert t2_rec is not None
+        assert t2_rec["event_id"] == "t2_12000_18000"
+        assert "acoustic_impact" not in t2_rec["event_types"], f"BGM falsely added acoustic_impact: {t2_rec}"
+        hoi_by_lbl = {h["label"]: h["hoi_frames"] for h in t2_rec["hoi_interactions"]}
+        assert hoi_by_lbl["backpack"] == 4
+        assert hoi_by_lbl["skateboard"] == 1, f"hoi_frames inflated from visible_frames: {hoi_by_lbl}"
+
+        # Re-seeding Tier-1 with force_replace_tier1=False preserves tier2_verified
+        reseeded = seed_action_events_from_tier1(sdir, "youtube_StoreTest01", t1_fixture, force_replace_tier1=False)
+        assert any(e["event_id"] == "t2_12000_18000" for e in reseeded["events"])
+
+        # P2-1: `search_action_events_local` suppresses `t1_l3_hs_01` [12, 18] overlapping `t2_12000_18000` [12, 18] (IoU=1.0>=0.50),
+        # while keeping non-overlapping `t1_orb_50000_56000` [50, 56]!
+        _, orbit_hits = search_action_events_local(sdir, target, event_type="3d_orbit")
+        orbit_ids = [h["event_id"] for h in orbit_hits]
+        assert orbit_ids[0] == "t2_12000_18000"
+        assert "t1_l3_hs_01" not in orbit_ids, f"Duplicate overlapping Tier-1 hotspot was not suppressed: {orbit_ids}"
+        assert any(eid.startswith("t1_orb_50000_56000") for eid in orbit_ids)
+
+        # P1-2: Bidirectional CN <-> EN entity & concept search
+        for q in ("手物交互", "手拿", "跨切镜", "背包", "滑板", "锤子", "人物", "backpack", "skateboard", "Hammer", "3d", "3d视口"):
+            q_lines, q_hits = search_action_events_local(sdir, target, query=q)
+            assert q_hits and q_lines, f"Expected L3 action store bilingual hit for query={q!r}"
+
+        # P1-2: Short/substring/boilerplate/stopword ASCII words MUST NOT false-match hotspots!
+        for bad_q in ("on", "in", "at", "act", "mode", "zoom_mode", "l3_track", "the", "with", "watch", "look", "and"):
+            b_lines, b_hits = search_action_events_local(sdir, target, query=bad_q)
+            assert b_hits == [] and b_lines == [], f"False-positive match for query={bad_q!r}: {b_hits}"
+
+        # Long-video lexical-leak check: Tier-1 `speech_snippet` prose must NOT leak into `search_text`!
+        prose_t1 = {
+            "action_hotspots": [
+                {
+                    "hotspot_id": "l3_hs_prose",
+                    "start_sec": 70.0,
+                    "end_sec": 76.0,
+                    "peak_sec": 73.0,
+                    "score": 0.86,
+                    "kind": "l3_3d_orbit",
+                    "camera_mode": "3d_parallax_or_orbit",
+                    "event_tags": ["l3_action", "3d_orbit"],
+                    "speech_snippet": "Watch how the sniper holds an umbrella over the bridge with some herbs",
+                    "why_zh": "L3 3D 视口焦点（口述「Watch how the sniper holds an umbrella over the bridge」）",
+                }
+            ]
+        }
+        sdir_prose = Path(td) / "cache" / "youtube_ProseLeakTest"
+        seed_action_events_from_tier1(sdir_prose, "youtube_ProseLeakTest", prose_t1)
+        # Neither stopwords ("the", "with", "watch") nor unverified speech words ("umbrella", "bridge") match Tier-1 `search_text`!
+        assert search_action_events_local(sdir_prose, target, query="the umbrella over the bridge") == ([], [])
+        # Structured concept ("3d orbit" / "3d视口") STILL matches Tier-1 hotspot cleanly (unless require_verified=True)!
+        assert len(search_action_events_local(sdir_prose, target, query="3d orbit")[1]) == 1
+        assert search_action_events_local(sdir_prose, target, query="3d orbit", require_verified=True) == ([], [])
+
+        # Verify newly added firearm & kitchen/food bilingual equivalence groups on Tier-2 verified tracks
+        upsert_tier2_verified_event(
+            sdir_prose,
+            "youtube_ProseLeakTest",
+            {
+                "window": {"start_sec": 80.0, "end_sec": 86.0},
+                "entities_tracking": {
+                    "entities": [
+                        {"obj_id": 1, "label": "assault rifle", "hand_touched": True, "hoi_frames": 5},
+                        {"obj_id": 2, "label": "cutting board", "hand_touched": False},
+                        {"obj_id": 3, "label": "cucumber", "hand_touched": True, "hoi_frames": 4},
+                        {"obj_id": 4, "label": "parsley", "hand_touched": False},
+                    ]
+                },
+            },
+        )
+        for bi_q in ("步枪", "机枪", "砧板", "菜板", "黄瓜", "香草", "rifle", "cucumber"):
+            assert len(search_action_events_local(sdir_prose, target, query=bi_q, require_verified=True)[1]) == 1, f"Missed {bi_q}"
+
+        # Pure Route-A event types return ([], [])
+        for route_a_et in ("scroll", "revisit", "silent_active", "correction"):
+            assert is_l3_event_type(route_a_et) is False
+            assert search_action_events_local(sdir, target, event_type=route_a_et) == ([], [])
+        assert is_l3_event_type("hoi") is True and is_l3_event_type("cross_cut_reid") is True
+
+
+def test_redteam_p0_and_p1_p2_regressions() -> None:
+    """Comprehensive regression verification for P0-1, P0-2, P1-1..P1-5, and P2-1..P2-3."""
+    # --- P0-1: `save_study_note` / `knowledge_store` accepts `file:///...#t=SEC` & `file://server/share/...#t=SEC` ---
+    local_uri = "file:///D:/MyCourse_v2/CamelCaseClip.mp4"
+    unc_uri = "file://nas-server/share/CamelCaseClip.mp4"
+    valid_local_note = f"""# 本地视频精读笔记
+
+```mermaid
+flowchart LR
+    A["3D Orbit"] --> B["Geometry Nodes"]
+```
+
+## 核心原理
+- [00:08]({local_uri}#t=8) 确认 `attr_radius` 等于 `0.375`。
+- [01:05:02]({unc_uri}#t=3902) 跨一小时边界验证。
+
+## 意外与坑点（Prediction Errors）
+- [00:04]({local_uri}#t=4) 原以为静态视角，实际发生了 3D 视口旋转。
+- [00:08]({local_uri}#t=8) 原以为默认半径为 1.0，实际 `attr_radius` 为 `0.375`。
+
+## 费曼自测题
+1. 为什么在视口旋转时需要区分相机运动与前景运动？ [00:04]({local_uri}#t=4)
+   - 参考要点：解耦单应性与视差流。
+2. 几何节点最终输出的半径参数是多少？ [00:08]({local_uri}#t=8)
+   - 参考要点：`attr_radius = 0.375`。
+3. 跨镜头追踪如何保持实体 ID 不丢失？ [00:06]({local_uri}#t=6)
+   - 参考要点：使用前景掩码特征重识别。
+
+## 实践行动项（Action Items）
+- [ ] 在本地复现 `attr_radius = 0.375` 参数配置。
+"""
+    assert lint_study_note(valid_local_note) == [], f"Valid local note rejected: {lint_study_note(valid_local_note)}"
+    assert lint_study_note_advisories(valid_local_note) == [], f"Unexpected advisories: {lint_study_note_advisories(valid_local_note)}"
+
+    sess_short = {
+        "metadata": {"duration_sec": 20.0},
+        "cues": [{"start": 7.0, "end": 10.0, "text": "输出参数 attr_radius 等于 0.375"}],
+        "ocr_index": {"items": [{"timestamp": 8.0, "text": "attr_radius = 0.375"}]},
+    }
+    # Grounded line with CamelCase/version tokens inside `file:///...` URI must NOT trigger ungrounded-claim advisory;
+    # out-of-bounds `01:05:02` (`t=3902 > 20s`) MUST trigger out-of-bounds hard warning!
+    ev_warns, ev_adv = lint_study_note_evidence(valid_local_note, sess_short)
+    assert len(ev_warns) == 1 and "越界" in ev_warns[0], f"Expected 1 out-of-bounds warning on 3902s: {ev_warns}"
+    assert ev_adv == [], f"file:// URI tokens falsely parsed as ungrounded technical claims: {ev_adv}"
+
+    mismatch_note = valid_local_note.replace(f"[00:08]({local_uri}#t=8)", f"[00:08]({local_uri}#t=19)")
+    m_warns = lint_study_note(mismatch_note)
+    assert any("时间戳秒数不一致" in w for w in m_warns), f"Missed file:// timestamp mismatch: {m_warns}"
+
+    # --- P0-2: 1-hour boundary `59:55-01:00:03` parsing & symmetric `_format_zoom_span` ---
+    assert video_reader_mcp._parse_clip_interval("59:55-01:00:03") == (3595.0, 3603.0)
+    assert video_reader_mcp._parse_timestamp_spec("59:55-01:00:03") == [
+        3595.0, 3596.0, 3597.0, 3598.0, 3599.0, 3600.0, 3601.0, 3602.0, 3603.0
+    ]
+    assert video_reader_mcp._parse_timestamp_spec("01:10-01:12:0.5") == [70.0, 70.5, 71.0, 71.5, 72.0]
+    assert video_reader_mcp._parse_timestamp_spec("120-140:5") == [120.0, 125.0, 130.0, 135.0, 140.0]
+    assert video_reader_mcp._parse_timestamp_spec("01:00:02-01:00:04:0.5") == [3602.0, 3602.5, 3603.0, 3603.5, 3604.0]
+    assert _format_zoom_span(3595.0, 3603.0) == "00:59:55-01:00:03"
+    assert _format_zoom_span(12.0, 18.0) == "00:12-00:18"
+
+    # --- P1-5: Windows `#` filenames, unmounted `_target_from_session`, and GBK / UTF-16 `.srt` subtitles ---
+    with tempfile.TemporaryDirectory() as td:
+        tmp_p = Path(td)
+        sharp_mp4 = tmp_p / "C# 教程 Clip #1.mp4"
+        _synthesize_local_mp4(sharp_mp4, duration_sec=4.0, fps=4.0)
+
+        t_sharp_raw = resolve_video_target(str(sharp_mp4))
+        t_sharp_anchor = resolve_video_target(f"{sharp_mp4}#t=3")
+        t_sharp_uri_enc = resolve_video_target(f"{sharp_mp4.resolve().as_uri()}#t=3")
+        t_sharp_uri_raw = resolve_video_target(f"file:///{sharp_mp4.resolve().as_posix()}")
+        assert t_sharp_raw.platform == "local"
+        assert t_sharp_raw.video_key == t_sharp_anchor.video_key == t_sharp_uri_enc.video_key == t_sharp_uri_raw.video_key
+
+        # Simulate unmounted drive: session target still reconstructs `platform="local"` & `#t=` link cleanly
+        unmounted_sess = {
+            "video_key": "local_C____1_deadbeef01",
+            "target": {
+                "platform": "local",
+                "canonical_url": str(tmp_p / "unmounted_drive" / "C# 教程 #2.mp4"),
+                "video_id": "C____2_deadbeef01",
+                "part": 1,
+            },
+        }
+        t_rec = video_reader_mcp._target_from_session(unmounted_sess)
+        assert t_rec.platform == "local" and t_rec.video_key == "local_C____1_deadbeef01"
+        assert build_timestamp_url(t_rec, 15).endswith("#t=15")
+
+        # GBK & UTF-16 (LE & BE) SRT subtitle decoding without `\ufffd` mojibake
+        srt_content = "1\n00:00:01,000 --> 00:00:03,500\n中文GBK与UTF16字幕无乱码测试：滑板与背包。\n"
+        for enc_name, fname in (("gb18030", "sub_gbk.srt"), ("utf-16", "sub_utf16.srt"), ("utf-8-sig", "sub_utf8bom.srt")):
+            sp = tmp_p / fname
+            sp.write_bytes(srt_content.encode(enc_name))
+            cues = parse_subtitle_file(sp)
+            assert len(cues) == 1 and "中文GBK与UTF16字幕无乱码测试：滑板与背包" in cues[0]["text"], f"Failed {enc_name}: {cues}"
+            assert "\ufffd" not in cues[0]["text"]
+
+
+def test_mcp_active_foveation_closed_loop_and_state_consistency() -> None:
+    """Verifies closed-loop MCP foveation + P1-1 (`l3_bundle`), P1-3 (`goal` & `l3_mode='off'`),
+    P1-4 (no GPU storm + single-modality RRF dedup), P2-2 (`source_stat` stale cache), and P2-3 (legacy `l3_tier1.json` upgrade)."""
+    old_data_dir = video_reader_mcp.DATA_DIR
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeL3Client:
+        def is_available(self, *, require_cuda: bool = False) -> bool:
+            return True
+
+        def call(self, method: str, params: dict[str, Any] | None = None, *, timeout_sec: float = 180.0) -> dict[str, Any]:
+            p = dict(params or {})
+            rpc_calls.append((method, p))
+            if method == "tier1_index":
+                t1_manifest = {
+                    "schema_version": "2.5-l3",
+                    "video_path": p["video_path"],
+                    "camera_motion": {"dominant_mode": "3d_parallax_or_orbit", "shot_count": 2, "shots": []},
+                    "audio_summary": {"event_count": 1, "events": []},
+                    "semantic_summary": {"indexed_frames": 12, "npz_path": str(Path(p["out_dir"]) / "missing_sem.npz")},
+                    "action_hotspots": [
+                        {
+                            "hotspot_id": "l3_hs_01",
+                            "start_sec": 4.0,
+                            "end_sec": 8.5,
+                            "peak_sec": 6.0,
+                            "score": 0.92,
+                            "kind": "l3_3d_orbit",
+                            "camera_mode": "3d_parallax_or_orbit",
+                            "event_tags": ["l3_action", "3d_orbit"],
+                            "audio_tags": [],
+                            "recommended_zoom_timestamps": "00:04-00:08",
+                            "recommended_zoom_mode": "l3_track",
+                            "why_zh": "L3 动态焦点：3D 视口环绕与模型抓取演示",
+                        }
+                    ],
+                    "telemetry": {"total_elapsed_sec": 0.42, "effective_vram_peak_mb": 410.0},
+                }
+                out_d = Path(p["out_dir"])
+                out_d.mkdir(parents=True, exist_ok=True)
+                (out_d / "l3_tier1.json").write_text(json.dumps(t1_manifest, ensure_ascii=False), encoding="utf-8")
+                return {"ok": True, "available": True, "result": t1_manifest}
+            if method == "export_clip_bundle":
+                return {
+                    "ok": True,
+                    "available": True,
+                    "result": {
+                        "clip_path": str(Path(p["bundle_dir"]) / "clip.mp4"),
+                        "sidecar": {
+                            "window": {"start_sec": float(p["start_sec"]), "end_sec": float(p["end_sec"])},
+                            "audio_events": [{"group": "music", "top_label": "Background music", "peak_prob": 0.9}],
+                        },
+                    },
+                }
+            if method == "tier2_analyze":
+                t2_res = {
+                    "schema_version": "2.5-l3-tier2",
+                    "window": {"start_sec": float(p["start_sec"]), "end_sec": float(p["end_sec"]), "duration_sec": 4.0},
+                    "camera_motion": {"dominant_mode": "3d_parallax_or_orbit"},
+                    "dense_flow": {"backend": "raft_small", "pair_count": 15, "mean_camera_flow_px": 4.2, "mean_residual_flow_px": 9.8, "peak_residual_flow_px": 18.5, "peak_residual_t": 6.2},
+                    "entities_tracking": {
+                        "backend": "sam2.1_hiera_tiny",
+                        "discovery_mode": "prompt_free_auto",
+                        "detector_backend": "yoloe-26s-seg-pf",
+                        "hoi_backend": "mediapipe_hand+yolo26n_pose",
+                        "reid_backend": "siglip2_fg_patch",
+                        "shot_count": 2,
+                        "entity_count": 2,
+                        "hand_interacted_count": 1,
+                        "cross_cut_reid_count": 1,
+                        "total_occlusion_reentries": 0,
+                        "entities": [
+                            {"obj_id": 1, "label": "skateboard", "visible_ratio": 0.88, "visible_frames": 14, "direction": "right", "mean_area_pct": 11.4, "hand_touched": True, "hoi_frames": 7, "hoi_peak_score": 0.86, "shot_ids_present": [0, 1], "cross_cut_reid_events": [{"from_shot": 0, "to_shot": 1, "cut_t": 6.0, "similarity": 0.83}], "occlusion_events": []},
+                            {"obj_id": 2, "label": "person", "visible_ratio": 0.95, "visible_frames": 15, "direction": "right", "mean_area_pct": 24.0, "hand_touched": False, "shot_ids_present": [0, 1], "cross_cut_reid_events": [], "occlusion_events": []},
+                        ],
+                    },
+                    "point_tracking": {"backend": "cotracker3_online", "track_count": 64, "active_track_count": 48, "occlusion_reentry_tracks": 2, "dominant_direction": "right", "mean_straightness": 0.82, "peak_speed_px_per_sec": 120.0},
+                    "telemetry": {"total_elapsed_sec": 1.15, "max_stage_vram_mb": 1120.0},
+                }
+                return {"ok": True, "available": True, "result": t2_res}
+            if method == "semantic_search":
+                # Return a single-modality `{"l3_action": 1}` hit AND a multi-modal `{"l3_action": 1, "visual_semantic": 2}` hit
+                return {
+                    "ok": True,
+                    "available": True,
+                    "result": {
+                        "visual_hits": [],
+                        "audio_hits": [],
+                        "fused_hits": [
+                            {
+                                "anchor_t": 6.2,
+                                "rrf_score": 0.0164,
+                                "modalities": {"l3_action": 1},
+                                "evidences": ["Single-modality l3_action duplicate"],
+                            },
+                            {
+                                "anchor_t": 6.2,
+                                "rrf_score": 0.0325,
+                                "modalities": {"l3_action": 1, "visual_semantic": 2},
+                                "evidences": ["L3 HOI skateboard [hand]", "SigLIP2 skateboard"],
+                            },
+                        ],
+                    },
+                }
+            return {"ok": False, "available": True, "error": f"unhandled {method}"}
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            video_reader_mcp.DATA_DIR = tmp_root / "data"
+            mp4_path = tmp_root / "skate_3d_action.mp4"
+            srt_path = tmp_root / "skate_3d_action.srt"
+            _synthesize_local_mp4(mp4_path, duration_sec=12.0, fps=5.0)
+            srt_path.write_text("1\n00:00:01,000 --> 00:00:03,500\n开场介绍几何节点参数配置。\n", encoding="utf-8")
+            target = resolve_video_target(str(mp4_path))
+            sdir = video_reader_mcp._session_dir(target.video_key)
+
+            # P2-3: Pre-seed a legacy `l3_tier1.json` WITHOUT `"action_hotspots"` -> `_ensure_l3_tier1` MUST upgrade via Worker!
+            (sdir / "l3").mkdir(parents=True, exist_ok=True)
+            (sdir / "l3" / "l3_tier1.json").write_text(
+                json.dumps({"schema_version": "2.0-l3", "camera_motion": {"dominant_mode": "static_2d", "shots": []}}),
+                encoding="utf-8",
+            )
+
+            with patch.object(video_reader_mcp, "get_l3_client", return_value=_FakeL3Client()):
+                # P1-3: Prepare with BOTH `l3_mode="on"` AND non-empty `goal` -> persists base L3 hints to `session.json`!
+                prep_out = video_reader_mcp.prepare_full_video(
+                    str(mp4_path),
+                    include_visuals=True,
+                    enable_asr_fallback=False,
+                    l3_mode="on",
+                    goal="Blender 3D 手物追踪",
+                )
+                assert "L3 动态导视焦点" in prep_out
+                assert 'zoom_timestamps="00:04-00:08", zoom_mode="l3_track"' in prep_out
+                t1_calls = [p for m, p in rpc_calls if m == "tier1_index"]
+                assert len(t1_calls) == 1 and Path(t1_calls[0]["video_path"]) == mp4_path.resolve()
+
+                # Verify persisted session.json has L3 hints & `zoom_mode="l3_track"` in `chapter_hierarchy` despite `goal != ""`!
+                persisted_sess = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+                assert any(h.get("zoom_mode") == "l3_track" for h in persisted_sess["attention_hints"])
+
+                # P2-3: `read_video_segment` renders `, zoom_mode="l3_track"` in `- **本段重点审看**` AND `### 🎯 本段 L3 动态导视焦点`
+                seg_before = video_reader_mcp.read_video_segment(target.video_key, start_segment=1)
+                assert '本段重点审看**: `l3_3d_orbit` `00:04-00:08`, zoom_mode="l3_track"' in seg_before
+                assert "### 🎯 本段 L3 动态导视焦点" in seg_before
+
+                # P1-1: Running `zoom_mode="l3_bundle"` (fast bundle with BGM) MUST NOT create a `tier2_verified` record!
+                video_reader_mcp.read_video_segment(
+                    target.video_key,
+                    start_segment=1,
+                    zoom_timestamps="00:01-00:04",
+                    zoom_mode="l3_bundle",
+                )
+                store_after_bundle = load_action_events(sdir)
+                assert not any(e["source_tier"] == "tier2_verified" for e in store_after_bundle["events"])
+
+                # Pure `visual_query` (no `keyword`, no `event_type`) BEFORE Tier-2 verification MUST NOT get false
+                # lexical hits on unverified Tier-1 hotspots (only verified Tier-2 entities or SigLIP2 NaFlex!)
+                vq_pre_t2 = video_reader_mcp.search_in_video(
+                    target.video_key,
+                    visual_query="3d orbit viewport with the model",
+                )
+                assert "## L3 动态动作与手物交互事件命中" not in vq_pre_t2, f"Unverified Tier-1 leaked into pure visual_query: {vq_pre_t2}"
+
+                # Full Tier-2 `l3_track` DOES upsert `tier2_verified`
+                seg_t2 = video_reader_mcp.read_video_segment(
+                    target.video_key,
+                    start_segment=1,
+                    zoom_timestamps="00:04-00:08",
+                    zoom_mode="l3_track",
+                )
+                assert "skateboard" in seg_t2 and "被手触碰/操作" in seg_t2
+                store_after = load_action_events(sdir)
+                assert any(
+                    e["source_tier"] == "tier2_verified" and "skateboard" in e["entities"] and "hoi" in e["event_types"]
+                    for e in store_after["events"]
+                )
+
+                # Pure `visual_query` AFTER Tier-2 verification DOES match verified Tier-2 entity ("skateboard" / "滑板")!
+                vq_post_t2 = video_reader_mcp.search_in_video(
+                    target.video_key,
+                    visual_query="person holding skateboard",
+                )
+                assert "## L3 动态动作与手物交互事件命中" in vq_post_t2 and "skateboard" in vq_post_t2
+
+                # P1-4: Plain keyword hit ("几何节点") + Route-A `event_type="scroll"` MUST NOT call `semantic_search`!
+                rpc_calls.clear()
+                ra_search = video_reader_mcp.search_in_video(
+                    target.video_key,
+                    keyword="几何节点",
+                    event_type="scroll",
+                )
+                assert "逐字稿命中" in ra_search
+                assert not [m for m, _ in rpc_calls if m == "semantic_search"], f"Unexpected GPU storm on Route-A event_type: {rpc_calls}"
+
+                # P1-4: Bilingual CN search ("滑板") hits `skateboard` in local store, calls `semantic_search` without fresh `tier1_index`
+                # even if `l3_tier1.json` is missing, AND deduplicates single-modality `{"l3_action": 1}` from `fused_l3`!
+                (sdir / "l3" / "l3_tier1.json").unlink(missing_ok=True)
+                rpc_calls.clear()
+                kw_out = video_reader_mcp.search_in_video(
+                    target.video_key,
+                    keyword="滑板",
+                    event_type="hoi",
+                )
+                assert "## L3 动态动作与手物交互事件命中" in kw_out
+                assert "Single-modality l3_action duplicate" not in kw_out
+                assert "L3 HOI skateboard [hand] | SigLIP2 skateboard" in kw_out
+                assert not [m for m, _ in rpc_calls if m == "tier1_index"], "Should not rebuild Tier-1 when l3_action_events.json exists!"
+                sem_calls = [p for m, p in rpc_calls if m == "semantic_search"]
+                assert len(sem_calls) == 1 and sem_calls[0]["action_query"] == "滑板"
+
+                # P1-3: Re-preparing cached video with `l3_mode="off"` cleans L3 hints from session, sets `l3_disabled=True`,
+                # hides L3 foveation in `read_video_segment`, and disables L3 store in `search_in_video(..., use_l3="auto")`!
+                prep_off = video_reader_mcp.prepare_full_video(str(mp4_path), l3_mode="off")
+                assert 'zoom_mode="l3_track"' not in prep_off
+                sess_off = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+                assert sess_off["l3_disabled"] is True
+                assert not any(h.get("zoom_mode") == "l3_track" for h in sess_off["attention_hints"])
+                seg_off = video_reader_mcp.read_video_segment(target.video_key, start_segment=1)
+                assert "### 🎯 本段 L3 动态导视焦点" not in seg_off
+                srch_off = video_reader_mcp.search_in_video(target.video_key, keyword="滑板", use_l3="auto")
+                assert "## L3 动态动作与手物交互事件命中" not in srch_off
+
+                # P1-3: `force_refresh=True` + `l3_mode="off"` unlinks stale `l3_action_events.json` & `l3_tier1.json`
+                video_reader_mcp.prepare_full_video(str(mp4_path), l3_mode="off", force_refresh=True)
+                assert not action_events_path(sdir).exists()
+
+                # P2-2: Modifying local `.mp4` on disk (`size` / `mtime_ns`) auto-invalidates cached session without `force_refresh=True`!
+                time.sleep(0.02)
+                _synthesize_local_mp4(mp4_path, duration_sec=16.0, fps=5.0, label_tag="v2_updated")
+                os.utime(mp4_path, None)
+                video_reader_mcp.prepare_full_video(str(mp4_path), l3_mode="off", force_refresh=False)
+                sess_rebuilt = json.loads((sdir / "session.json").read_text(encoding="utf-8"))
+                assert float(sess_rebuilt["metadata"]["duration_sec"]) >= 15.0, f"Stale local cache was not invalidated: {sess_rebuilt['metadata']}"
+    finally:
+        video_reader_mcp.DATA_DIR = old_data_dir
+
+
+if __name__ == "__main__":
+    test_local_video_resolution_and_zero_network_e2e()
+    test_attention_hints_l3_foveation_and_route_a_preservation()
+    test_l3_action_store_lifecycle_bilingual_and_word_boundaries()
+    test_redteam_p0_and_p1_p2_regressions()
+    test_mcp_active_foveation_closed_loop_and_state_consistency()
+    print("ALL v2.5 MCP FOVEATION, LOCAL-VIDEO & RED-TEAM REGRESSION TESTS PASSED!")

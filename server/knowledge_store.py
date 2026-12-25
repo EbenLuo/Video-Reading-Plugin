@@ -12,7 +12,7 @@ from typing import Any
 from utils import parse_timestamp_str, slugify
 
 _TS_LINK_RE = re.compile(
-    r"\[`?(\d{1,2}:\d{2}(?::\d{2})?)(?:`?\s+[^\]\n]*)?`?\]\((https?://[^)\s]+?[?&]t=(\d+)s?(?:[&#][^)\s]*)?)\)"
+    r"\[`?(\d{1,2}:\d{2}(?::\d{2})?)(?:`?\s+[^\]\n]*)?`?\]\(((?:https?|file)://[^)\s]+?[?&#]t=(\d+)s?(?:[&#][^)\s]*)?)\)"
 )
 
 
@@ -95,7 +95,7 @@ def lint_study_note_advisories(markdown_content: str, *, verified_code_count: in
 
 _TECH_CLAIM_TOK_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]{3,}|[0-9]+(?:\.[0-9]+)?)\b")
 _CLAIM_STOP_EN = {
-    "http", "https", "www", "youtube", "bilibili", "watch", "video", "true", "false",
+    "http", "https", "file", "www", "youtube", "bilibili", "watch", "video", "true", "false",
     "none", "this", "that", "with", "from", "into", "when", "then", "than", "also",
     "note", "code", "step", "line", "frame", "time", "error", "pass", "fail", "test",
 }
@@ -131,7 +131,7 @@ def lint_study_note_evidence(
             continue
         # Strip URLs from the line before extracting technical claim tokens
         claim_text = _TS_LINK_RE.sub(" ", line)
-        claim_text = re.sub(r"https?://\S+", " ", claim_text)
+        claim_text = re.sub(r"(?:https?|file)://\S+", " ", claim_text)
         raw_toks = _TECH_CLAIM_TOK_RE.findall(claim_text)
         tech_toks = []
         for tk in raw_toks:

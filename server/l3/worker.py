@@ -175,7 +175,24 @@ def _cmd_tier1_index(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
     )
 
 
+def _load_json_dict_safe(raw_path: Any) -> dict[str, Any] | None:
+    if not raw_path:
+        return None
+    s = str(raw_path).strip()
+    if not s:
+        return None
+    try:
+        p = Path(s)
+        if not p.is_file():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def _cmd_semantic_search(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
+    from l3.active_foveation import query_l3_action_candidates
     from l3.audio_events import AcousticEvent, AudioAnalysisResult, search_audio_events
     from l3.semantic_index import (
         SigLIP2SemanticIndex,
@@ -188,11 +205,13 @@ def _cmd_semantic_search(params: dict[str, Any], host: ModelHost) -> dict[str, A
     top_k = max(1, int(params.get("top_k", 10)))
     visual_query = str(params.get("visual_query") or "").strip()
     audio_query = str(params.get("audio_query") or "").strip()
+    action_query = str(params.get("action_query") or "").strip()
+    event_type = str(params.get("event_type") or "").strip()
     modality_lists: dict[str, list[TimeWindowCandidate]] = {}
 
     visual_hits_out: list[dict[str, Any]] = []
     sem_npz = params.get("semantic_npz_path")
-    if visual_query and sem_npz and Path(str(sem_npz)).exists():
+    if visual_query and sem_npz and Path(str(sem_npz)).is_file():
         idx = SigLIP2SemanticIndex.load_npz(str(sem_npz))
         q_emb = encode_siglip2_texts([visual_query], host=host, unload_after=True)[0]
         v_hits = idx.search_with_text_embedding(
@@ -205,11 +224,14 @@ def _cmd_semantic_search(params: dict[str, Any], host: ModelHost) -> dict[str, A
         modality_lists["visual_semantic"] = v_hits
         visual_hits_out = [h.to_dict() for h in v_hits]
 
-    audio_hits_out: list[dict[str, Any]] = []
     tier1_json = params.get("tier1_json_path")
-    if audio_query and tier1_json and Path(str(tier1_json)).exists():
-        t1 = json.loads(Path(str(tier1_json)).read_text(encoding="utf-8"))
-        a_sum = t1.get("audio_summary") or {}
+    t1_data: dict[str, Any] | None = None
+    if audio_query or action_query or event_type or visual_query:
+        t1_data = _load_json_dict_safe(tier1_json)
+
+    audio_hits_out: list[dict[str, Any]] = []
+    if audio_query and t1_data is not None:
+        a_sum = t1_data.get("audio_summary") or {}
         evs = [
             AcousticEvent(
                 group=str(e.get("group", "")),
@@ -222,6 +244,7 @@ def _cmd_semantic_search(params: dict[str, Any], host: ModelHost) -> dict[str, A
                 source=str(e.get("source", "ced_mini_onnx")),
             )
             for e in (a_sum.get("events") or [])
+            if isinstance(e, dict)
         ]
         empty = np.zeros((0,), dtype=np.float32)
         ares = AudioAnalysisResult(
@@ -239,6 +262,29 @@ def _cmd_semantic_search(params: dict[str, Any], host: ModelHost) -> dict[str, A
         a_hits = search_audio_events(ares, audio_query, top_k=top_k)
         modality_lists["audio_event"] = a_hits
         audio_hits_out = [h.to_dict() for h in a_hits]
+
+    action_hits_out: list[dict[str, Any]] = []
+    eff_action_q = (action_query or visual_query or audio_query or "").strip()
+    if eff_action_q or event_type:
+        raw_ae_path = str(params.get("action_events_json_path") or "").strip()
+        if raw_ae_path:
+            action_events_data = _load_json_dict_safe(raw_ae_path)
+        elif tier1_json:
+            sib_ae = Path(str(tier1_json)).parent / "l3_action_events.json"
+            action_events_data = _load_json_dict_safe(sib_ae)
+        else:
+            action_events_data = None
+
+        action_cands = query_l3_action_candidates(
+            action_events_data=action_events_data,
+            tier1_data=t1_data,
+            query=eff_action_q,
+            event_type=event_type,
+            top_k=top_k,
+        )
+        if action_cands:
+            modality_lists["l3_action"] = action_cands
+            action_hits_out = [c.to_dict() for c in action_cands]
 
     # Optional external Route A OCR / transcript candidates for cross-modal RRF fusion
     for mod_key in ("ocr", "transcript"):
@@ -260,10 +306,22 @@ def _cmd_semantic_search(params: dict[str, Any], host: ModelHost) -> dict[str, A
             ]
             modality_lists[mod_key] = cands
 
-    fused = rrf_fuse_candidates(modality_lists, top_k=top_k) if modality_lists else []
+    rrf_weights = {
+        "visual_semantic": 1.0,
+        "ocr": 1.30,
+        "transcript": 1.0,
+        "audio_event": 0.80,
+        "l3_action": 1.15,
+    }
+    fused = (
+        rrf_fuse_candidates(modality_lists, modality_weights=rrf_weights, top_k=top_k)
+        if modality_lists
+        else []
+    )
     return {
         "visual_hits": visual_hits_out,
         "audio_hits": audio_hits_out,
+        "action_hits": action_hits_out,
         "fused_hits": fused,
     }
 

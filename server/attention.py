@@ -2,13 +2,47 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from utils import format_timestamp
 
+_WHY_BOILERPLATE_RE = re.compile(
+    r'(?:zoom_mode\s*=\s*"[^"]*"|\b(?:zoom_mode|zoom_timestamps|l3_track|l3_bundle|panorama)\b)',
+    re.IGNORECASE,
+)
+_ASCII_GOAL_TOK_RE = re.compile(r"^[a-z0-9_-]+$")
+_GOAL_STOPWORDS = {
+    "the", "and", "for", "with", "from", "into", "over", "under", "some", "this", "that",
+    "here", "there", "about", "have", "has", "are", "was", "were", "zoom", "mode",
+    "zoom_mode", "zoom_timestamps", "l3_track", "l3_bundle", "panorama",
+}
+
+
+def _goal_term_matches_why(term: str, why_clean: str) -> bool:
+    if _ASCII_GOAL_TOK_RE.fullmatch(term):
+        if len(term) < 2 or term in _GOAL_STOPWORDS:
+            return False
+        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])", why_clean))
+    return term in why_clean
+
 
 def _fmt_sec(sec: float) -> str:
     return format_timestamp(max(0.0, sec))
+
+
+def _fmt_zoom_span(st: float, et: float) -> str:
+    s0 = max(0.0, float(st))
+    e0 = max(s0, float(et))
+    if int(e0) >= 3600 or int(s0) >= 3600:
+        def _hms(v: float) -> str:
+            tot = max(0, int(v))
+            h, rem = divmod(tot, 3600)
+            m, s = divmod(rem, 60)
+            return f"{h:02d}:{m:02d}:{s:02d}"
+
+        return f"{_hms(s0)}-{_hms(e0)}"
+    return f"{_fmt_sec(s0)}-{_fmt_sec(e0)}"
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -51,21 +85,24 @@ def build_attention_hints(
     max_hints: int = 8,
     goal: str = "",
     cognitive_hints: list[dict[str, Any]] | None = None,
+    l3_hotspots: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Generates top-K ranked inspection hints with ready-to-paste `zoom_timestamps` specs.
 
     Works in text-only mode (P1: audio anchors + existing keyframes) and automatically enriches
-    signals when `visual_events` are available (P2/P3).
+    signals when `visual_events` are available (P2/P3) or L3 dynamic `l3_hotspots` exist.
     """
     anchors = audio_anchors or []
     events = visual_events or []
     kfs = keyframes or []
+    hotspots_l3 = l3_hotspots or []
     dur = float(total_duration or 0.0)
     if dur <= 0.0:
         max_a = max((float(a.get("end", a.get("t", 0.0))) for a in anchors), default=0.0)
         max_e = max((float(e.get("end", e.get("t", 0.0))) for e in events), default=0.0)
         max_k = max((float(k.get("timestamp", 0.0)) for k in kfs), default=0.0)
-        dur = max(max_a, max_e, max_k, 1.0)
+        max_l3 = max((float(h.get("end_sec", h.get("end", h.get("start_sec", 0.0)))) for h in hotspots_l3), default=0.0)
+        dur = max(max_a, max_e, max_k, max_l3, 1.0)
 
     candidates: list[dict[str, Any]] = []
 
@@ -295,17 +332,73 @@ def build_attention_hints(
         c_copy.setdefault("zoom", str(c_copy.get("zoom_timestamps") or _fmt_sec(float(c_copy.get("start", 0.0)))))
         candidates.append(c_copy)
 
-    # Goal-driven attention re-weighting (v2.2): adjust priorities based on user's stated learning goal
+    # Optional v2.5 L3 Tier-1 Dynamic Foveation Hotspots (3D viewport orbit, AV impact, cross-cut action)
+    for hs in hotspots_l3:
+        if not isinstance(hs, dict):
+            continue
+        st = max(0.0, float(hs.get("start_sec", hs.get("start", 0.0))))
+        et = max(st, float(hs.get("end_sec", hs.get("end", st))))
+        hs_kind = str(hs.get("kind") or "l3_dynamic_action")
+        hs_fam = (
+            "l3_3d_orbit"
+            if hs_kind == "l3_3d_orbit"
+            else ("l3_av_impact" if hs_kind == "l3_av_impact" else "l3_dynamic")
+        )
+        hs_score = round(_clamp(float(hs.get("score", 0.88)), 0.70, 0.97), 3)
+        hs_why = str(hs.get("why_zh") or hs.get("why") or "L3 动态焦点区间")
+        hs_zoom = str(hs.get("recommended_zoom_timestamps") or _fmt_zoom_span(st, et))
+        hs_mode = str(hs.get("recommended_zoom_mode") or "l3_track")
+        candidates.append(
+            {
+                "start": round(st, 2),
+                "end": round(et, 2),
+                "z_st": round(st, 2),
+                "z_en": round(et, 2),
+                "score": hs_score,
+                "kind": hs_kind,
+                "family": hs_fam,
+                "why": hs_why,
+                "zoom": hs_zoom,
+                "zoom_mode": hs_mode,
+            }
+        )
+
+    # Goal-driven attention re-weighting (v2.2 / v2.5): adjust priorities based on user's stated learning goal
     goal_low = (goal or "").strip().lower()
     if goal_low:
         is_code_goal = any(k in goal_low for k in ("reproduce", "code", "debug", "复现", "代码", "实操", "报错", "调试", "改错"))
         is_exam_goal = any(k in goal_low for k in ("exam", "formula", "concept", "theory", "考试", "备考", "公式", "原理", "面试"))
         is_overview_goal = any(k in goal_low for k in ("overview", "evaluate", "compare", "选型", "概览", "速览", "评估"))
-        goal_terms = [t for t in goal_low.replace(",", " ").split() if len(t) >= 2]
+        is_dynamic_goal = any(
+            k in goal_low
+            for k in (
+                "action",
+                "motion",
+                "track",
+                "hand",
+                "3d",
+                "orbit",
+                "blender",
+                "动作",
+                "手势",
+                "手物",
+                "追踪",
+                "运镜",
+                "建模",
+                "视口",
+                "实拍",
+            )
+        )
+        goal_clean_for_terms = _WHY_BOILERPLATE_RE.sub(" ", goal_low)
+        goal_terms = [
+            t.strip("`'\"()[]{}:;.")
+            for t in goal_clean_for_terms.replace(",", " ").split()
+        ]
+        goal_terms = [t for t in goal_terms if len(t) >= 2 and t not in _GOAL_STOPWORDS]
         for cand in candidates:
             fam = str(cand.get("family") or "")
             knd = str(cand.get("kind") or "")
-            why_low = str(cand.get("why") or "").lower()
+            why_clean = _WHY_BOILERPLATE_RE.sub(" ", str(cand.get("why") or "").lower())
             boost = 0.0
             if is_code_goal and (fam in ("cognitive_conflict", "correction", "scroll", "silent_active") or "local" in knd):
                 boost += 0.12
@@ -313,7 +406,9 @@ def build_attention_hints(
                 boost += 0.12
             if is_overview_goal and fam in ("cognitive_conflict", "uncovered_screen", "emphasis"):
                 boost += 0.08
-            if any(term in why_low for term in goal_terms):
+            if is_dynamic_goal and fam.startswith("l3_"):
+                boost += 0.12
+            if any(_goal_term_matches_why(term, why_clean) for term in goal_terms):
                 boost += 0.10
             if boost > 0.0:
                 cand["score"] = round(min(0.99, float(cand.get("score", 0.5)) + boost), 3)
@@ -337,7 +432,18 @@ def build_attention_hints(
                 return True
         return False
 
-    priority_families = ("cognitive_conflict", "correction", "silent_active", "scroll", "uncovered_screen", "deictic", "continuous_motion")
+    priority_families = (
+        "cognitive_conflict",
+        "correction",
+        "l3_3d_orbit",
+        "l3_av_impact",
+        "l3_dynamic",
+        "silent_active",
+        "scroll",
+        "uncovered_screen",
+        "deictic",
+        "continuous_motion",
+    )
     for fam in priority_families:
         if len(kept) >= limit:
             break
@@ -378,7 +484,13 @@ def format_attention_hints_markdown(hints: list[dict[str, Any]]) -> str:
         st_lbl = _fmt_sec(h["start"])
         et_lbl = _fmt_sec(h["end"])
         span_lbl = st_lbl if st_lbl == et_lbl else f"{st_lbl}-{et_lbl}"
-        mode_extra = ', zoom_mode="panorama"' if h.get("kind") == "scroll" else ""
+        z_mode = str(h.get("zoom_mode") or "").strip()
+        if z_mode:
+            mode_extra = f', zoom_mode="{z_mode}"'
+        elif h.get("kind") == "scroll":
+            mode_extra = ', zoom_mode="panorama"'
+        else:
+            mode_extra = ""
         lines.append(
             f"{idx}. **[`{span_lbl}`]** (`{h['kind']}`, score={h['score']:.2f}) {h['why']}\n"
             f"   → `zoom_timestamps=\"{h['zoom']}\"{mode_extra}`"

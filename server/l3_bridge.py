@@ -393,6 +393,36 @@ class L3WorkerClient:
             return bool((h.get("result") or {}).get("cuda_available"))
         return True
 
+    def semantic_search(
+        self,
+        *,
+        semantic_npz_path: str | Path | None = None,
+        tier1_json_path: str | Path | None = None,
+        visual_query: str = "",
+        audio_query: str = "",
+        ocr_candidates: list[dict[str, Any]] | None = None,
+        transcript_candidates: list[dict[str, Any]] | None = None,
+        action_events_json_path: str = "",
+        action_query: str = "",
+        event_type: str = "",
+        top_k: int = 10,
+        timeout_sec: float = 60.0,
+    ) -> dict[str, Any]:
+        """Typed RPC helper for L3 cross-modal semantic, acoustic, and action/HOI RRF search."""
+        params: dict[str, Any] = {
+            "semantic_npz_path": str(semantic_npz_path) if semantic_npz_path else None,
+            "tier1_json_path": str(tier1_json_path) if tier1_json_path else None,
+            "visual_query": visual_query,
+            "audio_query": audio_query,
+            "ocr_candidates": ocr_candidates or [],
+            "transcript_candidates": transcript_candidates or [],
+            "action_events_json_path": str(action_events_json_path) if action_events_json_path else "",
+            "action_query": action_query,
+            "event_type": event_type,
+            "top_k": int(top_k),
+        }
+        return self.call("semantic_search", params, timeout_sec=timeout_sec)
+
     def close(self) -> None:
         if self._atexit_registered:
             self._atexit_registered = False

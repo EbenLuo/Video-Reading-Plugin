@@ -86,6 +86,7 @@ class CameraMotionReport:
     timestamps: list[float]
     dominant_mode: str
     extra: dict[str, Any] = field(default_factory=dict)
+    frame_3d_orbit: list[float] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -633,6 +634,7 @@ def analyze_camera_motion(
 
     shots_idx, cut_ts = detect_shot_boundaries(work_frames, timestamps)
     frame_energy = [0.0] * n
+    frame_3d_orbit = [0.0] * n
     shot_summaries: list[ShotMotionSummary] = []
 
     for sid, (s0, s1) in enumerate(shots_idx):
@@ -742,6 +744,28 @@ def analyze_camera_motion(
             e_val = min(1.0, (geom["p90_disp"] / 25.0) * 0.65 + (mad / 30.0) * 0.35)
             frame_energy[s0 + k] = round(e_val, 4)
             energies.append(e_val)
+
+            gap_g = 0.0
+            if (
+                geom["med_disp"] >= 1.0
+                and geom["n_pts"] >= 15
+                and geom["F"] is not None
+                and geom["r_h"] < 0.78
+                and geom["r_f"] >= 0.68
+                and (geom["r_f"] - geom["r_h"]) >= 0.10
+            ):
+                gap_g = float(geom["r_f"] - geom["r_h"])
+            gap_m = 0.0
+            if (
+                has_ui
+                and geom["mov_f_valid"]
+                and geom["mov_r_h"] < 0.78
+                and geom["mov_r_f"] >= 0.68
+                and (geom["mov_r_f"] - geom["mov_r_h"]) >= 0.10
+            ):
+                gap_m = float(geom["mov_r_f"] - geom["mov_r_h"])
+            if gap_g > 0.0 or gap_m > 0.0:
+                frame_3d_orbit[s0 + k] = round(min(1.0, max(gap_g, gap_m) / 0.25), 4)
 
         m = max(1, len(sub_rgb) - 1)
         dup_ratio = dup_pairs / float(m)
@@ -922,6 +946,10 @@ def analyze_camera_motion(
         else:
             mode, conf = "static_2d", 0.65
 
+        if mode != "3d_parallax_or_orbit":
+            for fi_z in range(s0, s1 + 1):
+                frame_3d_orbit[fi_z] = 0.0
+
         shot_summaries.append(
             ShotMotionSummary(
                 shot_id=sid,
@@ -959,4 +987,5 @@ def analyze_camera_motion(
         timestamps=[float(t) for t in timestamps],
         dominant_mode=dominant,
         extra={"work_resolution": [ww, wh]},
+        frame_3d_orbit=frame_3d_orbit,
     )
