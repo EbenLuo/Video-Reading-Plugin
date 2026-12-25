@@ -89,6 +89,7 @@ from utils import (
     resolve_video_target,
 )
 from visual_engine import (
+    _probe_local_video_info,
     build_motion_burst_sheets,
     ensure_video_stream,
     extract_precision_frames,
@@ -1007,22 +1008,6 @@ def prepare_full_video(
         media_dir = sdir / "media"
         visual_dir = sdir / "visuals"
 
-        # Warm-start persistent L3 Worker subprocess ONLY when explicit L3 mode is requested (NEVER on auto/off,
-        # preserving 0.0 MB VRAM and 0 Worker spawns for Route-A screen tutorials!).
-        if (l3_mode or "").strip().lower() in ("on", "l3", "route_b", "b", "true", "1"):
-            warm_data_dir = get_data_dir()
-
-            def _warm_start_l3_worker(ddir: Path = warm_data_dir) -> None:
-                try:
-                    c = get_l3_client(ddir)
-                    h_fn = getattr(c, "health", None)
-                    if callable(h_fn):
-                        h_fn()
-                except Exception:
-                    pass
-
-            threading.Thread(target=_warm_start_l3_worker, daemon=True, name="vr-l3-warmstart").start()
-
         meta_warning = ""
         precomputed_vis_scan: tuple[Path | None, str, dict[str, Any] | None] | None = None
         # Reuse cached metadata & transcript during seamless v1.4 -> v1.5 visual upgrade
@@ -1051,6 +1036,22 @@ def prepare_full_video(
                 else:
                     return _format_metadata_access_error("视频预处理", target, meta_exc)
 
+            # Warm-start persistent L3 Worker subprocess ONLY after metadata validation succeeds and ONLY when explicit
+            # L3 mode is requested (NEVER on invalid URLs/missing files, and NEVER on auto/off so Route-A keeps 0 VRAM!).
+            if (l3_mode or "").strip().lower() in ("on", "l3", "route_b", "b", "true", "1"):
+                warm_data_dir = get_data_dir()
+
+                def _warm_start_l3_worker(ddir: Path = warm_data_dir) -> None:
+                    try:
+                        c = get_l3_client(ddir)
+                        h_fn = getattr(c, "health", None)
+                        if callable(h_fn):
+                            h_fn()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_warm_start_l3_worker, daemon=True, name="vr-l3-warmstart").start()
+
             can_parallel_prescan = include_visuals and (extract_visuals_for_video is _ORIG_EXTRACT_VISUALS_FOR_VIDEO)
             if can_parallel_prescan:
                 prescan_dur = float(meta.get("duration_sec") or 0.0)
@@ -1065,9 +1066,17 @@ def prepare_full_video(
                     )
                     if v_p is None:
                         return None, s_err, None
+                    eff_dur = prescan_dur
+                    if eff_dur <= 0.0:
+                        try:
+                            _, probed_dur = _probe_local_video_info(v_p)
+                            if probed_dur > 0.0:
+                                eff_dur = float(probed_dur)
+                        except Exception:
+                            pass
                     try:
-                        sc = scan_visual_timeline(v_p, total_duration=prescan_dur)
-                    except (RuntimeError, OSError, ValueError) as sc_exc:
+                        sc = scan_visual_timeline(v_p, total_duration=eff_dur)
+                    except Exception as sc_exc:
                         logger.debug("Parallel visual timeline prescan fallback (%s)", sc_exc)
                         return v_p, s_err, None
                     return v_p, s_err, sc

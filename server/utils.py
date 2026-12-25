@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import math
 import re
@@ -316,10 +317,18 @@ def apply_cookie_opts(
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> dict[str, Any]:
-    """Attaches optional browser/file cookies to yt-dlp options."""
+    """Attaches optional browser/file cookies to yt-dlp options.
+
+    Loads `cookie_file` into a fresh per-call `io.StringIO` stream so concurrent
+    `yt_dlp.YoutubeDL` context exits (`save_cookies()`) never overwrite or truncate
+    the user's `cookies.txt` on disk.
+    """
     opts = dict(ydl_opts)
-    if cookie_file and Path(cookie_file).expanduser().exists():
-        opts["cookiefile"] = str(Path(cookie_file).expanduser())
-    elif cookies_from_browser:
+    if cookie_file:
+        cp = Path(cookie_file).expanduser()
+        if cp.is_file():
+            opts["cookiefile"] = io.StringIO(cp.read_text(encoding="utf-8", errors="ignore"))
+            return opts
+    if cookies_from_browser:
         opts["cookiesfrombrowser"] = (cookies_from_browser.strip().lower(),)
     return opts

@@ -2021,18 +2021,14 @@ def extract_smart_keyframes(
     """
     from world_model import build_screen_world_model, detect_uncovered_screens, refine_progressive_keyframes
 
-    if total_duration <= 0 and precomputed_scan is not None:
-        tl_t = (precomputed_scan.get("timeline") or {}).get("t") or []
-        if tl_t:
-            total_duration = float(tl_t[-1])
     if total_duration <= 0:
-        cap = cv2.VideoCapture(str(video_path))
-        if cap.isOpened():
-            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-            fcnt = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-            if fps > 0 and fcnt > 0:
-                total_duration = float(fcnt / fps)
-        cap.release()
+        _, probed_dur = _probe_local_video_info(video_path)
+        tl_max = 0.0
+        if precomputed_scan is not None:
+            tl_t = (precomputed_scan.get("timeline") or {}).get("t") or []
+            if tl_t:
+                tl_max = float(tl_t[-1])
+        total_duration = max(float(probed_dur), tl_max)
     if total_duration <= 0:
         total_duration = 300.0
 
@@ -2631,6 +2627,14 @@ def _cut_clip_pyav(
             # Seek cleanly to keyframe at or before start_sec (respecting non-zero start_time)
             in_c.seek(start_pts + int(max(0.0, start_sec) / tb), stream=in_v, any_frame=False, backward=True)
 
+            clip_reformatter: Any = None
+            try:
+                from av.video.reformatter import VideoReformatter
+
+                clip_reformatter = VideoReformatter()
+            except Exception:
+                clip_reformatter = None
+
             frames_timed: list[tuple[float, np.ndarray]] = []
             first_ts: float | None = None
             last_kept_ts: float = -1e9
@@ -2647,18 +2651,38 @@ def _cut_clip_pyav(
                     first_ts = f_sec
                 last_kept_ts = f_sec
                 last_ts = f_sec
-                arr = frame.to_ndarray(format="rgb24")
-                if crop_box is not None:
-                    fh, fw = arr.shape[:2]
-                    cx0, cy0 = int(round(crop_box[0] * fw)), int(round(crop_box[1] * fh))
-                    cx1, cy1 = int(round(crop_box[2] * fw)), int(round(crop_box[3] * fh))
-                    if cx1 - cx0 >= 32 and cy1 - cy0 >= 32:
-                        arr = arr[cy0:cy1, cx0:cx1]
-                # Cap width at 1280 for compact, fast VLM ingestion while keeping code/UI razor-sharp
-                if arr.shape[1] > 1280:
-                    nh = int(round(arr.shape[0] * (1280.0 / arr.shape[1])))
-                    nh = max(2, nh - (nh % 2))
-                    arr = cv2.resize(arr, (1280, nh), interpolation=cv2.INTER_AREA)
+                fw_raw = int(getattr(frame, "width", 0) or 0)
+                fh_raw = int(getattr(frame, "height", 0) or 0)
+                if crop_box is None and clip_reformatter is not None and fw_raw > 0 and fh_raw > 0:
+                    if fw_raw > 1280:
+                        out_w = 1280
+                        out_h = int(round(fh_raw * (1280.0 / fw_raw)))
+                        out_h = max(2, out_h - (out_h % 2))
+                    else:
+                        out_w = max(2, fw_raw - (fw_raw % 2))
+                        out_h = max(2, fh_raw - (fh_raw % 2))
+                    try:
+                        arr = clip_reformatter.reformat(
+                            frame, width=out_w, height=out_h, format="rgb24", interpolation="AREA"
+                        ).to_ndarray()
+                    except Exception:
+                        arr = clip_reformatter.reformat(frame, width=out_w, height=out_h, format="rgb24").to_ndarray()
+                else:
+                    if clip_reformatter is not None:
+                        arr = clip_reformatter.reformat(frame, format="rgb24").to_ndarray()
+                    else:
+                        arr = frame.to_ndarray(format="rgb24")
+                    if crop_box is not None:
+                        fh, fw = arr.shape[:2]
+                        cx0, cy0 = int(round(crop_box[0] * fw)), int(round(crop_box[1] * fh))
+                        cx1, cy1 = int(round(crop_box[2] * fw)), int(round(crop_box[3] * fh))
+                        if cx1 - cx0 >= 32 and cy1 - cy0 >= 32:
+                            arr = arr[cy0:cy1, cx0:cx1]
+                    # Cap width at 1280 for compact, fast VLM ingestion while keeping code/UI razor-sharp
+                    if arr.shape[1] > 1280:
+                        nh = int(round(arr.shape[0] * (1280.0 / arr.shape[1])))
+                        nh = max(2, nh - (nh % 2))
+                        arr = cv2.resize(arr, (1280, nh), interpolation=cv2.INTER_AREA)
                 frames_timed.append((f_sec, arr))
                 if len(frames_timed) >= int(math.ceil(max(1.0, target_fps) * 22.0)):
                     break

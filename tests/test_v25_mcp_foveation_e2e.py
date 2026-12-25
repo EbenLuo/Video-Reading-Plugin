@@ -1345,6 +1345,271 @@ def test_v25_host_speed_optimizations() -> None:
         video_reader_mcp.DATA_DIR = old_data_dir
 
 
+def test_v25_wave2_concurrency_and_ocr_speedups() -> None:
+    """Verifies Wave-2 Host concurrency hardening & 3-phase parallel RapidOCR speedup:
+    1. [P0-1] `apply_cookie_opts` returns independent `io.StringIO` streams and concurrent `yt_dlp.YoutubeDL` exits NEVER truncate/modify `cookies.txt`.
+    2. [P1-4] Zero-duration `_run_visual_prescan` probes container duration, survives `cv2.error` cleanly, `extract_smart_keyframes` uses `max(probed_dur, tl_max)`, and `extract_video_clip` downscales >1280p via C-SIMD `VideoReformatter`.
+    3. [P2-2] `vr-l3-warmstart` only fires AFTER `fetch_video_metadata` succeeds (0 spawns on missing files), and `L3WorkerClient.call` uses `lock_wait = min(max(timeout_sec, 45.0), 60.0)`.
+    4. [P2-3] `_WHISPER_MODEL_CACHE` caches ONLY on `device == "cpu"` (skips caching when `device == "cuda"`).
+    5. [Wave-2 4A] `build_clean_deck_ocr_index` parallel aspect-bucketed (`batch_size=6`) multi-session recognition + cross-frame spatial-diff box reuse.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import io
+    import threading
+    import types
+    import ocr_index
+    import transcript_engine
+    from utils import apply_cookie_opts
+    import visual_engine
+
+    old_data_dir = video_reader_mcp.DATA_DIR
+    try:
+        with tempfile.TemporaryDirectory(prefix="vr_v25_wave2_") as tmp:
+            tmp_root = Path(tmp)
+            video_reader_mcp.DATA_DIR = tmp_root
+
+            # --- 1. [P0-1] Concurrent `yt_dlp.YoutubeDL` exits with `apply_cookie_opts` NEVER touch `cookies.txt` on disk ---
+            cookies_txt = (
+                "# Netscape HTTP Cookie File\n"
+                "# https://curl.se/docs/http-cookies.html\n\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tf1=50000000\n"
+                ".bilibili.com\tTRUE\t/\tFALSE\t2147483647\tSESSDATA\tdummy_token_value\n"
+            )
+            cookie_path = tmp_root / "cookies.txt"
+            cookie_path.write_text(cookies_txt, encoding="utf-8")
+
+            opt_a = apply_cookie_opts({"quiet": True}, cookie_file=str(cookie_path))
+            opt_b = apply_cookie_opts({"quiet": True}, cookie_file=str(cookie_path))
+            assert isinstance(opt_a["cookiefile"], io.StringIO)
+            assert isinstance(opt_b["cookiefile"], io.StringIO)
+            assert opt_a["cookiefile"] is not opt_b["cookiefile"]
+
+            start_gate = threading.Barrier(6, timeout=5.0)
+
+            def _enter_exit_ydl(_idx: int) -> int:
+                local_opts = apply_cookie_opts({"quiet": True, "no_warnings": True}, cookie_file=str(cookie_path))
+                assert isinstance(local_opts["cookiefile"], io.StringIO)
+                start_gate.wait()
+                with yt_dlp.YoutubeDL(local_opts) as ydl:
+                    n_cookies = len(ydl.cookiejar)
+                return n_cookies
+
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                counts = list(ex.map(_enter_exit_ydl, range(6)))
+            assert all(c >= 2 for c in counts), f"Expected cookies parsed into YoutubeDLCookieJar, got {counts}"
+            assert cookie_path.read_text(encoding="utf-8") == cookies_txt, "cookies.txt on disk was mutated/truncated!"
+
+            # --- 2. [P1-4] Zero-duration prescan container probe + `cv2.error` survival + `extract_smart_keyframes` max(probed, tl_max) + 1600x900 clip downscale ---
+            mp4_10s = tmp_root / "zero_meta_dur.mp4"
+            _synthesize_local_mp4(mp4_10s, duration_sec=10.0, fps=4.0, label_tag="w2")
+            srt_10s = mp4_10s.with_suffix(".srt")
+            srt_10s.write_text("1\n00:00:01,000 --> 00:00:04,000\nZero duration metadata probe check.\n", encoding="utf-8")
+
+            real_meta = fetch_video_metadata(resolve_video_target(str(mp4_10s)))
+            zero_dur_meta = dict(real_meta, duration_sec=0.0, duration="00:00")
+            seen_scan_durs: list[float] = []
+            orig_svt = video_reader_mcp.scan_visual_timeline
+
+            def _record_dur_scan(vp: Path, total_duration: float = 0.0, sample_step: float = 0.0) -> dict[str, Any]:
+                seen_scan_durs.append(float(total_duration))
+                return orig_svt(vp, total_duration=total_duration, sample_step=sample_step)
+
+            with (
+                patch.object(video_reader_mcp, "fetch_video_metadata", return_value=zero_dur_meta),
+                patch.object(video_reader_mcp, "scan_visual_timeline", side_effect=_record_dur_scan),
+            ):
+                out_zd = video_reader_mcp.prepare_full_video(str(mp4_10s), l3_mode="off", force_refresh=True)
+                assert "预处理完成" in out_zd
+                assert seen_scan_durs and seen_scan_durs[0] >= 9.5, f"Expected probed duration >= 9.5s in prescan, got {seen_scan_durs}"
+
+            # `cv2.error` inside parallel `_run_visual_prescan` must NOT crash `prepare_full_video`!
+            def _raise_cv2_err(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                raise cv2.error("Synthetic OpenCV C++ error in prescan")
+
+            with patch.object(video_reader_mcp, "scan_visual_timeline", side_effect=_raise_cv2_err):
+                out_cv_err = video_reader_mcp.prepare_full_video(str(mp4_10s), l3_mode="off", force_refresh=True)
+                assert "预处理完成" in out_cv_err
+
+            # `extract_smart_keyframes(..., total_duration=0.0, precomputed_scan=short_tl)` uses container duration >= 9.5s rather than truncating to tl_t[-1]=1.0s!
+            real_scan = visual_engine.scan_visual_timeline(mp4_10s, total_duration=10.0)
+            truncated_tl_scan = {
+                "timeline": dict(real_scan["timeline"], t=[0.0, 1.0]),
+                "_internal": real_scan["_internal"],
+            }
+            seen_sel_durs: list[float] = []
+            orig_sel = visual_engine.select_keyframes_by_surprise
+
+            def _spy_sel(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                seen_sel_durs.append(float(kwargs.get("total_duration", 0.0)))
+                return orig_sel(real_scan, *args[1:], **kwargs)
+
+            with patch.object(visual_engine, "select_keyframes_by_surprise", side_effect=_spy_sel):
+                visual_engine.extract_smart_keyframes(
+                    resolve_video_target(str(mp4_10s)),
+                    video_path=mp4_10s,
+                    visual_dir=tmp_root / "vis_esk",
+                    total_duration=0.0,
+                    precomputed_scan=truncated_tl_scan,
+                )
+            assert seen_sel_durs and seen_sel_durs[0] >= 9.5, f"Expected max(probed_dur, tl_max) >= 9.5s, got {seen_sel_durs}"
+
+            # 1600x900 (>1280px) `extract_video_clip` C-SIMD `VideoReformatter` downscale to 1280x720
+            hi_mp4 = tmp_root / "hi_1600x900.mp4"
+            wr_hi = cv2.VideoWriter(str(hi_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 8.0, (1600, 900))
+            try:
+                for fi in range(24):
+                    im_hi = np.full((900, 1600, 3), (35, 65, 110), dtype=np.uint8)
+                    cv2.putText(im_hi, f"Frame {fi}", (120, 420), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (240, 245, 250), 4)
+                    wr_hi.write(im_hi)
+            finally:
+                wr_hi.release()
+
+            clip_res, clip_err = visual_engine.extract_video_clip(
+                resolve_video_target(str(hi_mp4)),
+                media_cache_dir=tmp_root / "media",
+                visual_dir=tmp_root / "clips",
+                start_sec=0.2,
+                end_sec=2.2,
+            )
+            assert clip_err == "" and clip_res is not None
+            assert clip_res["width"] == 1280 and clip_res["height"] == 720 and Path(clip_res["path"]).is_file()
+
+            # --- 3. [P2-2] `vr-l3-warmstart` NEVER spawns on missing local files, & `L3WorkerClient.call` lock_wait in [45, 60] ---
+            warm_spawns: list[str] = []
+
+            class _SpyL3Client:
+                def health(self) -> dict[str, Any]:
+                    warm_spawns.append("health")
+                    return {"ok": True}
+
+            with patch.object(video_reader_mcp, "get_l3_client", return_value=_SpyL3Client()):
+                err_missing = video_reader_mcp.prepare_full_video(
+                    r"D:\__nonexistent_dir_v25__\missing_warmstart_guard.mp4",
+                    l3_mode="on",
+                )
+                time.sleep(0.05)
+                assert "不存在" in err_missing
+                assert warm_spawns == [], f"Missing file must fail before vr-l3-warmstart spawns, got {warm_spawns}"
+
+            client_l3 = l3_bridge.L3WorkerClient(data_dir=tmp_root / "l3_lock_test")
+            orig_client_lock = client_l3._lock
+            acquired_timeouts: list[float] = []
+
+            class _FakeBusyLock:
+                def acquire(self, timeout: float = -1.0) -> bool:
+                    acquired_timeouts.append(float(timeout))
+                    return False
+
+                def release(self) -> None:
+                    pass
+
+                def __enter__(self) -> "_FakeBusyLock":
+                    return self
+
+                def __exit__(self, *_args: Any) -> None:
+                    pass
+
+            try:
+                client_l3._lock = _FakeBusyLock()  # type: ignore[assignment]
+                r_short = client_l3.call("semantic_search", {}, timeout_sec=15.0)
+                r_med = client_l3.call("tier2_analyze", {}, timeout_sec=52.0)
+                r_long = client_l3.call("tier1_index", {}, timeout_sec=300.0)
+            finally:
+                client_l3._lock = orig_client_lock
+            assert not r_short["ok"] and not r_med["ok"] and not r_long["ok"]
+            assert acquired_timeouts == [45.0, 52.0, 60.0], f"Expected lock_wait=[45.0, 52.0, 60.0], got {acquired_timeouts}"
+
+            # --- 4. [P2-3] CPU-only `_WHISPER_MODEL_CACHE` guard (`device="cuda"` never cached!) ---
+            transcript_engine.clear_whisper_model_cache()
+            cuda_inits: list[tuple[str, str, str]] = []
+
+            class _FakeCudaWhisper:
+                def __init__(self, model_name: str, device: str = "cpu", compute_type: str = "float16", cpu_threads: int = 4) -> None:
+                    cuda_inits.append((model_name, device, compute_type))
+
+                def transcribe(self, audio_input: Any, **kwargs: Any) -> tuple[list[Any], Any]:
+                    seg = types.SimpleNamespace(start=0.0, end=1.5, text="CUDA ephemeral decode.", words=[])
+                    return [seg], types.SimpleNamespace(language="en")
+
+            c1 = transcript_engine._get_cached_whisper_model(_FakeCudaWhisper, "base", "cuda", "float16", 4)
+            c2 = transcript_engine._get_cached_whisper_model(_FakeCudaWhisper, "base", "cuda", "float16", 4)
+            assert c1 is not c2 and len(cuda_inits) == 2
+            assert len(transcript_engine._WHISPER_MODEL_CACHE) == 0, "CUDA WhisperModel must NEVER enter _WHISPER_MODEL_CACHE!"
+
+            fake_fw = types.ModuleType("faster_whisper")
+            fake_fw.WhisperModel = _FakeCudaWhisper  # type: ignore[attr-defined]
+            old_dev_env = os.environ.get("VIDEO_READER_WHISPER_DEVICE")
+            os.environ["VIDEO_READER_WHISPER_DEVICE"] = "cuda"
+            try:
+                with patch.dict(sys.modules, {"faster_whisper": fake_fw}):
+                    cues_cuda, _, _ = transcript_engine._transcribe_with_local_whisper(
+                        resolve_video_target(str(mp4_10s)),
+                        tmp_root / "media",
+                        whisper_model="base.en",
+                        preferred_langs="en",
+                        predecoded_audio=np.zeros(16000, dtype=np.float32),
+                    )
+                    assert len(cues_cuda) == 1
+                    assert len(transcript_engine._WHISPER_MODEL_CACHE) == 0
+            finally:
+                if old_dev_env is not None:
+                    os.environ["VIDEO_READER_WHISPER_DEVICE"] = old_dev_env
+                else:
+                    os.environ.pop("VIDEO_READER_WHISPER_DEVICE", None)
+                transcript_engine.clear_whisper_model_cache()
+
+            # --- 5. [Wave-2 4A] Parallel aspect-bucketed (`batch_size=6`) `build_clean_deck_ocr_index` + cross-frame reuse ---
+            ocr_dir = tmp_root / "ocr_kfs"
+            ocr_dir.mkdir(parents=True, exist_ok=True)
+            code_snippets = [
+                ("x = 1", "def combine_alpha(a, b): return a + b"),
+                ("y = 2", "def combine_alpha(a, b): return a - b"),
+                ("z = 3", "KeyError: alpha_beta_gamma_delta_42"),
+                ("z = 3", "KeyError: alpha_beta_gamma_delta_42"),  # pixel-identical frame #4 tests Phase-1 identical-frame DBNet skip + reuse!
+            ]
+            ocr_kfs: list[dict[str, Any]] = []
+            for idx_k, (short_tok, wide_line) in enumerate(code_snippets, start=1):
+                im_k = np.full((720, 1280, 3), (246, 248, 252), dtype=np.uint8)
+                # Static sidebar chrome reused across all 4 frames
+                cv2.putText(im_k, "Workspace Explorer", (38, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (25, 35, 50), 2)
+                cv2.putText(im_k, "Settings Console", (38, 185), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (25, 35, 50), 2)
+                cv2.putText(im_k, "Module Pipeline", (38, 260), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (25, 35, 50), 2)
+                # Narrow token + wide code line (tests global aspect-ratio sorting & batch_size=6 packing)
+                cv2.putText(im_k, short_tok, (480, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (20, 90, 40), 2)
+                cv2.putText(im_k, wide_line, (480, 420), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (160, 25, 25), 2)
+                kp = ocr_dir / f"kf_{idx_k:03d}.png"
+                cv2.imwrite(str(kp), im_k)
+                ocr_kfs.append(
+                    {
+                        "index": idx_k,
+                        "timestamp": float(idx_k * 10),
+                        "timestamp_label": f"00:{idx_k * 10:02d}",
+                        "state_id": "S1",
+                        "path": str(kp),
+                    }
+                )
+
+            ocr_res = ocr_index.build_clean_deck_ocr_index(
+                {"screen_world_model": {"clean_deck_indices": [1, 2, 3, 4]}, "keyframes": ocr_kfs},
+                max_frames=10,
+            )
+            assert ocr_res["frame_count"] == 4 and len(ocr_res["items"]) == 4
+            if ocr_res["engine"] == "rapidocr_onnxruntime":
+                assert ocr_res["reused_boxes"] >= 6, f"Expected static sidebar + frame 4 boxes reused, got {ocr_res}"
+                assert all(it.get("blocks") for it in ocr_res["items"])
+                # Frame 1 (`a + b`) vs Frame 2 (`a - b`) single-char operator edit must NOT be stale-reused!
+                assert ocr_res["items"][0]["text"] != ocr_res["items"][1]["text"]
+                assert "KeyError" in ocr_res["items"][2]["text"]
+                assert ocr_res["items"][2]["text"] == ocr_res["items"][3]["text"]
+                base_ocr = ocr_index._get_rapid_ocr()
+                pool_workers = ocr_index._get_rapid_ocr_worker_pool(base_ocr)
+                expected_k = min(6, max(1, (os.cpu_count() or 4) // 4))
+                assert len(pool_workers) == expected_k
+                assert getattr(pool_workers[0].text_recognizer, "rec_batch_num", None) == 6
+    finally:
+        video_reader_mcp.DATA_DIR = old_data_dir
+
+
 if __name__ == "__main__":
     test_local_video_resolution_and_zero_network_e2e()
     test_attention_hints_l3_foveation_and_route_a_preservation()
@@ -1353,4 +1618,5 @@ if __name__ == "__main__":
     test_mcp_active_foveation_closed_loop_and_state_consistency()
     test_fuzz_packaging_upgrade_and_schema_regressions()
     test_v25_host_speed_optimizations()
+    test_v25_wave2_concurrency_and_ocr_speedups()
     print("ALL v2.5 MCP FOVEATION, LOCAL-VIDEO & RED-TEAM REGRESSION TESTS PASSED!")

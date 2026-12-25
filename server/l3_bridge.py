@@ -290,7 +290,7 @@ class L3WorkerClient:
     ) -> dict[str, Any]:
         """Sends one binary NDJSON RPC request to the Python 3.12 worker and waits with timeout protection."""
         t_start = time.monotonic()
-        lock_wait = max(1.0, min(float(timeout_sec), 30.0))
+        lock_wait = min(max(float(timeout_sec), 45.0), 60.0)
         if not self._lock.acquire(timeout=lock_wait):
             return {
                 "ok": False,

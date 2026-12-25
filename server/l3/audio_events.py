@@ -11,8 +11,10 @@ Audit-hardened guarantees:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -369,14 +371,21 @@ def extract_physical_transients_and_prosody(
     f_mad = max(1.4826 * float(np.median(np.abs(flux - f_med))), 1e-5)
     flux_z = ((flux - f_med) / f_mad).astype(np.float32)
 
-    # RMS in 50ms hops (vectorized)
+    # RMS in 50ms hops (zero-copy sliding_window_view, 0.00e+00 bit-exact float32 parity)
     hop_rms = int(0.05 * sr)
     win_rms = int(0.10 * sr)
-    n_rms = max(1, (n - win_rms) // hop_rms + 1)
-    rms_vals = np.empty((n_rms,), dtype=np.float32)
-    for i in range(n_rms):
-        seg = wav[i * hop_rms : i * hop_rms + win_rms]
-        rms_vals[i] = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+    if n < win_rms:
+        n_rms = 1
+        rms_vals = np.array(
+            [float(np.sqrt(np.mean(wav * wav, dtype=np.float32) + np.float32(1e-12)))],
+            dtype=np.float32,
+        )
+    else:
+        windows_rms = np.lib.stride_tricks.sliding_window_view(wav, win_rms)[::hop_rms]
+        n_rms = int(windows_rms.shape[0])
+        rms_vals = np.sqrt(
+            np.mean(windows_rms * windows_rms, axis=1, dtype=np.float32) + np.float32(1e-12)
+        ).astype(np.float32, copy=False)
     rms_db = (20.0 * np.log10(np.maximum(rms_vals, 1e-6))).astype(np.float32)
     rms_times = np.arange(n_rms, dtype=np.float32) * 0.05 + 0.05
 
@@ -530,13 +539,25 @@ def match_onset_visual_clicks(
 
 _CED_CACHE_LOCK = threading.Lock()
 _CED_CACHE: tuple[Any, dict[int, str], str, list[Any]] | None = None
+_CED_POOL_CACHE: tuple[list[Any], dict[int, str], str, list[Any]] | None = None
 
 
-def _load_ced_mini_onnx() -> tuple[Any, dict[int, str], str, list[Any]]:
-    global _CED_CACHE
+def _build_ced_ort_session(ort_mod: Any, model_path: str, intra_threads: int) -> Any:
+    so = ort_mod.SessionOptions()
+    so.log_severity_level = 4
+    so.enable_cpu_mem_arena = True
+    so.intra_op_num_threads = max(1, int(intra_threads))
+    so.inter_op_num_threads = 1
+    so.graph_optimization_level = ort_mod.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return ort_mod.InferenceSession(model_path, sess_options=so, providers=["CPUExecutionProvider"])
+
+
+def _load_ced_mini_onnx_pool() -> tuple[list[Any], dict[int, str], str, list[Any]]:
+    """Lazily initializes & caches a bounded pool of independent tuned CPU ORT sessions for CED-Mini."""
+    global _CED_CACHE, _CED_POOL_CACHE
     with _CED_CACHE_LOCK:
-        if _CED_CACHE is not None:
-            return _CED_CACHE
+        if _CED_POOL_CACHE is not None:
+            return _CED_POOL_CACHE
 
         import onnxruntime as ort
         from huggingface_hub import hf_hub_download
@@ -554,10 +575,21 @@ def _load_ced_mini_onnx() -> tuple[Any, dict[int, str], str, list[Any]]:
         missing = validate_ced_ontology(id2label)
         if missing:
             logger.warning("CED-Mini ontology labels missing from config.json: %s", missing)
-        sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-        inp = sess.get_inputs()[0]
-        _CED_CACHE = (sess, id2label, inp.name, list(inp.shape))
-        return _CED_CACHE
+
+        cpu_n = os.cpu_count() or 4
+        n_sess = min(4, max(1, cpu_n // 4))
+        intra = max(2, min(4, cpu_n // 4))
+        sessions = [_build_ced_ort_session(ort, model_path, intra) for _ in range(n_sess)]
+        inp = sessions[0].get_inputs()[0]
+        in_shape = list(inp.shape)
+        _CED_CACHE = (sessions[0], id2label, inp.name, in_shape)
+        _CED_POOL_CACHE = (sessions, id2label, inp.name, in_shape)
+        return _CED_POOL_CACHE
+
+
+def _load_ced_mini_onnx() -> tuple[Any, dict[int, str], str, list[Any]]:
+    sessions, id2label, in_name, in_shape = _load_ced_mini_onnx_pool()
+    return sessions[0], id2label, in_name, in_shape
 
 
 def analyze_audio_events(
@@ -584,7 +616,8 @@ def analyze_audio_events(
     }
 
     if run_neural_tagger and len(wav) >= int(0.5 * sr):
-        sess, id2label, in_name, in_shape = _load_ced_mini_onnx()
+        sessions, id2label, in_name, in_shape = _load_ced_mini_onnx_pool()
+        sess0 = sessions[0]
         win_n = int(round(window_sec * sr))
         hop_n = int(round(hop_sec * sr))
         starts = list(range(0, max(1, len(wav) - win_n + 1), hop_n))
@@ -592,33 +625,65 @@ def analyze_audio_events(
         if len(wav) > win_n and (len(wav) - (starts[-1] + win_n)) > int(0.5 * sr):
             starts.append(len(wav) - win_n)
 
-        win_times: list[tuple[float, float]] = []
+        win_times: list[tuple[float, float]] = [
+            (st / float(sr), min(duration_sec, (st + win_n) / float(sr))) for st in starts
+        ]
         expects_raw_wav = len(in_shape) == 2
-        feeds: list[np.ndarray] = []
-        for st in starts:
-            chunk = wav[st : st + win_n]
-            if len(chunk) < win_n:
-                chunk = np.pad(chunk, (0, win_n - len(chunk)))
-            if expects_raw_wav:
-                feeds.append(chunk.astype(np.float32))
-            else:
-                feeds.append(_compute_mel_fbank_64(chunk, sr=sr))
-            win_times.append((st / float(sr), min(duration_sec, (st + win_n) / float(sr))))
+        if expects_raw_wav:
+            all_feeds = np.empty((len(starts), win_n), dtype=np.float32)
+            for idx_s, st in enumerate(starts):
+                chunk = wav[st : st + win_n]
+                if len(chunk) < win_n:
+                    all_feeds[idx_s, : len(chunk)] = chunk
+                    all_feeds[idx_s, len(chunk) :] = 0.0
+                else:
+                    all_feeds[idx_s] = chunk
+        else:
+            mel_feeds: list[np.ndarray] = []
+            for st in starts:
+                chunk = wav[st : st + win_n]
+                if len(chunk) < win_n:
+                    chunk = np.pad(chunk, (0, win_n - len(chunk)))
+                mel_feeds.append(_compute_mel_fbank_64(chunk, sr=sr))
+            all_feeds = np.stack(mel_feeds, axis=0)
 
         raw_probs_chunks: list[np.ndarray] = []
         bs = max(1, int(batch_size))
-        # Dynamic batch execution with clean fallback to bs=1 if ONNX static batch dim=1
+        batches = [all_feeds[bi : bi + bs] for bi in range(0, len(all_feeds), bs)]
+        # Dynamic multi-session batch execution with clean fallback to bs=1 if ONNX static batch dim=1
         try:
-            for bi in range(0, len(feeds), bs):
-                batch_arr = np.stack(feeds[bi : bi + bs], axis=0)
-                out = sess.run(None, {in_name: batch_arr})[0].astype(np.float32)
-                if float(out.min()) < -1e-4 or float(out.max()) > 1.0 + 1e-4:
-                    out = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
-                raw_probs_chunks.append(out)
+            n_workers = min(len(sessions), len(batches))
+            if n_workers >= 2:
+                tls = threading.local()
+                slot_lock = threading.Lock()
+                avail_sessions = list(sessions[:n_workers])
+
+                def _borrow_sess() -> Any:
+                    s_loc = getattr(tls, "sess", None)
+                    if s_loc is None:
+                        with slot_lock:
+                            s_loc = avail_sessions.pop()
+                        tls.sess = s_loc
+                    return s_loc
+
+                def _run_batch(batch_arr: np.ndarray) -> np.ndarray:
+                    out = _borrow_sess().run(None, {in_name: batch_arr})[0].astype(np.float32)
+                    if float(out.min()) < -1e-4 or float(out.max()) > 1.0 + 1e-4:
+                        out = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
+                    return out
+
+                with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="ced-ort") as pool:
+                    raw_probs_chunks = list(pool.map(_run_batch, batches))
+            else:
+                for batch_arr in batches:
+                    out = sess0.run(None, {in_name: batch_arr})[0].astype(np.float32)
+                    if float(out.min()) < -1e-4 or float(out.max()) > 1.0 + 1e-4:
+                        out = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
+                    raw_probs_chunks.append(out)
         except Exception:
             raw_probs_chunks.clear()
-            for item in feeds:
-                out = sess.run(None, {in_name: item[None, :]})[0].astype(np.float32)
+            for wi in range(len(all_feeds)):
+                out = sess0.run(None, {in_name: all_feeds[wi : wi + 1]})[0].astype(np.float32)
                 if float(out.min()) < -1e-4 or float(out.max()) > 1.0 + 1e-4:
                     out = 1.0 / (1.0 + np.exp(-np.clip(out, -40.0, 40.0)))
                 raw_probs_chunks.append(out)

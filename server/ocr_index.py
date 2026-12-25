@@ -9,12 +9,17 @@ Fallback on Windows: native `Windows.Media.Ocr` (zero pip dependencies).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import copy
 import difflib
+import hashlib
 import logging
 import os
+import queue
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -28,6 +33,46 @@ logger = logging.getLogger("video-reader-mcp")
 
 _RAPID_OCR_SINGLETON: Any = None
 _RAPID_OCR_CHECKED = False
+_RAPID_OCR_POOL_LOCK = threading.Lock()
+_RAPID_OCR_RUN_LOCK = threading.Lock()
+_RAPID_OCR_WORKER_POOL: list[Any] | None = None
+_RAPID_OCR_POOL_BASE: Any = None
+_OCR_REC_MINI_BATCH_SIZE = 6
+
+
+def _resolve_component_onnx_path(ocr: Any, comp_name: str, keyword: str) -> str | None:
+    """Resolves the ONNX model file path for `text_detector` or `text_recognizer` across RapidOCR versions."""
+    comp = getattr(ocr, comp_name, None)
+    if comp is not None:
+        holder = getattr(comp, "session", None) or getattr(comp, "infer", None)
+        if holder is not None:
+            for cand in (
+                getattr(holder, "_vr_model_path", None),
+                getattr(holder, "model_path", None),
+                getattr(getattr(holder, "session", None), "_model_path", None),
+            ):
+                if cand and Path(str(cand)).is_file():
+                    return str(Path(str(cand)).resolve())
+    try:
+        import rapidocr_onnxruntime as rapid_pkg
+
+        pkg_dir = Path(rapid_pkg.__file__).resolve().parent
+        for p in pkg_dir.rglob("*.onnx"):
+            if keyword in p.name.lower() and p.is_file():
+                return str(p.resolve())
+    except Exception:
+        pass
+    return None
+
+
+def _build_tuned_ort_session(ort_mod: Any, model_path: str, intra_threads: int) -> Any:
+    so = ort_mod.SessionOptions()
+    so.log_severity_level = 4
+    so.enable_cpu_mem_arena = True
+    so.intra_op_num_threads = max(1, int(intra_threads))
+    so.inter_op_num_threads = 1
+    so.graph_optimization_level = ort_mod.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return ort_mod.InferenceSession(str(model_path), sess_options=so, providers=["CPUExecutionProvider"])
 
 
 def _tune_rapid_ocr_onnx(ocr: Any) -> None:
@@ -42,37 +87,94 @@ def _tune_rapid_ocr_onnx(ocr: Any) -> None:
     except Exception:
         return
 
-    cpu_n = os.cpu_count() or 4
-    intra = min(6, max(2, cpu_n // 4))
-    for comp_name in ("text_detector", "text_recognizer"):
+    intra = 3
+    for comp_name, kw in (("text_detector", "det"), ("text_recognizer", "rec")):
         comp = getattr(ocr, comp_name, None)
         if comp is None:
             continue
         holder = getattr(comp, "session", None) or getattr(comp, "infer", None)
         if holder is None or not hasattr(holder, "session"):
             continue
-        old_sess = holder.session
-        model_path = getattr(old_sess, "_model_path", None)
-        if not model_path or not Path(str(model_path)).is_file():
+        model_path = _resolve_component_onnx_path(ocr, comp_name, kw)
+        if not model_path:
             continue
         try:
-            so = ort.SessionOptions()
-            so.log_severity_level = 4
-            so.enable_cpu_mem_arena = True
-            so.intra_op_num_threads = intra
-            so.inter_op_num_threads = 1
-            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            holder.session = ort.InferenceSession(
-                str(model_path), sess_options=so, providers=["CPUExecutionProvider"]
-            )
+            holder._vr_model_path = str(model_path)
+            holder.session = _build_tuned_ort_session(ort, str(model_path), intra_threads=intra)
         except Exception as exc:
             logger.debug("Skipping ONNX session tuning for %s: %s", comp_name, exc)
     rec = getattr(ocr, "text_recognizer", None)
     if rec is not None and hasattr(rec, "rec_batch_num"):
         try:
-            rec.rec_batch_num = max(16, int(getattr(rec, "rec_batch_num", 6)))
+            rec.rec_batch_num = _OCR_REC_MINI_BATCH_SIZE
         except Exception:
             pass
+
+
+def _clone_rapid_ocr_worker(base_ocr: Any, ort_mod: Any, det_path: str, rec_path: str, intra_threads: int = 3) -> Any:
+    """Creates a thread-isolated RapidOCR worker backed by dedicated `ort.InferenceSession` instances
+    without re-reading the 6,600-char dictionary or loading throwaway default sessions."""
+    wo = copy.copy(base_ocr)
+    det_orig = getattr(base_ocr, "text_detector", None)
+    rec_orig = getattr(base_ocr, "text_recognizer", None)
+    if det_orig is None or rec_orig is None:
+        raise RuntimeError("Missing text_detector / text_recognizer on RapidOCR instance")
+
+    det_clone = copy.copy(det_orig)
+    det_holder_attr = "session" if hasattr(det_orig, "session") else ("infer" if hasattr(det_orig, "infer") else "")
+    if not det_holder_attr:
+        raise RuntimeError("Missing detector OrtInferSession holder")
+    det_holder = copy.copy(getattr(det_orig, det_holder_attr))
+    det_holder._vr_model_path = det_path
+    det_holder.session = _build_tuned_ort_session(ort_mod, det_path, intra_threads=intra_threads)
+    setattr(det_clone, det_holder_attr, det_holder)
+    wo.text_detector = det_clone
+
+    rec_clone = copy.copy(rec_orig)
+    rec_holder_attr = "session" if hasattr(rec_orig, "session") else ("infer" if hasattr(rec_orig, "infer") else "")
+    if not rec_holder_attr:
+        raise RuntimeError("Missing recognizer OrtInferSession holder")
+    rec_holder = copy.copy(getattr(rec_orig, rec_holder_attr))
+    rec_holder._vr_model_path = rec_path
+    rec_holder.session = _build_tuned_ort_session(ort_mod, rec_path, intra_threads=intra_threads)
+    setattr(rec_clone, rec_holder_attr, rec_holder)
+    if hasattr(rec_clone, "rec_batch_num"):
+        rec_clone.rec_batch_num = _OCR_REC_MINI_BATCH_SIZE
+    wo.text_recognizer = rec_clone
+    return wo
+
+
+def _get_rapid_ocr_worker_pool(base_ocr: Any) -> list[Any]:
+    """Lazily builds `K = min(6, max(1, (os.cpu_count() or 4) // 4))` independent ORT-backed RapidOCR workers."""
+    global _RAPID_OCR_WORKER_POOL, _RAPID_OCR_POOL_BASE
+    if base_ocr is not _RAPID_OCR_SINGLETON:
+        return [base_ocr]
+    k_workers = min(6, max(1, (os.cpu_count() or 4) // 4))
+    if k_workers <= 1:
+        return [base_ocr]
+
+    with _RAPID_OCR_POOL_LOCK:
+        if _RAPID_OCR_WORKER_POOL is not None and _RAPID_OCR_POOL_BASE is base_ocr:
+            return _RAPID_OCR_WORKER_POOL
+        det_path = _resolve_component_onnx_path(base_ocr, "text_detector", "det")
+        rec_path = _resolve_component_onnx_path(base_ocr, "text_recognizer", "rec")
+        if not det_path or not rec_path:
+            _RAPID_OCR_WORKER_POOL = [base_ocr]
+            _RAPID_OCR_POOL_BASE = base_ocr
+            return _RAPID_OCR_WORKER_POOL
+        try:
+            import onnxruntime as ort
+
+            workers = [base_ocr]
+            for _ in range(k_workers - 1):
+                workers.append(_clone_rapid_ocr_worker(base_ocr, ort, det_path, rec_path, intra_threads=3))
+            _RAPID_OCR_WORKER_POOL = workers
+            _RAPID_OCR_POOL_BASE = base_ocr
+        except Exception as exc:
+            logger.debug("RapidOCR multi-session worker pool fallback to single session (%s)", exc)
+            _RAPID_OCR_WORKER_POOL = [base_ocr]
+            _RAPID_OCR_POOL_BASE = base_ocr
+        return _RAPID_OCR_WORKER_POOL
 
 
 def _get_rapid_ocr() -> Any:
@@ -305,147 +407,31 @@ def _norm_bbox_to_loc_zh(bbox: list[float]) -> str:
     return grid[row][col]
 
 
-def _run_rapid_ocr_sequence(
+def _run_rapid_ocr_sequence_legacy(
     ocr: Any,
     valid_frames: list[dict[str, Any]],
     deck_set: set[int],
 ) -> tuple[list[dict[str, Any]], int, int]:
-    """Runs RapidOCR over chronological keyframes with drift-proof spatial-diff box reuse & bbox capture.
-
-    Each cached box retains a reference to the EXACT original recognition source image (`src_im`) and
-    is only reused when localized stroke-level pixel deltas stay below strict peak/count thresholds
-    (preventing 1-char code/number silent stale reuse and multi-frame frog-boiling drift).
-    """
-    can_reuse = all(
-        hasattr(ocr, attr) for attr in ("text_detector", "text_recognizer", "sorted_boxes", "get_crop_img_list")
-    )
+    """Fallback single-frame RapidOCR loop when internal detector/recognizer hooks are unavailable."""
     items: list[dict[str, Any]] = []
-    # Cached box tuple: (bbox, text, conf, origin_img_ref)
-    prev_boxes: list[tuple[tuple[float, float, float, float], str, float, np.ndarray]] = []
-    state_bank: dict[str, list[tuple[tuple[float, float, float, float], str, float, np.ndarray]]] = {}
-    reused_total = 0
     recognized_total = 0
-
     for kf in valid_frames:
         img = _load_image_without_badge(str(kf["path"]))
         if img is None:
             continue
         h, w = img.shape[:2]
-        sid = str(kf.get("state_id") or "")
         raw_blocks: list[tuple[tuple[float, float, float, float], str, float]] = []
-
-        if can_reuse:
-            try:
-                dt_boxes, _ = ocr.text_detector(img)
-                next_cached_boxes: list[tuple[tuple[float, float, float, float], str, float, np.ndarray]] = []
-                if dt_boxes is not None and len(dt_boxes) > 0:
-                    dt_boxes = ocr.sorted_boxes(dt_boxes)
-                    ref_pools: list[list[tuple[tuple[float, float, float, float], str, float, np.ndarray]]] = []
-                    if prev_boxes:
-                        ref_pools.append(prev_boxes)
-                    if sid and sid in state_bank and state_bank[sid] is not prev_boxes:
-                        ref_pools.append(state_bank[sid])
-
-                    img_i16 = img.astype(np.int16) if ref_pools else None
-                    diff_cache: dict[int, np.ndarray] = {}
-
-                    def _diff_against(ref_im: np.ndarray) -> np.ndarray | None:
-                        if img_i16 is None or ref_im.shape != img.shape:
-                            return None
-                        rid = id(ref_im)
-                        dm = diff_cache.get(rid)
-                        if dm is None:
-                            dm = np.max(np.abs(img_i16 - ref_im.astype(np.int16)), axis=2).astype(np.uint8)
-                            diff_cache[rid] = dm
-                        return dm
-
-                    to_rec_meta: list[tuple[int, tuple[float, float, float, float]]] = []
-                    to_rec_polys: list[Any] = []
-                    slots: list[tuple[tuple[float, float, float, float], str, float, np.ndarray] | None] = [None] * len(dt_boxes)
-
-                    for bi, poly in enumerate(dt_boxes):
-                        bb = _poly_to_bbox(poly)
-                        x0, y0 = max(0, int(bb[0])), max(0, int(bb[1]))
-                        x1, y1 = min(w, int(bb[2]) + 1), min(h, int(bb[3]) + 1)
-                        reused_entry: tuple[tuple[float, float, float, float], str, float, np.ndarray] | None = None
-
-                        if ref_pools and x1 > x0 and y1 > y0:
-                            best_iou = 0.72
-                            for pool in ref_pools:
-                                for pbb, ptxt, psc, orig_im in pool:
-                                    if (
-                                        abs(pbb[0] - bb[0]) > 4
-                                        or abs(pbb[1] - bb[1]) > 4
-                                        or abs(pbb[2] - bb[2]) > 5
-                                        or abs(pbb[3] - bb[3]) > 5
-                                    ):
-                                        continue
-                                    iou = _bbox_iou(bb, pbb)
-                                    if iou < best_iou:
-                                        continue
-                                    dm = _diff_against(orig_im)
-                                    if dm is None:
-                                        continue
-                                    ux0, uy0 = max(0, int(min(bb[0], pbb[0]))), max(0, int(min(bb[1], pbb[1])))
-                                    ux1, uy1 = min(w, int(max(bb[2], pbb[2])) + 1), min(h, int(max(bb[3], pbb[3])) + 1)
-                                    patch_d = dm[uy0:uy1, ux0:ux1]
-                                    if patch_d.size == 0:
-                                        continue
-                                    # Localized stroke-change gate (NOT area-averaged!):
-                                    # Even a single `+`->`-` or `4`->`9` edit flips ~60-110px >= 35 with max >= 170!
-                                    strong_px = int(np.count_nonzero(patch_d >= 35))
-                                    if strong_px >= 12:
-                                        continue
-                                    max_d = int(np.max(patch_d))
-                                    if max_d >= 55 and int(np.count_nonzero(patch_d >= 25)) >= 8:
-                                        continue
-                                    if float(np.mean(patch_d)) >= 4.0:
-                                        continue
-                                    best_iou = iou
-                                    # Keep original recognition bbox & orig_im so drift-chaining is impossible!
-                                    reused_entry = (pbb, ptxt, psc, orig_im)
-                                if reused_entry is not None:
-                                    break
-
-                        if reused_entry is not None:
-                            slots[bi] = reused_entry
-                            reused_total += 1
-                        else:
-                            to_rec_meta.append((bi, bb))
-                            to_rec_polys.append(poly)
-
-                    if to_rec_polys:
-                        crops = ocr.get_crop_img_list(img, to_rec_polys)
-                        rec_res, _ = ocr.text_recognizer(crops)
-                        recognized_total += len(to_rec_polys)
-                        for (bi, bb), rec_item in zip(to_rec_meta, rec_res):
-                            slots[bi] = (bb, str(rec_item[0]), float(rec_item[1]), img)
-
-                    for s in slots:
-                        if s is not None:
-                            next_cached_boxes.append(s)
-                            raw_blocks.append((s[0], s[1], s[2]))
-                prev_boxes = next_cached_boxes
-                if sid and next_cached_boxes and (sid in state_bank or len(state_bank) < 12):
-                    state_bank[sid] = next_cached_boxes
-            except Exception as exc:
-                logger.debug("RapidOCR box-reuse path failed on %s (%s); falling back", kf.get("path"), exc)
-                prev_boxes = []
-                state_bank.clear()
-                can_reuse = False
-
-        if not can_reuse:
-            try:
-                res, _ = ocr(img, use_cls=False)
-            except TypeError:
-                res, _ = ocr(img)
-            except Exception as exc:
-                logger.debug("RapidOCR failed on %s: %s", kf.get("path"), exc)
-                res = None
-            for r in (res or []):
-                if len(r) >= 3:
-                    raw_blocks.append((_poly_to_bbox(r[0]), str(r[1]), float(r[2])))
-            recognized_total += len(raw_blocks)
+        try:
+            res, _ = ocr(img, use_cls=False)
+        except TypeError:
+            res, _ = ocr(img)
+        except Exception as exc:
+            logger.debug("RapidOCR failed on %s: %s", kf.get("path"), exc)
+            res = None
+        for r in (res or []):
+            if len(r) >= 3:
+                raw_blocks.append((_poly_to_bbox(r[0]), str(r[1]), float(r[2])))
+        recognized_total += len(raw_blocks)
 
         lines: list[str] = []
         blocks: list[dict[str, Any]] = []
@@ -468,7 +454,6 @@ def _run_rapid_ocr_sequence(
                     "conf": round(conf, 3),
                 }
             )
-
         kf_idx = int(kf.get("index") or 0)
         items.append(
             {
@@ -482,8 +467,292 @@ def _run_rapid_ocr_sequence(
                 "blocks": blocks,
             }
         )
+    return items, recognized_total, 0
 
-    return items, recognized_total, reused_total
+
+def _run_rapid_ocr_sequence(
+    ocr: Any,
+    valid_frames: list[dict[str, Any]],
+    deck_set: set[int],
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Runs 3-phase parallel RapidOCR over chronological keyframes with drift-proof spatial-diff box reuse:
+
+    1. Phase 1: Parallel `_load_image_without_badge` + parallel DBNet `text_detector` across `K` independent
+       ORT sessions (`intra_op_num_threads=3`), skipping redundant DBNet calls on pixel-identical frames.
+    2. Phase 2: Sequential cross-frame spatial pixel-diff reuse linking (`reused_total` preserved 1:1 against
+       the exact origin image `orig_im`, preventing 1-char edits or multi-frame frog-boiling drift).
+    3. Phase 3: Global aspect-ratio (`w / max(1, h)`) sorted `batch_size=6` mini-batch recognition across `K`
+       independent recognizer ORT sessions (`< 3%` SVTR width-padding waste), scattering `(text, score)` back
+       to all root and reused `(frame_idx, box_idx)` slots.
+    """
+    can_reuse = all(
+        hasattr(ocr, attr) for attr in ("text_detector", "text_recognizer", "sorted_boxes", "get_crop_img_list")
+    )
+    if not can_reuse or not valid_frames:
+        return _run_rapid_ocr_sequence_legacy(ocr, valid_frames, deck_set)
+
+    acquired_pool = False
+    workers = [ocr]
+    if len(valid_frames) >= 2 and ocr is _RAPID_OCR_SINGLETON:
+        if _RAPID_OCR_RUN_LOCK.acquire(blocking=False):
+            acquired_pool = True
+            workers = _get_rapid_ocr_worker_pool(ocr)
+        else:
+            # Concurrent indexing call: build one isolated worker if possible so threads never share a wrapper
+            det_p = _resolve_component_onnx_path(ocr, "text_detector", "det")
+            rec_p = _resolve_component_onnx_path(ocr, "text_recognizer", "rec")
+            if det_p and rec_p:
+                try:
+                    import onnxruntime as ort
+
+                    workers = [_clone_rapid_ocr_worker(ocr, ort, det_p, rec_p, intra_threads=3)]
+                except Exception:
+                    workers = [ocr]
+
+    try:
+        n_workers = len(workers)
+        worker_q: queue.Queue[Any] = queue.Queue()
+        for wo in workers:
+            worker_q.put(wo)
+
+        # --- Phase 1: Parallel image decode + badge mask + parallel DBNet text detection ---
+        if len(valid_frames) >= 2:
+            load_workers = min(len(valid_frames), max(2, n_workers))
+            with ThreadPoolExecutor(max_workers=load_workers, thread_name_prefix="vr-ocr-load") as load_pool:
+                loaded_imgs = list(load_pool.map(lambda kf: _load_image_without_badge(str(kf["path"])), valid_frames))
+        else:
+            loaded_imgs = [_load_image_without_badge(str(valid_frames[0]["path"]))]
+
+        need_det_indices: list[int] = []
+        parent_same_frame: dict[int, int] = {}
+        last_det_fi: int | None = None
+        for fi, cur_im in enumerate(loaded_imgs):
+            if cur_im is None:
+                continue
+            if last_det_fi is not None:
+                prev_im = loaded_imgs[last_det_fi]
+                if prev_im is not None and cur_im.shape == prev_im.shape:
+                    max_ch = np.max(cv2.absdiff(cur_im, prev_im), axis=2)
+                    if int(np.count_nonzero(max_ch >= 35)) == 0 and int(np.count_nonzero(max_ch >= 25)) < 4:
+                        parent_same_frame[fi] = last_det_fi
+                        continue
+            need_det_indices.append(fi)
+            last_det_fi = fi
+
+        def _detect_frame(fi: int) -> tuple[int, Any]:
+            im = loaded_imgs[fi]
+            if im is None:
+                return fi, None
+            wo = worker_q.get()
+            try:
+                dt_b, _ = wo.text_detector(im)
+                if dt_b is not None and len(dt_b) > 0:
+                    dt_b = wo.sorted_boxes(dt_b)
+                return fi, dt_b
+            finally:
+                worker_q.put(wo)
+
+        if n_workers > 1 and len(need_det_indices) > 1:
+            with ThreadPoolExecutor(max_workers=min(n_workers, len(need_det_indices)), thread_name_prefix="vr-ocr-det") as det_pool:
+                det_map: dict[int, Any] = dict(det_pool.map(_detect_frame, need_det_indices))
+        else:
+            det_map = dict(_detect_frame(fi) for fi in need_det_indices)
+
+        for fi, p_fi in parent_same_frame.items():
+            det_map[fi] = det_map.get(p_fi)
+
+        # --- Phase 2: Sequential cross-frame spatial pixel-diff reuse linking + unique crop collection ---
+        prev_slots: list[tuple[tuple[float, float, float, float], tuple[int, int], np.ndarray]] = []
+        state_slots: dict[str, list[tuple[tuple[float, float, float, float], tuple[int, int], np.ndarray]]] = {}
+        frame_slots: list[list[tuple[tuple[float, float, float, float], tuple[int, int]]]] = []
+        unique_crop_map: dict[bytes, int] = {}
+        unique_crops: list[np.ndarray] = []
+        key_to_uid: dict[tuple[int, int], int] = {}
+        reused_total = 0
+        recognized_total = 0
+
+        for fi, kf in enumerate(valid_frames):
+            img = loaded_imgs[fi]
+            if img is None:
+                frame_slots.append([])
+                continue
+            h, w = img.shape[:2]
+            sid = str(kf.get("state_id") or "")
+            dt_boxes = det_map.get(fi)
+            next_cached: list[tuple[tuple[float, float, float, float], tuple[int, int], np.ndarray]] = []
+            cur_f_slots: list[tuple[tuple[float, float, float, float], tuple[int, int]]] = []
+
+            if dt_boxes is not None and len(dt_boxes) > 0:
+                ref_pools: list[list[tuple[tuple[float, float, float, float], tuple[int, int], np.ndarray]]] = []
+                if prev_slots:
+                    ref_pools.append(prev_slots)
+                if sid and sid in state_slots and state_slots[sid] is not prev_slots:
+                    ref_pools.append(state_slots[sid])
+
+                diff_cache: dict[int, np.ndarray] = {}
+
+                def _diff_against(ref_im: np.ndarray) -> np.ndarray | None:
+                    if ref_im.shape != img.shape:
+                        return None
+                    rid = id(ref_im)
+                    dm = diff_cache.get(rid)
+                    if dm is None:
+                        dm = np.max(cv2.absdiff(img, ref_im), axis=2)
+                        diff_cache[rid] = dm
+                    return dm
+
+                to_rec_polys: list[Any] = []
+                for poly in dt_boxes:
+                    bb = _poly_to_bbox(poly)
+                    x0, y0 = max(0, int(bb[0])), max(0, int(bb[1]))
+                    x1, y1 = min(w, int(bb[2]) + 1), min(h, int(bb[3]) + 1)
+                    reused_entry: tuple[tuple[float, float, float, float], tuple[int, int], np.ndarray] | None = None
+
+                    if ref_pools and x1 > x0 and y1 > y0:
+                        best_iou = 0.72
+                        for pool_r in ref_pools:
+                            for pbb, root_key, orig_im in pool_r:
+                                if (
+                                    abs(pbb[0] - bb[0]) > 4
+                                    or abs(pbb[1] - bb[1]) > 4
+                                    or abs(pbb[2] - bb[2]) > 5
+                                    or abs(pbb[3] - bb[3]) > 5
+                                ):
+                                    continue
+                                iou = _bbox_iou(bb, pbb)
+                                if iou < best_iou:
+                                    continue
+                                dm = _diff_against(orig_im)
+                                if dm is None:
+                                    continue
+                                ux0, uy0 = max(0, int(min(bb[0], pbb[0]))), max(0, int(min(bb[1], pbb[1])))
+                                ux1, uy1 = min(w, int(max(bb[2], pbb[2])) + 1), min(h, int(max(bb[3], pbb[3])) + 1)
+                                patch_d = dm[uy0:uy1, ux0:ux1]
+                                if patch_d.size == 0:
+                                    continue
+                                # Localized stroke-change gate (NOT area-averaged!):
+                                # Even a single `+`->`-` or `4`->`9` edit flips ~60-110px >= 35 with max >= 170!
+                                if int(np.count_nonzero(patch_d >= 35)) >= 12:
+                                    continue
+                                if int(np.max(patch_d)) >= 55 and int(np.count_nonzero(patch_d >= 25)) >= 8:
+                                    continue
+                                if float(np.mean(patch_d)) >= 4.0:
+                                    continue
+                                best_iou = iou
+                                # Keep original recognition bbox & orig_im so drift-chaining is impossible!
+                                reused_entry = (pbb, root_key, orig_im)
+                            if reused_entry is not None:
+                                break
+
+                    if reused_entry is not None:
+                        reused_total += 1
+                        next_cached.append(reused_entry)
+                        cur_f_slots.append((reused_entry[0], reused_entry[1]))
+                    else:
+                        crop_idx = len(to_rec_polys)
+                        to_rec_polys.append(poly)
+                        root_key = (fi, crop_idx)
+                        next_cached.append((bb, root_key, img))
+                        cur_f_slots.append((bb, root_key))
+
+                if to_rec_polys:
+                    crops = ocr.get_crop_img_list(img, to_rec_polys)
+                    recognized_total += len(crops)
+                    for ci, cr in enumerate(crops):
+                        rk = (fi, ci)
+                        if cr is None or cr.size == 0 or cr.shape[0] < 1 or cr.shape[1] < 1:
+                            key_to_uid[rk] = -1
+                            continue
+                        person_tag = f"{cr.shape[0]}x{cr.shape[1]}".encode("ascii")[:16]
+                        sig = hashlib.blake2b(cr.tobytes(), digest_size=16, person=person_tag).digest()
+                        uid = unique_crop_map.get(sig)
+                        if uid is None:
+                            uid = len(unique_crops)
+                            unique_crop_map[sig] = uid
+                            unique_crops.append(cr)
+                        key_to_uid[rk] = uid
+
+            prev_slots = next_cached
+            if sid and next_cached and (sid in state_slots or len(state_slots) < 12):
+                state_slots[sid] = next_cached
+            frame_slots.append(cur_f_slots)
+
+        # --- Phase 3: Global aspect-ratio sorted `batch_size=6` parallel recognition + scatter ---
+        uid_results: list[tuple[str, float]] = [("", 0.0)] * len(unique_crops)
+        if unique_crops:
+            wh_ratios = np.array([c.shape[1] / max(1.0, float(c.shape[0])) for c in unique_crops], dtype=np.float32)
+            order = np.argsort(wh_ratios)
+            sorted_unique = [unique_crops[int(i)] for i in order]
+            bs = _OCR_REC_MINI_BATCH_SIZE
+            mini_batches = [sorted_unique[i : i + bs] for i in range(0, len(sorted_unique), bs)]
+
+            def _recognize_mini_batch(mb: list[np.ndarray]) -> list[tuple[str, float]]:
+                wo = worker_q.get()
+                try:
+                    rec_out, _ = wo.text_recognizer(mb)
+                    return [(str(r[0]), float(r[1])) for r in rec_out]
+                finally:
+                    worker_q.put(wo)
+
+            if n_workers > 1 and len(mini_batches) > 1:
+                with ThreadPoolExecutor(max_workers=min(n_workers, len(mini_batches)), thread_name_prefix="vr-ocr-rec") as rec_pool:
+                    mb_outputs = list(rec_pool.map(_recognize_mini_batch, mini_batches))
+            else:
+                mb_outputs = [_recognize_mini_batch(mb) for mb in mini_batches]
+
+            flat_results = [pair for sub in mb_outputs for pair in sub]
+            for sorted_pos, orig_uid in enumerate(order):
+                uid_results[int(orig_uid)] = flat_results[sorted_pos]
+
+        items: list[dict[str, Any]] = []
+        for fi, kf in enumerate(valid_frames):
+            img = loaded_imgs[fi]
+            if img is None:
+                continue
+            h, w = img.shape[:2]
+            inv_w = 1.0 / max(1, w)
+            inv_h = 1.0 / max(1, h)
+            lines: list[str] = []
+            blocks: list[dict[str, Any]] = []
+            for bb, rk in frame_slots[fi]:
+                uid = key_to_uid.get(rk, -1)
+                raw_txt, conf = uid_results[uid] if uid >= 0 else ("", 0.0)
+                clean_txt = raw_txt.strip()
+                if conf < 0.45 or not clean_txt or _SYNTHETIC_BADGE_LINE_RE.match(clean_txt):
+                    continue
+                lines.append(clean_txt)
+                blocks.append(
+                    {
+                        "bbox": [
+                            round(max(0.0, min(1.0, bb[0] * inv_w)), 4),
+                            round(max(0.0, min(1.0, bb[1] * inv_h)), 4),
+                            round(max(0.0, min(1.0, bb[2] * inv_w)), 4),
+                            round(max(0.0, min(1.0, bb[3] * inv_h)), 4),
+                        ],
+                        "text": clean_txt,
+                        "conf": round(conf, 3),
+                    }
+                )
+            kf_idx = int(kf.get("index") or 0)
+            items.append(
+                {
+                    "index": kf_idx,
+                    "timestamp": float(kf.get("timestamp") or 0.0),
+                    "timestamp_label": str(kf.get("timestamp_label") or format_timestamp(float(kf.get("timestamp") or 0.0))),
+                    "state_id": str(kf.get("state_id") or ""),
+                    "in_clean_deck": (not deck_set) or (kf_idx in deck_set),
+                    "path": str(kf.get("path") or ""),
+                    "text": " | ".join(lines),
+                    "blocks": blocks,
+                }
+            )
+        return items, recognized_total, reused_total
+    except Exception as exc:
+        logger.debug("RapidOCR parallel 3-phase pipeline failed (%s); falling back to sequential OCR", exc)
+        return _run_rapid_ocr_sequence_legacy(ocr, valid_frames, deck_set)
+    finally:
+        if acquired_pool:
+            _RAPID_OCR_RUN_LOCK.release()
 
 
 def build_clean_deck_ocr_index(session: dict[str, Any], max_frames: int = 30) -> dict[str, Any]:

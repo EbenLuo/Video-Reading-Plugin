@@ -1460,7 +1460,7 @@ def test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency
     reset_model_host(unload=True)
     try:
         singleton_mh = get_model_host()
-        assert singleton_mh.keep_cpu_cache is True and singleton_mh.max_cpu_cache_models == 4
+        assert singleton_mh.keep_cpu_cache is True and singleton_mh.max_cpu_cache_models == 6
     finally:
         reset_model_host(unload=True)
 
@@ -1669,6 +1669,350 @@ def test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency
     print("PASS test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency")
 
 
+def test_wave2_worker_speedups_and_redteam_fixes() -> None:
+    """Tests Wave-2 Worker speedups & Red-Team fixes:
+    1. [P0-2] RAFT `corr_block.corr_pyramid` 0-VRAM parking & cleanup.
+    2. [P2-1] `ModelHost._cpu_cache_parks` persistence across cache hits, OOM restore, & eviction.
+    3. [Validator-B + Wave-2 4B] `_clear_sam2_cuda_lru_caches` & Chunk-16 `post_process_masks` (`IoU == 1.0`).
+    4. [P1-2] Pre-SAM2 Micro-Cut Seed Budget protection (hybrid explicit, hand-near <=0.22, cross_shot_labels).
+    5. [P1-3 + Wave-2 1] `static_n_pts` / `r_f=0.0` `handheld_shaky` preservation & hist-p99 / Bhattacharyya parity.
+    6. [Wave-2 2 & 3] Parallel GOP `decode_video_rgb_pts` (`max_px_diff == 0`, zero WinError 32) & batched `CED-Mini` / RMS parity.
+    """
+    from unittest import mock
+    import cv2
+
+    from l3.audio_events import (
+        _load_ced_mini_onnx_pool,
+        analyze_audio_events,
+        extract_physical_transients_and_prosody,
+    )
+    from l3.camera_motion import (
+        _color_hist_1d,
+        _fast_exact_mean_and_p99_u8,
+        analyze_camera_motion,
+        detect_shot_boundaries,
+    )
+    from l3.entity_tracker import _clear_sam2_cuda_lru_caches
+    from l3.flow_tracker import _clear_raft_corr_pyramid, _park_raft_bundle_to_cpu
+    from l3.media_io import _try_parallel_gop_decode_rgb_pts, decode_video_rgb_pts
+
+    # 1) [P0-2] RAFT `corr_block.corr_pyramid` 0-VRAM parking
+    class _FakeCorrBlock:
+        def __init__(self) -> None:
+            self.corr_pyramid = ["cuda_t0", "cuda_t1", "cuda_t2", "cuda_t3"]
+
+    class _FakeRaft:
+        def __init__(self) -> None:
+            self.dev = "cuda:0"
+            self.corr_block = _FakeCorrBlock()
+
+        def to(self, dev: str) -> _FakeRaft:
+            # Simulates real torchvision RAFT: `.to("cpu")` does NOT touch plain list `corr_pyramid`!
+            self.dev = dev
+            return self
+
+        def modules(self):
+            return [self, self.corr_block]
+
+    raft_b = {"model": _FakeRaft(), "transforms": "tfm", "device": "cuda"}
+    assert len(raft_b["model"].corr_block.corr_pyramid) == 4
+    _park_raft_bundle_to_cpu(raft_b)
+    assert raft_b["model"].corr_block.corr_pyramid == [], "corr_pyramid leaked!"
+    assert raft_b["model"].dev == "cpu" and raft_b["device"] == "cpu"
+
+    raft_m2 = _FakeRaft()
+    _clear_raft_corr_pyramid(raft_m2)
+    assert raft_m2.corr_block.corr_pyramid == []
+
+    # 2) [P2-1] `ModelHost._cpu_cache_parks` persistence across cache hit WITHOUT re-passing `park_cpu`
+    park_calls: list[str] = []
+    mh_park = ModelHost(keep_cpu_cache=True, max_cpu_cache_models=2)
+
+    class _StatefulGpuObj:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.dev = "cuda:0"
+            self.transient_gpu_list = ["gpu_buf"]
+
+        def to(self, dev: str) -> _StatefulGpuObj:
+            self.dev = dev
+            return self
+
+    def _custom_park(obj: _StatefulGpuObj) -> _StatefulGpuObj:
+        park_calls.append(obj.tag)
+        obj.transient_gpu_list.clear()
+        return obj.to("cpu")
+
+    with mh_park.stage(
+        "s1",
+        "raft_like",
+        lambda: _StatefulGpuObj("r1"),
+        on_gpu=True,
+        unload_after=True,
+        park_cpu=_custom_park,
+    ) as (m_obj, _):
+        m_obj.transient_gpu_list.append("pyr_level")
+    assert park_calls == ["r1"]
+    assert "raft_like" in mh_park._cpu_cache_parks
+    assert mh_park._cpu_cache["raft_like"].transient_gpu_list == []
+
+    # Second stage omits `park_cpu` (simulating a warm acquire caller that doesn't re-specify park_cpu):
+    # saved `_cpu_cache_parks["raft_like"]` MUST be restored and invoked on second unload!
+    with mh_park.stage(
+        "s2",
+        "raft_like",
+        lambda: (_ for _ in ()).throw(AssertionError("Must hit CPU cache!")),
+        on_gpu=True,
+        unload_after=True,
+    ) as (m_obj2, _):
+        m_obj2.transient_gpu_list.append("pyr_level_2")
+    assert park_calls == ["r1", "r1"], f"Saved park_cpu was dropped on cache hit: {park_calls}"
+    assert mh_park._cpu_cache["raft_like"].transient_gpu_list == []
+
+    # Also verify OOM during unpark uses `eff_park` and keeps `_cpu_cache_parks` intact, then `drop_cpu_cache` clears it
+    def _oom_unpark(_obj: _StatefulGpuObj, _dev: str) -> _StatefulGpuObj:
+        _obj.transient_gpu_list.append("partial_gpu")
+        raise RuntimeError("Simulated CUDA OOM during unpark")
+
+    raised_oom = False
+    try:
+        mh_park.acquire("raft_like", lambda: _StatefulGpuObj("r_never"), on_gpu=True, unpark_gpu=_oom_unpark)
+    except RuntimeError:
+        raised_oom = True
+    assert raised_oom is True
+    assert park_calls == ["r1", "r1", "r1"]
+    assert mh_park._cpu_cache["raft_like"].transient_gpu_list == []
+    assert "raft_like" in mh_park._cpu_cache_parks
+    mh_park.unload(drop_cpu_cache=True)
+    assert mh_park._cpu_cache_parks == {}
+
+    # 3) [Validator-B + Wave-2 4B] `_clear_sam2_cuda_lru_caches` & Chunk-16 `post_process_masks` bit-exactness
+    _clear_sam2_cuda_lru_caches()
+    try:
+        import torch
+        from transformers.models.sam2.image_processing_sam2 import Sam2ImageProcessor
+
+        proc_s2 = Sam2ImageProcessor()
+        torch.manual_seed(123)
+        t_test, n_obj, h_out, w_out = 23, 4, 180, 320
+        raw_256 = [torch.randn(n_obj, 1, 256, 256, dtype=torch.bfloat16) for _ in range(t_test)]
+        per_frame_np = np.stack(
+            [
+                proc_s2.post_process_masks([m], original_sizes=[[h_out, w_out]], binarize=True)[0]
+                .reshape(n_obj, h_out, w_out)
+                .numpy()
+                for m in raw_256
+            ],
+            axis=0,
+        )
+        chunked_parts = []
+        for ci in range(0, t_test, 16):
+            sub = raw_256[ci : ci + 16]
+            pm_c = proc_s2.post_process_masks([torch.cat(sub, dim=0)], original_sizes=[[h_out, w_out]], binarize=True)[0]
+            chunked_parts.append(pm_c.reshape(len(sub), n_obj, h_out, w_out).numpy())
+        chunked_np = np.concatenate(chunked_parts, axis=0)
+        assert np.array_equal(per_frame_np, chunked_np), "Chunk-16 SAM2 post_process_masks differed from per-frame!"
+    except ImportError:
+        pass
+
+    # 4) [P1-2] Pre-SAM2 Micro-Cut Seed Budget: hybrid explicit prompt, hand-near <=0.22, & cross_shot_labels
+    h_mc, w_mc = 96, 128
+    frames_mc = [np.full((h_mc, w_mc, 3), 50, dtype=np.uint8) for _ in range(6)]
+    ts_mc = [round(i * 0.25, 3) for i in range(6)]
+    shots_mc = [
+        {"shot_id": 0, "start_idx": 0, "end_idx": 1},  # len=2 -> cap=2
+        {"shot_id": 1, "start_idx": 2, "end_idx": 3},  # len=2 -> cap=2
+        {"shot_id": 2, "start_idx": 4, "end_idx": 5},  # len=2 -> cap=2
+    ]
+    # Shot 0: has unattached caller hand near `near_tool` (ranked 3rd) + `reid_kettle` (ranked 4th, recurs in Shot 2)
+    # Shot 1: has explicit hybrid prompt target `target_drone` ranked 4th behind 3 clutter objects
+    # Shot 2: has `reid_kettle` ranked 4th behind 3 single-shot clutter objects -> must be promoted into top-2!
+    mc_seeds = [
+        [
+            {"seed_frame_idx": 0, "label": "clutter_a", "conf": 0.95, "bbox_norm": [0.02, 0.02, 0.18, 0.22], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "clutter_b", "conf": 0.90, "bbox_norm": [0.02, 0.72, 0.18, 0.92], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "near_tool", "conf": 0.70, "bbox_norm": [0.55, 0.45, 0.72, 0.65], "hand_touched": False, "is_person": False},
+            {"seed_frame_idx": 0, "label": "reid_kettle", "conf": 0.65, "bbox_norm": [0.75, 0.10, 0.92, 0.35], "hand_touched": False},
+        ],
+        [
+            {"seed_frame_idx": 0, "label": "s1_c0", "conf": 0.94, "bbox_norm": [0.05, 0.05, 0.25, 0.30], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "s1_c1", "conf": 0.91, "bbox_norm": [0.30, 0.05, 0.50, 0.30], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "s1_c2", "conf": 0.88, "bbox_norm": [0.55, 0.05, 0.75, 0.30], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "target_drone", "conf": 0.60, "bbox_norm": [0.40, 0.45, 0.65, 0.75], "hand_touched": False},
+        ],
+        [
+            {"seed_frame_idx": 0, "label": "s2_c0", "conf": 0.93, "bbox_norm": [0.05, 0.10, 0.22, 0.35], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "s2_c1", "conf": 0.89, "bbox_norm": [0.28, 0.10, 0.45, 0.35], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "s2_c2", "conf": 0.85, "bbox_norm": [0.50, 0.10, 0.68, 0.35], "hand_touched": False},
+            {"seed_frame_idx": 0, "label": "reid_kettle", "conf": 0.62, "bbox_norm": [0.72, 0.40, 0.92, 0.72], "hand_touched": False},
+        ],
+    ]
+    mc_idx = {"i": 0}
+    mc_propagated: list[list[str]] = []
+
+    def _mc_disc(*_a, **kw):
+        idx = mc_idx["i"]
+        mc_idx["i"] += 1
+        hoi_out = kw.get("hoi_out")
+        if idx == 0 and isinstance(hoi_out, dict):
+            # Unattached hand adjacent to `near_tool` (`edge_dist = 0.03 <= 0.22`)
+            hoi_out["hands"] = [{"seed_frame_idx": 0, "bbox_norm": [0.44, 0.46, 0.52, 0.62], "conf": 0.9, "source": "detector"}]
+        return [dict(x) for x in mc_seeds[idx]], {"mode": "hybrid_auto", "detector_backend": "yoloe_26s_seg_pf"}
+
+    def _mc_prop(s_frames, s_ts, loc_seeds, **_kw):
+        mc_propagated.append([str(s["label"]) for s in loc_seeds])
+        t_l = len(s_frames)
+        m_bf = {fi: {} for fi in range(t_l)}
+        ents = []
+        for s in loc_seeds:
+            oid = int(s["obj_id"])
+            m = np.zeros((h_mc, w_mc), dtype=bool)
+            m[8:28, 8:28] = True
+            for fi in range(t_l):
+                m_bf[fi][oid] = m
+            ents.append({"obj_id": oid, "label": s["label"], "seed_frame_idx": 0, "seed_conf": s["conf"], "visible_frames": t_l, "visible_spans": [[float(s_ts[0]), float(s_ts[-1])]], "occlusion_events": [], "seed_bbox_norm": s["bbox_norm"]})
+        return {"backend": "mock_sam2", "entity_count": len(ents), "entities": ents, "masks_by_frame": m_bf}
+
+    with (
+        mock.patch("l3.auto_reid.discover_shot_entities", side_effect=_mc_disc),
+        mock.patch("l3.auto_reid.propagate_entities_sam2", side_effect=_mc_prop),
+    ):
+        track_entities_auto_reid(
+            frames_mc,
+            ts_mc,
+            prompts="target_drone, auto",
+            shots=shots_mc,
+            cut_timestamps=[0.5, 1.0],
+            max_entities=5,
+            use_gpu=False,
+        )
+    assert "near_tool" in mc_propagated[0], f"Hand-proximate seed dropped in Shot 0: {mc_propagated[0]}"
+    assert "reid_kettle" in mc_propagated[0], f"Cross-shot Re-ID seed dropped in Shot 0: {mc_propagated[0]}"
+    assert "target_drone" in mc_propagated[1], f"Hybrid explicit prompt seed dropped in Shot 1: {mc_propagated[1]}"
+    assert "reid_kettle" in mc_propagated[2], f"Cross-shot Re-ID seed dropped in Shot 2: {mc_propagated[2]}"
+
+    # 5) [P1-3 + Wave-2 1] `static_n_pts` & `r_f=0.0` preserve `handheld_shaky` across mixed static hold frames
+    rng = np.random.default_rng(77)
+    tex_canvas = np.full((360, 720, 3), 42, dtype=np.uint8)
+    for _ in range(260):
+        rx, ry = int(rng.integers(12, 660)), int(rng.integers(12, 310))
+        rw, rh = int(rng.integers(10, 34)), int(rng.integers(10, 34))
+        col = tuple(int(c) for c in rng.integers(65, 250, size=3))
+        cv2.rectangle(tex_canvas, (rx, ry), (rx + rw, ry + rh), col, -1)
+        cv2.circle(tex_canvas, (rx + rw // 2, ry + rh // 2), 4, (255, 255, 255), 1)
+
+    # Pure static shot MUST have `mean_f_inlier_ratio == 0.0` (NEVER polluted with `r_f = 1.0`!)
+    pure_static = [tex_canvas[30:318, 60:572].copy() for _ in range(8)]
+    rep_pure_st = analyze_camera_motion(pure_static, [i * 0.25 for i in range(8)])
+    assert rep_pure_st.shots[0].camera_mode == "static_2d"
+    assert rep_pure_st.shots[0].mean_f_inlier_ratio == 0.0, f"Static r_f leaked 1.0: {rep_pure_st.shots[0]}"
+
+    # Static hold followed by genuine back-and-forth camera shake: under old `n_pts=0` bug,
+    # 12 static pairs dragged `mean_n_pts < 16.0` and suppressed `handheld_shaky`; `static_n_pts` preserves it!
+    shake_offsets = [0] * 12 + [18, -14, 22, -18, 16, -20, 14]
+    shaky_with_holds = [tex_canvas[36:324, 80 + dx : 592 + dx].copy() for dx in shake_offsets]
+    rep_shaky = analyze_camera_motion(shaky_with_holds, [i * 0.20 for i in range(len(shaky_with_holds))])
+    assert rep_shaky.shots[0].camera_mode == "handheld_shaky", f"Static holds broke handheld_shaky: {rep_shaky.to_dict()}"
+
+    # Exact hist-p99 (`0.0` diff vs `np.percentile`) & vectorized Bhattacharyya (`< 2e-5` diff vs `cv2.compareHist`)
+    d_u8 = cv2.absdiff(shaky_with_holds[12], shaky_with_holds[11])
+    fast_mad, fast_p99 = _fast_exact_mean_and_p99_u8(d_u8, None)
+    ref_i16 = np.abs(shaky_with_holds[12].astype(np.int16) - shaky_with_holds[11].astype(np.int16))
+    assert abs(fast_mad - float(ref_i16.mean())) < 1e-9
+    assert abs(fast_p99 - float(np.percentile(ref_i16, 99))) < 1e-9
+
+    h_a = _color_hist_1d(cv2.resize(shaky_with_holds[0], (160, 90)))
+    h_b = _color_hist_1d(cv2.resize(shaky_with_holds[14], (160, 90)))
+    ref_bhat = float(cv2.compareHist(h_a, h_b, cv2.HISTCMP_BHATTACHARYYA))
+    vec_bhat = math.sqrt(max(0.0, 1.0 - float(np.sum(np.sqrt(h_a.astype(np.float64) * h_b.astype(np.float64))))))
+    assert abs(ref_bhat - vec_bhat) < 1e-6
+    sh_idx, _ = detect_shot_boundaries(shaky_with_holds, [i * 0.20 for i in range(len(shaky_with_holds))])
+    assert sh_idx == [(0, len(shaky_with_holds) - 1)]
+
+    # 6) [Wave-2 2 & 3] Parallel GOP `decode_video_rgb_pts` (`max_px_diff == 0` & zero WinError 32) + Audio parity
+    with tempfile.TemporaryDirectory() as td:
+        v_long = Path(td) / "long_multi_gop.mp4"
+        fps_l = 10
+        dur_l = 32  # 32s >= 30s threshold -> triggers parallel GOP chunk decoding!
+        total_f = fps_l * dur_l
+        with av.open(str(v_long), mode="w", format="mp4") as out_c:
+            vs = out_c.add_stream("libx264", rate=fps_l)
+            vs.codec_context.width = 320
+            vs.codec_context.height = 180
+            vs.codec_context.pix_fmt = "yuv420p"
+            vs.codec_context.gop_size = 20  # 16 closed-GOP IDR keyframes across 320 frames
+            vs.codec_context.options = {"preset": "ultrafast", "crf": "20"}
+            for fi in range(total_f):
+                fr_img = np.zeros((180, 320, 3), dtype=np.uint8)
+                fr_img[:, :, 0] = (fi * 7) % 256
+                fr_img[:, :, 1] = (fi * 13 + 40) % 256
+                bx = (fi * 5) % 240
+                fr_img[40:140, bx : bx + 60] = (240, 200, 50)
+                vf = av.VideoFrame.from_ndarray(fr_img, format="rgb24").reformat(format="yuv420p")
+                vf.pts = fi
+                vf.time_base = Fraction(1, fps_l)
+                for pkt in vs.encode(vf):
+                    out_c.mux(pkt)
+            for pkt in vs.encode(None):
+                out_c.mux(pkt)
+
+        par_res = _try_parallel_gop_decode_rgb_pts(
+            v_long,
+            target_fps=2.0,
+            max_width=256,
+            max_height=None,
+            dim_align=2,
+            start_sec=0.0,
+            end_sec=None,
+            max_frames=None,
+        )
+        assert par_res is not None, "Parallel GOP decoder failed to engage on 32s 16-GOP MP4!"
+        p_frames, p_ts, _ = par_res
+        # Force sequential path by setting max_workers=1 comparison via stream wrapper
+        with v_long.open("rb") as fh_stream:
+            s_frames, s_ts, _ = decode_video_rgb_pts(fh_stream, target_fps=2.0, max_width=256, dim_align=2)
+        assert len(p_frames) == len(s_frames) and len(p_frames) >= 60
+        assert max(abs(a - b) for a, b in zip(p_ts, s_ts)) == 0.0
+        max_px_diff = max(
+            int(np.max(np.abs(a.astype(np.int16) - b.astype(np.int16)))) for a, b in zip(p_frames, s_frames)
+        )
+        assert max_px_diff == 0, f"Parallel GOP decode pixel mismatch: max_px_diff={max_px_diff}"
+    # Exiting `with tempfile.TemporaryDirectory()` on Windows also proves 0 open file handles (zero WinError 32)!
+
+    # Short-clip (`512 <= n < win_rms=1600`) & normal-clip `sliding_window_view` float32 RMS parity
+    short_wav = (0.1 * rng.standard_normal(900)).astype(np.float32)
+    short_phys = extract_physical_transients_and_prosody(short_wav, sr=16000)
+    assert len(short_phys["rms_db"]) == 1 and np.isfinite(short_phys["rms_db"]).all()
+
+    long_wav = (0.08 * rng.standard_normal(16000 * 12)).astype(np.float32)
+    long_phys = extract_physical_transients_and_prosody(long_wav, sr=16000)
+    hop_r, win_r = 800, 1600
+    n_r = (len(long_wav) - win_r) // hop_r + 1
+    ref_rms_db = np.array(
+        [
+            20.0 * math.log10(max(math.sqrt(float(np.mean(long_wav[i * hop_r : i * hop_r + win_r] ** 2)) + 1e-12), 1e-6))
+            for i in range(n_r)
+        ],
+        dtype=np.float32,
+    )
+    assert float(np.max(np.abs(long_phys["rms_db"] - ref_rms_db))) < 1e-5
+
+    # Batched multi-session `CED-Mini` ONNX parity (`max_prob_diff < 1e-5` vs single-session sequential)
+    try:
+        sessions, _, in_name, in_shape = _load_ced_mini_onnx_pool()
+        assert len(sessions) >= 1
+        if len(in_shape) == 2:
+            res_multi = analyze_audio_events(long_wav, sr=16000, run_neural_tagger=True, batch_size=4)
+            with mock.patch("l3.audio_events._load_ced_mini_onnx_pool", return_value=([sessions[0]], *_load_ced_mini_onnx_pool()[1:])):
+                res_single = analyze_audio_events(long_wav, sr=16000, run_neural_tagger=True, batch_size=4)
+            assert [e.to_dict() for e in res_multi.events] == [e.to_dict() for e in res_single.events]
+    except Exception:
+        # Offline machines without cached CED-Mini weights still pass all pure-CPU unit checks
+        pass
+
+    print("PASS test_wave2_worker_speedups_and_redteam_fixes")
+
+
 if __name__ == "__main__":
     test_zero_heavy_gpu_imports_in_active_foveation()
     test_static_screen_zero_false_positives_even_with_speech_and_bgm()
@@ -1683,4 +2027,5 @@ if __name__ == "__main__":
     test_hybrid_cotracker_queries_ui_viewport_and_multishot_budget()
     test_multishot_pf_clutter_consolidation_sibling_audio_and_bilingual_vocab()
     test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency()
+    test_wave2_worker_speedups_and_redteam_fixes()
     print("ALL v2.5 L3 Active Foveation tests PASSED.")

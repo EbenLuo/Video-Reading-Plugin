@@ -11,6 +11,7 @@ Audit-hardened Blackwell sm_120 zero-compile design:
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import os
@@ -1057,7 +1058,7 @@ def _clear_method_lru_cache(fn: Any) -> None:
 
 
 def _clear_sam2_cuda_lru_caches() -> None:
-    """Clears HF SAM 2.1 module-level `@compile_compatible_method_lru_cache` CUDA sine position tables (~32.5 MB alloc)."""
+    """Clears HF SAM 2.1 module-level `@compile_compatible_method_lru_cache` CUDA sine/preprocess tables (~32.5 MB alloc)."""
     try:
         from transformers.models.sam2.modeling_sam2 import Sam2SinePositionEmbedding
 
@@ -1068,6 +1069,12 @@ def _clear_sam2_cuda_lru_caches() -> None:
         from transformers.models.sam2_video.modeling_sam2_video import Sam2VideoPositionEmbeddingSine
 
         _clear_method_lru_cache(getattr(Sam2VideoPositionEmbeddingSine, "build_sine_position_embedding", None))
+    except Exception:
+        pass
+    try:
+        from transformers.image_processing_backends import TorchvisionBackend
+
+        _clear_method_lru_cache(getattr(TorchvisionBackend, "_fuse_mean_std_and_rescale_factor", None))
     except Exception:
         pass
 
@@ -1591,7 +1598,9 @@ def propagate_entities_sam2(
                     latest_fi = max(by_fi.keys()) if by_fi else 0
 
                     def _run_sam2_session(state_dev: str, cache_sz: int) -> None:
-                        session_loc = out_loc = pm_loc = None
+                        session_loc = out_loc = None
+                        fwd_buf: list[tuple[int, Any]] = []
+                        rev_buf: list[tuple[int, Any]] = []
                         use_cuda_vid = state_dev == "cuda" and t_len <= 28
                         try:
                             session_loc = proc.init_video_session(
@@ -1620,60 +1629,87 @@ def propagate_entities_sam2(
 
                             # Forward propagation from earliest seed frame + reverse propagation from latest seed frame
                             # so late-seeded objects (e.g. frame n//3 when obj #1 was at frame 0) also get full history!
-                            ordered_oids = list(session_loc.obj_ids)
-                            for out_loc in model.propagate_in_video_iterator(session_loc, start_frame_idx=earliest_fi):
-                                fi = int(out_loc.frame_idx)
-                                pm_loc = proc.post_process_masks(
-                                    [out_loc.pred_masks],
+                            # Chunk-16 GPU-batched `post_process_masks` (`IoU == 1.000000`, 0 differing pixels)
+                            # eliminates per-frame `.cpu()` CUDA stream syncs while capping transient buffer VRAM.
+                            ordered_oids = [int(x) for x in session_loc.obj_ids]
+                            num_oids = len(ordered_oids)
+
+                            def _flush_sam2_mask_chunk(
+                                chunk_items: list[tuple[int, Any]],
+                                *,
+                                is_reverse: bool,
+                            ) -> None:
+                                if not chunk_items or num_oids == 0:
+                                    chunk_items.clear()
+                                    return
+                                cat_in = torch.cat([m for _, m in chunk_items], dim=0)
+                                pm_bool = proc.post_process_masks(
+                                    [cat_in],
                                     original_sizes=[[h, w]],
                                     binarize=True,
-                                )[0]  # (num_obj, 1, H, W)
-                                pm_np = pm_loc.detach().cpu().numpy()
-                                for oi, oid in enumerate(ordered_oids):
-                                    if oi < pm_np.shape[0]:
-                                        m = pm_np[oi]
-                                        if m.ndim == 3:
-                                            m = m[0]
-                                        oid_i = int(oid)
-                                        if fi >= seed_fi_by_oid.get(oid_i, 0):
-                                            masks_by_frame[fi][oid_i] = m.astype(bool)
+                                )[0]
+                                pm_np = (
+                                    pm_bool.reshape(len(chunk_items), num_oids, h, w)
+                                    .detach()
+                                    .cpu()
+                                    .numpy()
+                                    .astype(bool, copy=False)
+                                )
+                                del cat_in, pm_bool
+                                for bi, (fi_c, _) in enumerate(chunk_items):
+                                    frame_masks = pm_np[bi]
+                                    for oi, oid_i in enumerate(ordered_oids):
+                                        seed_fi = seed_fi_by_oid.get(oid_i, 0)
+                                        if (not is_reverse and fi_c >= seed_fi) or (
+                                            is_reverse and (fi_c < seed_fi or oid_i not in masks_by_frame[fi_c])
+                                        ):
+                                            masks_by_frame[fi_c][oid_i] = frame_masks[oi]
+                                chunk_items.clear()
+
+                            for out_loc in model.propagate_in_video_iterator(session_loc, start_frame_idx=earliest_fi):
+                                fwd_buf.append((int(out_loc.frame_idx), out_loc.pred_masks.detach()))
+                                if len(fwd_buf) >= 16:
+                                    _flush_sam2_mask_chunk(fwd_buf, is_reverse=False)
+                            _flush_sam2_mask_chunk(fwd_buf, is_reverse=False)
 
                             if latest_fi > 0:
                                 for out_loc in model.propagate_in_video_iterator(
                                     session_loc, start_frame_idx=latest_fi, reverse=True
                                 ):
-                                    fi = int(out_loc.frame_idx)
-                                    pm_loc = proc.post_process_masks(
-                                        [out_loc.pred_masks],
-                                        original_sizes=[[h, w]],
-                                        binarize=True,
-                                    )[0]
-                                    pm_np = pm_loc.detach().cpu().numpy()
-                                    for oi, oid in enumerate(ordered_oids):
-                                        if oi < pm_np.shape[0]:
-                                            oid_i = int(oid)
-                                            if fi < seed_fi_by_oid.get(oid_i, 0) or oid_i not in masks_by_frame[fi]:
-                                                m = pm_np[oi]
-                                                if m.ndim == 3:
-                                                    m = m[0]
-                                                masks_by_frame[fi][oid_i] = m.astype(bool)
+                                    rev_buf.append((int(out_loc.frame_idx), out_loc.pred_masks.detach()))
+                                    if len(rev_buf) >= 16:
+                                        _flush_sam2_mask_chunk(rev_buf, is_reverse=True)
+                                _flush_sam2_mask_chunk(rev_buf, is_reverse=True)
                         finally:
-                            if session_loc is not None and hasattr(session_loc, "reset_inference_session"):
+                            fwd_buf.clear()
+                            rev_buf.clear()
+                            if session_loc is not None:
+                                if hasattr(session_loc, "reset_inference_session"):
+                                    try:
+                                        session_loc.reset_inference_session()
+                                    except Exception:
+                                        pass
+                                pf = getattr(session_loc, "processed_frames", None)
+                                if isinstance(pf, dict):
+                                    pf.clear()
                                 try:
-                                    session_loc.reset_inference_session()
+                                    session_loc.processed_frames = None
                                 except Exception:
                                     pass
-                            del session_loc, out_loc, pm_loc
+                            del session_loc, out_loc
 
                     used_state_dev = "cuda" if t_len <= 48 else "cpu"
                     used_cache_sz = (min(t_len, 28) if latest_fi > 0 else 2) if t_len <= 48 else 1
                     try:
                         with torch.inference_mode():
+                            retry_cpu_state = False
                             try:
                                 _run_sam2_session(used_state_dev, used_cache_sz)
                             except torch.cuda.OutOfMemoryError:
                                 if used_state_dev == "cpu":
                                     raise
+                                retry_cpu_state = True
+                            if retry_cpu_state:
                                 logger.warning(
                                     "SAM 2.1 CUDA inference_state OOM on %d frames; retrying with CPU state offload",
                                     t_len,

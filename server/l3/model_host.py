@@ -141,6 +141,7 @@ class ModelHost:
         self._active_unpark_gpu: Callable[[Any, str], Any] | None = None
         self._cpu_cache: OrderedDict[str, Any] = OrderedDict()
         self._cpu_cache_cleanups: dict[str, Callable[[Any], None]] = {}
+        self._cpu_cache_parks: dict[str, Callable[[Any], Any]] = {}
         self._cpu_cache_unparks: dict[str, Callable[[Any, str], Any]] = {}
         self._gpu_stage_depth: int = 0
         self._gpu_stage_model: str | None = None
@@ -319,6 +320,7 @@ class ModelHost:
     def _evict_cpu_cache_entry(self, name: str) -> None:
         ev_model = self._cpu_cache.pop(name, None)
         ev_cleanup = self._cpu_cache_cleanups.pop(name, None)
+        self._cpu_cache_parks.pop(name, None)
         self._cpu_cache_unparks.pop(name, None)
         if ev_model is None:
             return
@@ -378,6 +380,10 @@ class ModelHost:
                             self._cpu_cache_cleanups[name] = cleanup
                         else:
                             self._cpu_cache_cleanups.pop(name, None)
+                        if park_cpu is not None:
+                            self._cpu_cache_parks[name] = park_cpu
+                        else:
+                            self._cpu_cache_parks.pop(name, None)
                         if unpark_gpu is not None:
                             self._cpu_cache_unparks[name] = unpark_gpu
                         else:
@@ -397,6 +403,7 @@ class ModelHost:
                     self._evict_cpu_cache_entry(cached_name)
                 self._cpu_cache.clear()
                 self._cpu_cache_cleanups.clear()
+                self._cpu_cache_parks.clear()
                 self._cpu_cache_unparks.clear()
 
             self._flush_cuda_cache()
@@ -430,8 +437,10 @@ class ModelHost:
             if on_gpu and name in self._cpu_cache:
                 cached = self._cpu_cache.pop(name)
                 saved_cleanup = self._cpu_cache_cleanups.pop(name, None)
+                saved_park = self._cpu_cache_parks.pop(name, None)
                 saved_unpark = self._cpu_cache_unparks.pop(name, None)
                 eff_cleanup = cleanup if cleanup is not None else saved_cleanup
+                eff_park = park_cpu if park_cpu is not None else saved_park
                 eff_unpark = unpark_gpu if unpark_gpu is not None else saved_unpark
                 target_dev = f"cuda:{self.device_index}"
                 try:
@@ -443,12 +452,14 @@ class ModelHost:
                 except Exception:
                     # Put back safely on CPU and flush partial CUDA allocations before re-raising
                     try:
-                        restored = park_cpu(cached) if park_cpu is not None else self._move_to_device(cached, "cpu", strict=False)
+                        restored = eff_park(cached) if eff_park is not None else self._move_to_device(cached, "cpu", strict=False)
                     except Exception:
                         restored = self._move_to_device(cached, "cpu", strict=False)
                     self._cpu_cache[name] = restored
                     if eff_cleanup is not None:
                         self._cpu_cache_cleanups[name] = eff_cleanup
+                    if eff_park is not None:
+                        self._cpu_cache_parks[name] = eff_park
                     if eff_unpark is not None:
                         self._cpu_cache_unparks[name] = eff_unpark
                     self._enforce_cpu_cache_limit()
@@ -457,7 +468,7 @@ class ModelHost:
                 self._active_name = name
                 self._active_model = moved
                 self._active_cleanup = eff_cleanup
-                self._active_park_cpu = park_cpu
+                self._active_park_cpu = eff_park
                 self._active_unpark_gpu = eff_unpark
                 return moved
 
@@ -648,11 +659,11 @@ def get_model_host() -> ModelHost:
             if _GLOBAL_HOST is None:
                 raw_keep = os.environ.get("L3_KEEP_CPU_CACHE", "1").strip().lower()
                 keep_cpu = raw_keep not in ("0", "false", "no", "off")
-                raw_max = os.environ.get("L3_MAX_CPU_CACHE_MODELS", "4").strip()
+                raw_max = os.environ.get("L3_MAX_CPU_CACHE_MODELS", "6").strip()
                 try:
                     max_models = max(1, int(raw_max))
                 except ValueError:
-                    max_models = 4
+                    max_models = 6
                 _GLOBAL_HOST = ModelHost(keep_cpu_cache=keep_cpu, max_cpu_cache_models=max_models)
     return _GLOBAL_HOST
 

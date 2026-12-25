@@ -876,8 +876,19 @@ def _get_cached_whisper_model(
     compute_type: str,
     cpu_threads: int,
 ) -> Any:
-    """Returns a cached `WhisperModel` instance (LRU-bounded to 2 models) to eliminate 1.5-3.0s disk reloads."""
-    key = (model_name, device, compute_type)
+    """Returns a cached `WhisperModel` instance on CPU (LRU-bounded to 2 models) to eliminate 1.5-3.0s disk reloads.
+
+    Skips caching when `device != "cpu"` (e.g. `"cuda"`) so Host Python never permanently pins GPU VRAM away from L3 Worker.
+    """
+    dev_norm = (device or "cpu").strip().lower() or "cpu"
+    if dev_norm != "cpu":
+        return whisper_cls(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=cpu_threads,
+        )
+    key = (model_name, dev_norm, compute_type)
     with _WHISPER_CACHE_LOCK:
         cached = _WHISPER_MODEL_CACHE.get(key)
         if cached is not None:
@@ -1010,20 +1021,25 @@ def _transcribe_with_local_whisper(
         segments_iter, info = model.transcribe(audio_input, vad_filter=False, **transcribe_kwargs)
 
     raw_cues: list[dict[str, Any]] = []
-    for seg in segments_iter:
-        txt = (seg.text or "").strip()
-        if not txt:
-            continue
-        sub_cues = split_long_asr_segment(
-            start=float(seg.start),
-            end=float(seg.end),
-            text=txt,
-            words=getattr(seg, "words", None),
-        )
-        raw_cues.extend(sub_cues)
+    try:
+        for seg in segments_iter:
+            txt = (seg.text or "").strip()
+            if not txt:
+                continue
+            sub_cues = split_long_asr_segment(
+                start=float(seg.start),
+                end=float(seg.end),
+                text=txt,
+                words=getattr(seg, "words", None),
+            )
+            raw_cues.extend(sub_cues)
+        lang = getattr(info, "language", "auto") or "auto"
+    finally:
+        if whisper_device.strip().lower() != "cpu":
+            del segments_iter
+            del model
 
     cues = deduplicate_and_compact_cues(raw_cues)
-    lang = getattr(info, "language", "auto") or "auto"
     return cues, f"faster_whisper_{selected_model}", lang
 
 

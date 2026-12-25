@@ -264,6 +264,46 @@ def _render_flow_overlay(
     return _save_rgb_jpeg(panel, out_path, quality=90)
 
 
+def _clear_raft_corr_pyramid(model: Any) -> None:
+    """Clears transient 4D CUDA correlation-pyramid tensors (~246 MB) retained on `model.corr_block.corr_pyramid`."""
+    if model is None:
+        return
+    corr_blk = getattr(model, "corr_block", None)
+    if corr_blk is not None and hasattr(corr_blk, "corr_pyramid"):
+        pyr = getattr(corr_blk, "corr_pyramid", None)
+        if isinstance(pyr, list):
+            pyr.clear()
+        try:
+            corr_blk.corr_pyramid = []
+        except Exception:
+            pass
+    if hasattr(model, "modules"):
+        for mod in model.modules():
+            if mod is not corr_blk and hasattr(mod, "corr_pyramid"):
+                pyr_m = getattr(mod, "corr_pyramid", None)
+                if isinstance(pyr_m, list):
+                    pyr_m.clear()
+                try:
+                    mod.corr_pyramid = []
+                except Exception:
+                    pass
+
+
+def _park_raft_bundle_to_cpu(bundle: Any) -> Any:
+    """Parks `torchvision/raft_small` on CPU with 0 MB leaked VRAM by clearing `corr_pyramid` first."""
+    if isinstance(bundle, dict):
+        mdl = bundle.get("model")
+        _clear_raft_corr_pyramid(mdl)
+        if mdl is not None and hasattr(mdl, "to"):
+            bundle["model"] = mdl.to("cpu")
+        bundle["device"] = "cpu"
+    else:
+        _clear_raft_corr_pyramid(bundle)
+        if hasattr(bundle, "to"):
+            bundle = bundle.to("cpu")
+    return bundle
+
+
 def _load_raft_small(device: str = "cuda") -> Any:
     import torch
     from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
@@ -340,6 +380,7 @@ def compute_dense_residual_flow(
                     lambda: _load_raft_small("cuda"),
                     on_gpu=True,
                     unload_after=True,
+                    park_cpu=_park_raft_bundle_to_cpu,
                 ) as (bundle, rep):
                     model = bundle["model"]
                     tfm = bundle["transforms"]
@@ -364,6 +405,7 @@ def compute_dense_residual_flow(
                                 del b1, b2, t1, t2, pred_list
                                 b1 = b2 = t1 = t2 = pred_list = None
                     finally:
+                        _clear_raft_corr_pyramid(model)
                         del b1, b2, t1, t2, pred_list, model, tfm, bundle
                 backend = "torchvision_raft_small_cuda"
                 vram_report = rep.to_dict()

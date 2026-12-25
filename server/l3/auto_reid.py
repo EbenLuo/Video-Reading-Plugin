@@ -2453,10 +2453,27 @@ def track_entities_auto_reid(
 
     # Step 2: Run SAM 2.1 propagation per shot (keep SAM 2.1 warm across shots, unload ONCE after last shot!)
     # Pre-SAM2 Micro-Cut Seed Budget on >=3-shot prompt-free/hybrid clips: caps non-HOI seeds by shot length
-    # (`shot_len <= 3` -> 2, `4..6` -> 3, `>=7` -> min(max_entities, 4)) while ALWAYS keeping all `hand_touched`
-    # HOI seeds up to `max_entities`, avoiding 10+ seconds propagating throwaway micro-cut clutter.
+    # (`shot_len <= 3` -> 2, `4..6` -> 3, `>=7` -> min(max_entities, 4)) while ALWAYS protecting:
+    # (a) all `hand_touched` HOI seeds, (b) explicit user prompt labels in `hybrid_auto`,
+    # (c) hand-proximate non-person seeds (`edge_dist <= 0.22`) when unattached hands exist in `shot_hoi_by_sid`,
+    # and (d) specific labels recurring across >=2 distinct shots (`cross_shot_labels`, preserving `A -> B -> A` Re-ID!).
     if n_shots >= 3 and discovery_mode != "explicit_prompt" and seed_overrides_by_shot is None:
         max_e_cap = max(1, int(max_entities))
+        explicit_lbls_b: set[str] = (
+            {p.strip().lower() for p in parse_entity_prompts(prompts) if p.strip()}
+            if discovery_mode == "hybrid_auto"
+            else set()
+        )
+        shots_by_specific_lbl: dict[str, set[int]] = {}
+        for sid_c, seeds_c in per_shot_seeds.items():
+            for sc in seeds_c or []:
+                lbl_c = str(sc.get("label") or "").strip().lower()
+                if lbl_c and lbl_c not in GENERIC_ENTITY_LABELS:
+                    shots_by_specific_lbl.setdefault(lbl_c, set()).add(int(sid_c))
+        cross_shot_labels: set[str] = {
+            lbl_c for lbl_c, sids_c in shots_by_specific_lbl.items() if len(sids_c) >= 2
+        }
+
         for sh_b in shot_ranges:
             sid_b = int(sh_b["shot_id"])
             cur_s_b = per_shot_seeds.get(sid_b) or []
@@ -2468,8 +2485,61 @@ def track_entities_auto_reid(
                 continue
             hoi_s_b = [s for s in cur_s_b if s.get("hand_touched")][:max_e_cap]
             other_s_b = [s for s in cur_s_b if not s.get("hand_touched")]
-            rem_b = max(0, shot_cap_b - len(hoi_s_b))
-            keep_ids_b = {id(s) for s in hoi_s_b} | {id(s) for s in other_s_b[:rem_b]}
+
+            sh_hoi_tup_b = shot_hoi_by_sid.get(sid_b)
+            sh_hand_boxes_b: list[list[float]] = []
+            if sh_hoi_tup_b and len(sh_hoi_tup_b) >= 1:
+                for hd_b in sh_hoi_tup_b[0] or []:
+                    if isinstance(hd_b, dict):
+                        hd_bn = _sanitize_box_norm(hd_b.get("bbox_norm"))
+                        if hd_bn is not None:
+                            sh_hand_boxes_b.append(hd_bn)
+            has_unattached_hands_b = False
+            if sh_hand_boxes_b:
+                hoi_boxes_b = [
+                    bn_h
+                    for hs in hoi_s_b
+                    for bn_h in [_sanitize_box_norm(hs.get("bbox_norm"))]
+                    if bn_h is not None
+                ]
+                has_unattached_hands_b = any(
+                    not any(_box_edge_distance(bn_h, hd_bn) <= 0.12 for bn_h in hoi_boxes_b)
+                    for hd_bn in sh_hand_boxes_b
+                )
+
+            protected_s_b: list[dict[str, Any]] = list(hoi_s_b)
+            after_explicit_b: list[dict[str, Any]] = []
+            for s in other_s_b:
+                lbl_s = str(s.get("label") or "").strip().lower()
+                if explicit_lbls_b and lbl_s in explicit_lbls_b and len(protected_s_b) < max_e_cap:
+                    protected_s_b.append(s)
+                else:
+                    after_explicit_b.append(s)
+
+            remaining_other_b: list[dict[str, Any]] = []
+            person_nouns_b = {"person", "man", "woman", "boy", "girl", "human", "child", "people"}
+            for s in after_explicit_b:
+                lbl_s = str(s.get("label") or "").strip().lower()
+                is_hand_near = False
+                if (
+                    has_unattached_hands_b
+                    and not s.get("is_person")
+                    and lbl_s not in person_nouns_b
+                    and len(protected_s_b) < max_e_cap
+                ):
+                    s_bn = _sanitize_box_norm(s.get("bbox_norm"))
+                    if s_bn is not None:
+                        is_hand_near = any(_box_edge_distance(s_bn, hd_bn) <= 0.22 for hd_bn in sh_hand_boxes_b)
+                if is_hand_near:
+                    protected_s_b.append(s)
+                else:
+                    remaining_other_b.append(s)
+
+            remaining_other_b.sort(
+                key=lambda s: 0 if (str(s.get("label") or "").strip().lower() in cross_shot_labels) else 1
+            )
+            rem_b = max(0, shot_cap_b - len(protected_s_b))
+            keep_ids_b = {id(s) for s in protected_s_b} | {id(s) for s in remaining_other_b[:rem_b]}
             capped_b = [s for s in cur_s_b if id(s) in keep_ids_b]
             per_shot_seeds[sid_b] = capped_b
             dm_b = det_meta_by_sid.get(sid_b)
