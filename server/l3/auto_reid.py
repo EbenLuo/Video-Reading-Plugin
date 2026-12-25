@@ -920,7 +920,7 @@ def discover_shot_entities(
             pf_dets, pf_meta = detect_entities_yoloe_pf(
                 shot_frames,
                 anchor_indices=anchor_list,
-                conf_thresh=min(0.18, static_conf_floor),
+                conf_thresh=min(0.20, static_conf_floor),
                 max_entities=max(16, max_ents * 3),
                 use_gpu=use_gpu,
                 host=host,
@@ -1042,7 +1042,10 @@ def discover_shot_entities(
                     best_rmag = max(best_rmag, rmag)
         return best_rmag
 
-    # 3. Cross-fuse motion-salient proposals with YOLOE detections (guarding against small ball swallowed by big person!)
+    # 3. Cross-fuse motion-salient proposals with YOLOE detections (guarding against small ball swallowed by big person
+    # and requiring `conf >= 0.28` before 4,585-class RAM++ tags can hijack a motion_seed into "motion+yoloe"!)
+    pf_conf_guard = max(0.28, static_conf_floor) if used_pf_model else 0.0
+    eff_static_floor = max(0.28, static_conf_floor) if used_pf_model else static_conf_floor
     fused: list[dict[str, Any]] = []
     used_y: set[int] = set()
     for ms in motion_seeds:
@@ -1054,6 +1057,8 @@ def discover_shot_entities(
         ms_s1 = int(ms_span[1]) if (isinstance(ms_span, (list, tuple)) and len(ms_span) == 2) else int(ms["seed_frame_idx"])
         for yi, yd in enumerate(y_objs):
             if yi in used_y:
+                continue
+            if used_pf_model and float(yd.get("conf", 0.0)) < pf_conf_guard:
                 continue
             y_fi = int(yd["seed_frame_idx"])
             if not ((ms_s0 - 2) <= y_fi <= (ms_s1 + 2)) and abs(y_fi - int(ms["seed_frame_idx"])) > 3:
@@ -1081,13 +1086,12 @@ def discover_shot_entities(
         else:
             fused.append(ms)
 
-    has_primary_cands = bool(fused) or any(float(y_objs[yi].get("conf", 0.0)) >= static_conf_floor for yi in range(len(y_objs)) if yi not in used_y)
+    has_primary_cands = bool(fused) or any(float(y_objs[yi].get("conf", 0.0)) >= eff_static_floor for yi in range(len(y_objs)) if yi not in used_y)
     for yi, yd in enumerate(y_objs):
         if yi in used_y:
             continue
         y_conf = float(yd.get("conf", 0.0))
-        y_lbl = str(yd.get("label", "")).lower()
-        if y_conf >= static_conf_floor:
+        if y_conf >= eff_static_floor:
             cand = dict(yd)
             cand["discovery_source"] = "yoloe_generic"
             cand["motion_px"] = 0.0
@@ -1095,7 +1099,7 @@ def discover_shot_entities(
             cand["hand_touched"] = False
             fused.append(cand)
         elif not yd.get("is_person"):
-            flow_rmag = _flow_corroboration_px(yd)
+            flow_rmag = _flow_corroboration_px(yd) if (not used_pf_model or y_conf >= pf_conf_guard) else 0.0
             if flow_rmag >= 1.8:
                 cand = dict(yd)
                 cand["discovery_source"] = "motion+yoloe"
@@ -1103,7 +1107,7 @@ def discover_shot_entities(
                 cand["motion_frames"] = 1
                 cand["hand_touched"] = False
                 fused.append(cand)
-            elif not has_primary_cands:
+            elif not has_primary_cands and y_conf >= 0.20:
                 cand = dict(yd)
                 cand["discovery_source"] = "yoloe_generic"
                 cand["motion_px"] = 0.0
@@ -3231,6 +3235,8 @@ def track_entities_auto_reid(
                     proto.conf = max(proto.conf, gm["conf"])
                     proto.open_vocab_pf = bool(proto.open_vocab_pf or app_cur.open_vocab_pf)
                     proto.is_person = bool(proto.is_person or app_cur.is_person)
+                    gm["is_person"] = bool(gm.get("is_person") or app_cur.is_person)
+                    gm["open_vocab_pf"] = bool(gm.get("open_vocab_pf") or app_cur.open_vocab_pf)
                     if app_cur.hand_touched and gm.get("hand_contact_source") is None:
                         gm["hand_contact_source"] = seed_d.get("hand_contact_source")
                         if seed_d.get("hand_contact_frame_idx") is not None:
@@ -3277,6 +3283,8 @@ def track_entities_auto_reid(
                         "_hand_contact_frame_count": seg_hf_cnt,
                         "_hoi_peak_score": seg_hoi_pk,
                         "_hand_contact_has_mp": bool(seed_d.get("hand_contact_has_mp")) if app_cur.hand_touched else False,
+                        "is_person": bool(app_cur.is_person),
+                        "open_vocab_pf": bool(app_cur.open_vocab_pf),
                         "shot_ids_present": [sid],
                         "occlusion_events": list(ent_d.get("occlusion_events") or []),
                         "cross_cut_reid_events": [],
@@ -3462,6 +3470,158 @@ def track_entities_auto_reid(
                 new_id_to_lbl[new_oid] = id_to_label.get(old_oid, str(e_d["label"]))
             id_to_label = new_id_to_lbl
             entities_out = reordered
+    elif (
+        n_shots >= 2
+        and discovery_mode != "explicit_prompt"
+        and seed_overrides_by_shot is None
+        and len(entities_out) >= 2
+    ):
+        # Multi-shot post-Re-ID clutter pruning & global top-K consolidation (100% NO-OP on single-shot clips!):
+        # Unconditionally preserves ALL verified HOI and Cross-Cut Re-ID entities + #1 protagonist per active shot,
+        # while pruning unmatched/untouched single-shot RAM++ low-conf hallucinations, 1-frame flashes, bleed slabs,
+        # and stationary background props.
+        shot_len_by_id = {
+            int(sh["shot_id"]): max(1, int(sh["end_idx"]) - int(sh["start_idx"]) + 1)
+            for sh in shot_ranges
+        }
+        filtered_ms: list[dict[str, Any]] = []
+        for e_m in entities_out:
+            oid_m = int(e_m["obj_id"])
+            gm_m = global_meta.get(oid_m) or {}
+            is_ht_m = bool(e_m.get("hand_touched"))
+            reid_cnt_m = len(e_m.get("cross_cut_reid_events") or [])
+            lbl_m = str(e_m.get("label") or "").strip().lower()
+            src_m = str(e_m.get("discovery_source") or "")
+            conf_m = float(e_m.get("seed_conf") or 0.0)
+            vis_f_m = int(e_m.get("visible_frames") or 0)
+            area_pct_m = float(e_m.get("mean_area_pct") or 0.0)
+            sids_m = [int(s) for s in (e_m.get("shot_ids_present") or [0])]
+            prim_sid_m = sids_m[0] if sids_m else 0
+            sh_len_m = shot_len_by_id.get(prim_sid_m, max(1, vis_f_m))
+            sh_vis_r_m = vis_f_m / float(max(1, sh_len_m))
+            psm_m = e_m.get("per_shot_motion") or []
+            max_sh_disp_m = max(
+                (math.hypot(float(m["disp_norm"][0]), float(m["disp_norm"][1])) for m in psm_m if m.get("disp_norm")),
+                default=math.hypot(*[float(x) for x in (e_m.get("centroid_disp_norm") or [0.0, 0.0])]),
+            )
+            is_person_m = bool(gm_m.get("is_person")) or is_candidate_person({"label": lbl_m}, None)
+
+            if reid_cnt_m == 0 and vis_f_m <= 1 and sh_len_m >= 2 and src_m != "hand_contact_sam2":
+                if (not is_ht_m) or (lbl_m == "moving_object" and max_sh_disp_m < 0.01):
+                    continue
+
+            if is_ht_m or reid_cnt_m >= 1:
+                filtered_ms.append(e_m)
+                continue
+
+            if area_pct_m >= 52.0 or ((not is_person_m) and area_pct_m >= 40.0):
+                continue
+            if (not is_person_m) and (sh_vis_r_m < 0.45 or (sh_len_m <= 2 and conf_m < 0.75)):
+                continue
+            if (not is_person_m) and (lbl_m not in GENERIC_ENTITY_LABELS) and conf_m < 0.52:
+                continue
+            if (not is_person_m) and src_m == "yoloe_generic" and max_sh_disp_m < 0.045:
+                continue
+
+            filtered_ms.append(e_m)
+
+        if not filtered_ms:
+            filtered_ms = entities_out[: max(1, int(max_entities))]
+
+        def _ms_salience(e_s: dict[str, Any]) -> tuple[int, int, float]:
+            oid_s = int(e_s["obj_id"])
+            gm_s = global_meta.get(oid_s) or {}
+            is_ht_s = 1 if e_s.get("hand_touched") else 0
+            reid_cnt_s = len(e_s.get("cross_cut_reid_events") or [])
+            has_reid_s = 1 if reid_cnt_s >= 1 else 0
+            lbl_s = str(e_s.get("label") or "").strip().lower()
+            src_s = str(e_s.get("discovery_source") or "")
+            conf_s = float(e_s.get("seed_conf") or 0.5)
+            vis_f_s = int(e_s.get("visible_frames") or 1)
+            sids_s = [int(s) for s in (e_s.get("shot_ids_present") or [0])]
+            sh_len_sum = sum(shot_len_by_id.get(s, 4) for s in sids_s)
+            sh_vis_r_s = min(1.0, vis_f_s / float(max(1, sh_len_sum)))
+            is_spec_s = 0 if lbl_s in GENERIC_ENTITY_LABELS else 1
+            is_p_s = bool(gm_s.get("is_person")) or is_candidate_person({"label": lbl_s}, None)
+            bx_s = e_s.get("seed_bbox_norm") or e_s.get("start_bbox_norm") or [0.2, 0.2, 0.8, 0.8]
+            b_sides_s = int(bx_s[0] <= 0.025) + int(bx_s[1] <= 0.025) + int(bx_s[2] >= 0.975) + int(bx_s[3] >= 0.975)
+
+            base_s = conf_s * (0.45 + 0.55 * sh_vis_r_s)
+            if is_ht_s:
+                base_s += 1.5 + 0.4 * float(is_spec_s) + 0.25 * min(3, int(e_s.get("hoi_frames") or 1))
+            if has_reid_s:
+                base_s += 1.2 + 0.3 * reid_cnt_s
+            if is_p_s:
+                base_s *= 1.18
+            if "motion" in src_s:
+                base_s *= 1.12
+            if (not is_ht_s) and (not has_reid_s) and (not is_p_s) and b_sides_s >= 2:
+                base_s *= 0.68
+            dur_w = min(1.15, 0.72 + 0.43 * (sh_len_sum / 6.0))
+            return (is_ht_s, has_reid_s, round(base_s * dur_w, 5))
+
+        ranked_ms = sorted(filtered_ms, key=_ms_salience, reverse=True)
+        global_cap = max(int(max_entities) + 1, min(int(max_entities) + 3, n_shots + 3))
+
+        kept_oids_ms: set[int] = set()
+        kept_ms: list[dict[str, Any]] = []
+
+        for e_r in ranked_ms:
+            if e_r.get("hand_touched") or len(e_r.get("cross_cut_reid_events") or []) >= 1:
+                kept_oids_ms.add(int(e_r["obj_id"]))
+                kept_ms.append(e_r)
+
+        min_protag_shot_len = 2 if n_shots <= 3 else 4
+        for sid_p in sorted(shot_len_by_id.keys()):
+            if len(kept_ms) >= global_cap and n_shots >= 4:
+                break
+            if shot_len_by_id[sid_p] < min_protag_shot_len:
+                continue
+            if any(sid_p in (e_k.get("shot_ids_present") or []) for e_k in kept_ms):
+                continue
+            for e_r in ranked_ms:
+                oid_r = int(e_r["obj_id"])
+                if oid_r not in kept_oids_ms and sid_p in (e_r.get("shot_ids_present") or []):
+                    kept_oids_ms.add(oid_r)
+                    kept_ms.append(e_r)
+                    break
+
+        per_shot_ns: dict[int, int] = {}
+        for e_k in kept_ms:
+            if not e_k.get("hand_touched") and not (e_k.get("cross_cut_reid_events") or []):
+                for s_k in e_k.get("shot_ids_present") or []:
+                    per_shot_ns[int(s_k)] = per_shot_ns.get(int(s_k), 0) + 1
+
+        max_per_shot_ns = 2 if n_shots >= 3 else int(max_entities)
+        for e_r in ranked_ms:
+            if len(kept_ms) >= global_cap:
+                break
+            oid_r = int(e_r["obj_id"])
+            if oid_r in kept_oids_ms:
+                continue
+            sids_r = [int(s) for s in (e_r.get("shot_ids_present") or [0])]
+            if any(per_shot_ns.get(s_r, 0) >= max_per_shot_ns for s_r in sids_r):
+                continue
+            kept_oids_ms.add(oid_r)
+            kept_ms.append(e_r)
+            for s_r in sids_r:
+                per_shot_ns[s_r] = per_shot_ns.get(s_r, 0) + 1
+
+        kept_ms.sort(key=_ms_salience, reverse=True)
+        old_to_new_ms = {int(e_k["obj_id"]): idx for idx, e_k in enumerate(kept_ms, start=1)}
+        new_masks_ms: dict[int, dict[int, np.ndarray]] = {}
+        for fi_m, f_dict in global_masks_by_frame.items():
+            new_masks_ms[fi_m] = {old_to_new_ms[oid_m]: m_arr for oid_m, m_arr in f_dict.items() if oid_m in old_to_new_ms}
+        global_masks_by_frame = new_masks_ms
+        new_lbls_ms: dict[int, str] = {}
+        for new_oid, e_k in enumerate(kept_ms, start=1):
+            old_oid = int(e_k["obj_id"])
+            e_k["obj_id"] = new_oid
+            new_lbls_ms[new_oid] = id_to_label.get(old_oid, str(e_k["label"]))
+        id_to_label = new_lbls_ms
+        entities_out = kept_ms
+        total_reentries = sum(len(e_k.get("occlusion_events") or []) for e_k in entities_out)
+        total_cross_cut_reids = sum(len(e_k.get("cross_cut_reid_events") or []) for e_k in entities_out)
 
     saved_overlay: str | None = None
     if overlay_path is not None and entities_out:

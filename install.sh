@@ -37,7 +37,7 @@ done
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON_BIN="$(command -v python3 || command -v python)"
 
-echo "==> Video-Reading-Plugin Global Installer (v2.4.0 Dual-Env L3 Ready)"
+echo "==> Video-Reading-Plugin Global Installer (v2.5.0 Dual-Env Active Foveation Ready)"
 echo "    Source     : ${SOURCE_ROOT}"
 echo "    Target     : ${TARGET_DIR}"
 echo "    Host Python: ${PYTHON_BIN}"
@@ -84,10 +84,13 @@ if [[ "${ENABLE_L3}" -eq 1 || -n "${L3_PYTHON}" ]]; then
   fi
 
   if [[ -z "${RESOLVED_L3}" ]]; then
+    SIBLING_L3="$(dirname "${SOURCE_ROOT}")/Video-Reading-Plugin-L3/.venv-l3/bin/python"
     if [[ -x "${TARGET_DIR}/.venv-l3/bin/python" ]]; then
       RESOLVED_L3="${TARGET_DIR}/.venv-l3/bin/python"
     elif [[ -x "${SOURCE_ROOT}/.venv-l3/bin/python" ]]; then
       RESOLVED_L3="${SOURCE_ROOT}/.venv-l3/bin/python"
+    elif [[ -x "${SIBLING_L3}" ]]; then
+      RESOLVED_L3="${SIBLING_L3}"
     elif command -v python3.12 >/dev/null 2>&1; then
       RESOLVED_L3="$(command -v python3.12)"
     fi
@@ -139,6 +142,30 @@ if [[ "${ENABLE_L3}" -eq 1 || -n "${L3_PYTHON}" ]]; then
     fi
   else
     echo "WARNING: python3.12 / .venv-l3 not found; skipping L3 worker registration." >&2
+  fi
+else
+  # Zero-network auto-registration when an already-built .venv-l3 exists and no valid/disabled l3_config.json is present
+  HAS_VALID_L3_CFG=0
+  if [[ -f "${DATA_DIR}/l3_config.json" ]]; then
+    HAS_VALID_L3_CFG="$("${PYTHON_BIN}" -c "import json,os,sys
+try:
+  c=json.load(open(sys.argv[1],encoding='utf-8'))
+  p=c.get('python_exe','')
+  print(1 if (c.get('enabled') is False or (p and os.access(p,os.X_OK))) else 0)
+except Exception:
+  print(0)" "${DATA_DIR}/l3_config.json")"
+  fi
+  if [[ "${HAS_VALID_L3_CFG}" -eq 0 ]]; then
+    SIBLING_L3="$(dirname "${SOURCE_ROOT}")/Video-Reading-Plugin-L3/.venv-l3/bin/python"
+    for cand_py in "${TARGET_DIR}/.venv-l3/bin/python" "${SOURCE_ROOT}/.venv-l3/bin/python" "${SIBLING_L3}"; do
+      if [[ -x "${cand_py}" ]] && is_l3_ready "${cand_py}"; then
+        ABS_CAND="$("${PYTHON_BIN}" -c "import os,sys; print(os.path.abspath(sys.argv[1]))" "${cand_py}")"
+        mkdir -p "${DATA_DIR}"
+        "${PYTHON_BIN}" -c "import json,sys; open(sys.argv[1],'w',encoding='utf-8').write(json.dumps({'enabled':True,'python_exe':sys.argv[2],'note':'Auto-registered pre-built L3 GPU worker'},indent=2))" "${DATA_DIR}/l3_config.json" "${ABS_CAND}"
+        echo "    Auto-registered existing ready L3 GPU worker: ${ABS_CAND}"
+        break
+      fi
+    done
   fi
 fi
 

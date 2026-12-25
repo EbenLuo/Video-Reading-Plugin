@@ -109,7 +109,7 @@ function Resolve-L3WorkerPython {
 
 $ResolvedPython = Resolve-PluginPython -Preferred $PythonExe
 
-Write-Host "==> Video-Reading-Plugin Global Installer (v2.4.0 Dual-Env L3 Ready)" -ForegroundColor Cyan
+Write-Host "==> Video-Reading-Plugin Global Installer (v2.5.0 Dual-Env Active Foveation Ready)" -ForegroundColor Cyan
 Write-Host "    Source     : $SourceRoot"
 Write-Host "    Target     : $TargetDir"
 Write-Host "    Host Python: $ResolvedPython"
@@ -236,6 +236,43 @@ if ($EnableL3 -or $L3Python) {
             [System.IO.File]::WriteAllText($l3CfgPath, $l3Json, (New-Object System.Text.UTF8Encoding($false)))
             Write-Host "    Registered L3 GPU worker: $ResolvedL3" -ForegroundColor Green
             Write-Host "    Config saved to        : $l3CfgPath" -ForegroundColor Green
+        }
+    }
+} else {
+    # Zero-network auto-registration: if no valid l3_config.json exists yet in $DataDir (and user has not
+    # explicitly disabled L3), detect any pre-built ready .venv-l3 and register it automatically.
+    $l3CfgPath = Join-Path $DataDir "l3_config.json"
+    $hasValidOrDisabledCfg = $false
+    if (Test-Path $l3CfgPath) {
+        try {
+            $existingObj = Get-Content -LiteralPath $l3CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($existingObj.enabled -eq $false) {
+                $hasValidOrDisabledCfg = $true
+            } elseif ($existingObj.python_exe -and (Test-Path $existingObj.python_exe)) {
+                $hasValidOrDisabledCfg = $true
+            }
+        } catch {}
+    }
+    if (-not $hasValidOrDisabledCfg) {
+        $autoVenvCandidates = @(
+            (Join-Path $TargetDir ".venv-l3\Scripts\python.exe"),
+            (Join-Path $SourceRoot ".venv-l3\Scripts\python.exe"),
+            (Join-Path (Split-Path -Parent $SourceRoot) "Video-Reading-Plugin-L3\.venv-l3\Scripts\python.exe")
+        )
+        foreach ($candPy in $autoVenvCandidates) {
+            if ((Test-Path $candPy) -and (Test-IsVenvOrL3Ready -PyPath $candPy)) {
+                $resolvedAutoL3 = (Resolve-Path $candPy).Path
+                New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+                $l3Obj = [ordered]@{
+                    enabled = $true
+                    python_exe = $resolvedAutoL3
+                    note = "Auto-registered pre-built Python 3.12 L3 GPU worker (zero-network discovery)"
+                }
+                $l3Json = $l3Obj | ConvertTo-Json -Depth 5
+                [System.IO.File]::WriteAllText($l3CfgPath, $l3Json, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Host "    Auto-registered existing ready L3 GPU worker: $resolvedAutoL3" -ForegroundColor Green
+                break
+            }
         }
     }
 }

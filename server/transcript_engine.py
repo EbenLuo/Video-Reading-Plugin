@@ -170,14 +170,36 @@ def deduplicate_and_compact_cues(
     return compacted
 
 
+_TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text", "utf8"}
+
+
 def _read_subtitle_text_auto_encoding(path: Path) -> str:
-    """Decodes subtitle files across UTF-16 (LE/BE BOM), UTF-8/UTF-8-BOM, and Windows GB18030/GBK cleanly."""
+    """Decodes subtitle files across UTF-16 (with or without BOM), UTF-8/UTF-8-BOM, and Windows GB18030/GBK cleanly."""
     raw_bytes = path.read_bytes()
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
             return raw_bytes.decode("utf-16")
         except UnicodeDecodeError:
             pass
+
+    # Detect BOM-less UTF-16LE / UTF-16BE via interleaved NUL-byte distribution in first 512 bytes
+    sample = raw_bytes[:512]
+    if len(sample) >= 8:
+        half = len(sample) // 2
+        if half > 0:
+            even_nuls = sum(1 for b in sample[0 : half * 2 : 2] if b == 0)
+            odd_nuls = sum(1 for b in sample[1 : half * 2 : 2] if b == 0)
+            if (even_nuls / half) >= 0.30 and (odd_nuls / half) <= 0.05:
+                try:
+                    return raw_bytes.decode("utf-16-be")
+                except UnicodeDecodeError:
+                    pass
+            if (odd_nuls / half) >= 0.30 and (even_nuls / half) <= 0.05:
+                try:
+                    return raw_bytes.decode("utf-16-le")
+                except UnicodeDecodeError:
+                    pass
+
     try:
         return raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -685,21 +707,32 @@ def _try_local_subtitles(
             logger.debug("Failed to parse sibling subtitle %s: %s", sub_path, exc)
 
     # Tier 1b: Embedded text subtitle stream inside MKV/MP4/MOV container via PyAV
+    # Strictly filter to text codecs (rejecting PGS/DVD/DVB/XSUB bitmap subtitle streams!)
     try:
         import av
 
         with av.open(str(video_path), mode="r") as container:
-            sub_streams = list(container.streams.subtitles)
-            if sub_streams:
-                chosen_s = sub_streams[0]
+            text_sub_streams: list[tuple[Any, str]] = []
+            for s in container.streams.subtitles:
+                c_name = str(
+                    getattr(getattr(s, "codec_context", None), "name", "")
+                    or getattr(s, "name", "")
+                    or ""
+                ).strip().lower()
+                if c_name in _TEXT_SUBTITLE_CODECS:
+                    text_sub_streams.append((s, c_name))
+
+            if text_sub_streams:
+                chosen_s, chosen_codec = text_sub_streams[0]
                 best_rank = 999
-                for s in sub_streams:
+                for s, c_name in text_sub_streams:
                     s_lang = str((s.metadata or {}).get("language") or "").lower()
                     for idx, pref in enumerate(lang_prefs):
                         if s_lang and (s_lang == pref.lower() or pref.lower().startswith(s_lang)):
                             if idx < best_rank:
                                 best_rank = idx
                                 chosen_s = s
+                                chosen_codec = c_name
                             break
                 tb = float(chosen_s.time_base) if chosen_s.time_base else 0.001
                 raw_cues: list[dict[str, Any]] = []
@@ -730,8 +763,18 @@ def _try_local_subtitles(
                     if not decoded_ok:
                         raw_bytes = bytes(pkt)
                         if raw_bytes:
-                            s_val = raw_bytes.decode("utf-8", errors="ignore").strip()
-                            # mov_text prefixes a 2-byte big-endian length; strip non-printable control chars
+                            if chosen_codec == "mov_text":
+                                # 3GPP TS 26.245 `tx3g` / `mov_text`: 2-byte big-endian uint16 text length
+                                # followed by UTF-8 bytes and optional trailing modifier boxes (`styl`, `hlit`, etc.)
+                                if len(raw_bytes) < 2:
+                                    continue
+                                txt_len = int.from_bytes(raw_bytes[:2], "big")
+                                if txt_len <= 0:
+                                    continue
+                                payload = raw_bytes[2 : 2 + txt_len] if txt_len <= len(raw_bytes) - 2 else raw_bytes[2:]
+                            else:
+                                payload = raw_bytes
+                            s_val = payload.decode("utf-8", errors="ignore").strip()
                             s_val = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", s_val)
                             m_ass = ass_dialogue_re.match(s_val.strip())
                             if m_ass:

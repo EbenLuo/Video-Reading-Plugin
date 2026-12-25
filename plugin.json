@@ -1,8 +1,8 @@
 {
   "name": "video-reading-plugin",
   "displayName": "Video Reading & Knowledge Synthesis",
-  "description": "面向技术教学与通用动态视频的双轨主动认知理解引擎（v2.4）：路线 A（纯 CPU Python 3.13）提供 YouTube/Bilibili 全量字幕与 Whisper 转写、自适应关键帧与微 UI 阶跃感知、按需 PyAV HTTP-Range 1080p 抽帧与原生 MP4 切片、布局感知 RapidOCR + 本地 SigLIP2 ONNX 搜图、RGB/HSV 区域代码 Diff 与悬停/点击光标追踪、毫秒级认知演化引擎（代码 git-log、中英音画矛盾与静默反例、UI 状态翻转与白板擦除时间线、goal 目标驱动、先猜后看协议、代码验证失败自动倒带与证据门禁）；可选路线 B（Plan-1 独立 Python 3.12 GPU Worker）按需提供切镜无关相机解耦光流（RAFT-Small）、4,585 类无提示开放世界实体发现（YOLOE-26s-seg-pf + 离线降级 YOLOE-11s-seg）、实拍双体制手物交互 HOI（MediaPipe HandLandmarker + YOLO26n-Pose + 3D 运动学耦合与单手遮挡消歧 + SAM 2.1 掩码兜底）、跨切镜视觉 Re-ID 保号（SigLIP2 前景 Patch-Token + 匈牙利匹配）、每镜头隔离 CoTracker3 长程点追踪（<= 1.65 GB 显存）、CED-Mini 非语音声学事件检索与 0.25x 慢放原生切片包。",
-  "version": "2.4.0",
+  "description": "面向技术教学、实拍长片与本地视频的双轨主动认知与动态导视引擎（v2.5）：原生支持 YouTube、Bilibili 及本地视频文件（.mp4/.mov/.mkv/.webm 零拷贝直读 + 同目录 UTF-8/GBK/UTF-16 字幕与 file:///...#t=SEC 深链）；路线 A（纯 CPU Python 3.13）提供全量字幕与 Whisper 转写、自适应关键帧与微 UI 阶跃感知、PyAV HTTP-Range 1080p 定点抽帧与原生 MP4 切片、布局感知 RapidOCR + 本地 SigLIP2 ONNX 搜图、区域代码 Diff 与认知演化闭环（代码 git-log、音画矛盾、先猜后看、代码沙箱自动倒带与证据门禁）；可选路线 B（独立 Python 3.12 GPU Worker）新增 v2.5 主动动态导视闭环（Active Foveation）——Tier-1 多信号自动发现 3D 视口环绕/跨切镜动作/声画冲击热点并主动注入 Attention Hints 与分段导视焦点，按需驱动 Tier-2（RAFT-Small 解耦光流 + YOLOE-26s-seg-pf 4,585 类开放世界发现 + 双体制实拍手物交互 HOI [hand] + SigLIP2 跨切镜 Re-ID 保号 + CoTracker3 轨迹，峰值显存 <= 1.65 GB），并将实测实体/HOI/Re-ID 渐进沉淀至 l3_action_events.json，支持毫秒级中英跨模态检索（event_type=hoi/3d_orbit/cross_cut_reid/l3_action）。",
+  "version": "2.5.0",
   "author": {
     "name": "EbenLuo",
     "url": "https://github.com/EbenLuo"

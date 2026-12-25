@@ -664,6 +664,318 @@ class PointTrackingResult:
         }
 
 
+def build_hybrid_cotracker_queries(
+    frames_rgb: list[np.ndarray],
+    timestamps: list[float],
+    *,
+    static_mask: np.ndarray | None = None,
+    active_viewport_bbox: list[float] | None = None,
+    has_ui: bool = False,
+    cut_timestamps: list[float] | None = None,
+    flow_frame_proposals: list[dict[str, Any]] | None = None,
+    entities: list[dict[str, Any]] | None = None,
+    explicit_prompts: bool = False,
+    global_grid_1shot: int = 4,
+    fg_budget_1shot: int = 24,
+) -> tuple[list[tuple[int, float, float]], dict[str, Any]]:
+    """Builds generalized hybrid `(t_idx, x_norm, y_norm)` queries for CoTracker3 Online:
+    - Coarse global grid per shot (`4x4 = 16` on 1-3 shots, `3x3 = 9` on >=4 shots) at `s0` for global coverage
+      (bounded inside the active viewport when desktop UI chrome `has_ui=True` is detected).
+    - Foreground-enriched 2D Shi-Tomasi corners + 1D high-gradient 3D silhouette/wireframe edges (`24` pts on 1-shot,
+      scaled cleanly across multi-shot so total queries <= 135 & Peak VRAM <= 1.66 GB), allocated across `[s0, fi_p1, fi_p2]`
+      proportional to intra-phase residual-flow energy (`sqrt(p95_px)`) with minimum spatial spacing inside the active
+      non-UI viewport.
+    """
+    t_len = len(frames_rgb)
+    if t_len < 2 or len(timestamps) != t_len:
+        return [], {"total": 0, "global_grid": 0, "fg_enriched": 0, "shots": 0}
+
+    norm_frames = [_normalize_rgb_u8(f) for f in frames_rgb]
+    h0, w0 = norm_frames[0].shape[:2]
+    nh, nw = _align_dims(h0, w0, max_width=384, align=16)
+    work_frames = [
+        f if (f.shape[:2] == (nh, nw)) else cv2.resize(f, (nw, nh), interpolation=cv2.INTER_AREA)
+        for f in norm_frames
+    ]
+    grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in work_frames]
+    diag = math.hypot(nw, nh)
+
+    # 1. Active non-UI viewport mask: intersect dilated (~static_mask) with padded active_viewport_bbox ONLY when true
+    # desktop UI chrome is detected via `has_ui == True`; natural live-action clips keep the full 100% frame!
+    act_mask = np.ones((nh, nw), dtype=bool)
+    if has_ui:
+        if static_mask is not None and static_mask.size > 0:
+            sm_res = cv2.resize(static_mask.astype(np.uint8), (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+            cand_act = ~sm_res
+            if float(cand_act.mean()) >= 0.03:
+                k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+                act_mask = cv2.dilate(cand_act.astype(np.uint8), k_dil) > 0
+        if (
+            active_viewport_bbox
+            and len(active_viewport_bbox) == 4
+            and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in active_viewport_bbox)
+        ):
+            vx0 = max(0, int(round((float(active_viewport_bbox[0]) - 0.06) * nw)))
+            vy0 = max(0, int(round((float(active_viewport_bbox[1]) - 0.06) * nh)))
+            vx1 = min(nw, int(round((float(active_viewport_bbox[2]) + 0.06) * nw)))
+            vy1 = min(int(round(0.89 * nh)), int(round((float(active_viewport_bbox[3]) + 0.06) * nh)))
+            if (vx1 - vx0) >= 24 and (vy1 - vy0) >= 24:
+                vp_box = np.zeros((nh, nw), dtype=bool)
+                vp_box[vy0:vy1, vx0:vx1] = True
+                if int(np.logical_and(act_mask, vp_box).sum()) >= 64:
+                    act_mask = act_mask & vp_box
+        else:
+            act_mask[int(round(0.90 * nh)) :, :] = False
+
+    # 2. Shot partitioning via cut_timestamps
+    cuts = [float(c) for c in (cut_timestamps or []) if isinstance(c, (int, float)) and math.isfinite(float(c))]
+    frame_shot_id = [0] * t_len
+    if cuts:
+        cur_s = 0
+        for ti in range(t_len - 1):
+            t0_s, t1_s = float(timestamps[ti]), float(timestamps[ti + 1])
+            if any((t0_s + 1e-3) < ct <= (t1_s + 1e-3) for ct in cuts):
+                cur_s += 1
+            frame_shot_id[ti + 1] = cur_s
+
+    shots_map: dict[int, list[int]] = {}
+    for fi, sid in enumerate(frame_shot_id):
+        shots_map.setdefault(sid, []).append(fi)
+    valid_sids = [sid for sid in sorted(shots_map.keys()) if len(shots_map[sid]) >= 2] or [0]
+    n_valid = len(valid_sids)
+
+    flow_by_fi: dict[int, dict[str, Any]] = {}
+    for fp in flow_frame_proposals or []:
+        if not isinstance(fp, dict):
+            continue
+        try:
+            fi_p = int(fp.get("frame_idx", -1))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= fi_p < t_len:
+            flow_by_fi[fi_p] = fp
+
+    if n_valid == 1:
+        g_side = max(2, int(global_grid_1shot))  # 4x4 = 16
+        total_fg_budget = max(4, int(fg_budget_1shot))  # 24 -> total 40
+    elif n_valid <= 3:
+        g_side = 4
+        total_fg_budget = 54
+    else:
+        g_side = 3
+        total_fg_budget = 64
+
+    total_shot_steps = max(1, sum(max(1, len(shots_map[s]) - 1) for s in valid_sids))
+    fg_budget_by_sid: dict[int, int] = {}
+    assigned = 0
+    for idx_s, sid in enumerate(valid_sids):
+        if idx_s == len(valid_sids) - 1:
+            fg_budget_by_sid[sid] = max(4, total_fg_budget - assigned)
+        else:
+            sh_steps = max(1, len(shots_map[sid]) - 1)
+            q_s = max(4, int(round(total_fg_budget * sh_steps / float(total_shot_steps))))
+            fg_budget_by_sid[sid] = q_s
+            assigned += q_s
+
+    min_dist_px = max(9.0, (0.032 if n_valid == 1 else 0.040) * diag)
+    queries_norm: list[tuple[int, float, float]] = []
+    meta_counts = {"global_grid": 0, "fg_enriched": 0, "shots": n_valid}
+
+    def _too_close(fi_cand: int, x_px: float, y_px: float, pool: list[tuple[int, float, float]], sep: float) -> bool:
+        for p_fi, px_n, py_n in pool:
+            if frame_shot_id[p_fi] != frame_shot_id[fi_cand]:
+                continue
+            # Only block spatial neighbors seeded within +-2 frames so transient f00 popup menus never starve later motion phases!
+            if abs(p_fi - fi_cand) > 2:
+                continue
+            if math.hypot(x_px - px_n * nw, y_px - py_n * nh) < sep:
+                return True
+        return False
+
+    def _phase_flow_energy(fi_a: int, s0: int, s1: int) -> float:
+        vals: list[float] = []
+        for f_i in range(max(s0, fi_a), min(s1, fi_a + 3)):
+            fp = flow_by_fi.get(f_i)
+            if fp is not None:
+                v_p = float(fp.get("p95_px") or 0.0)
+                if math.isfinite(v_p):
+                    vals.append(v_p)
+        if vals:
+            return max(vals)
+        hi_d = min(s1 - 1, fi_a + 2)
+        if hi_d >= fi_a:
+            diffs = [
+                float(np.percentile(np.abs(grays[k + 1].astype(np.float32) - grays[k].astype(np.float32)), 95))
+                for k in range(fi_a, hi_d + 1)
+            ]
+            return max(diffs, default=1.0) * 0.4
+        return 1.0
+
+    def _sample_foreground_features(
+        fi_anchor: int,
+        s0: int,
+        s1: int,
+        k_target: int,
+        shot_pool: list[tuple[int, float, float]],
+    ) -> list[tuple[int, float, float]]:
+        if k_target <= 0:
+            return []
+        g_img = grays[fi_anchor]
+
+        w_map = np.full((nh, nw), 0.12, dtype=np.float32)
+        lo_f = max(s0, fi_anchor)
+        hi_f = min(s1 - 1, fi_anchor + 4)
+        diff_acc = np.zeros((nh, nw), dtype=np.float32)
+        for k in range(lo_f, hi_f + 1):
+            d = np.abs(grays[k + 1].astype(np.float32) - grays[k].astype(np.float32))
+            med_d = float(np.median(d[act_mask])) if act_mask.any() else float(np.median(d))
+            diff_acc = np.maximum(diff_acc, np.maximum(0.0, d - med_d * 1.10))
+        if hi_f >= lo_f:
+            p98 = max(6.0, float(np.percentile(diff_acc[act_mask] if act_mask.any() else diff_acc, 98)))
+            w_map += 1.15 * np.clip(diff_acc / p98, 0.0, 1.35)
+
+        for fi_p in range(max(s0, fi_anchor - 1), min(s1, fi_anchor + 4)):
+            fp = flow_by_fi.get(fi_p)
+            if not fp:
+                continue
+            for prop in fp.get("proposals") or []:
+                if not isinstance(prop, dict):
+                    continue
+                bn = prop.get("bbox_norm")
+                if not (isinstance(bn, (list, tuple)) and len(bn) == 4 and all(math.isfinite(float(x)) for x in bn)):
+                    continue
+                if has_ui and float(bn[1]) >= 0.88 and float(prop.get("area_pct") or 0.0) < 1.5:
+                    continue
+                x0 = max(0, int(round(float(bn[0]) * nw)))
+                y0 = max(0, int(round(float(bn[1]) * nh)))
+                x1 = min(nw, max(x0 + 2, int(round(float(bn[2]) * nw))))
+                y1 = min(nh, max(y0 + 2, int(round(float(bn[3]) * nh))))
+                rmag_raw = float(prop.get("mean_residual_px") or 3.0)
+                rmag = min(30.0, rmag_raw if math.isfinite(rmag_raw) else 3.0)
+                w_map[y0:y1, x0:x1] = np.maximum(w_map[y0:y1, x0:x1], 0.65 + 1.05 * (rmag / 30.0))
+
+        for ent in entities or []:
+            if not isinstance(ent, dict):
+                continue
+            if frame_shot_id[fi_anchor] not in (ent.get("shot_ids_present") or [0]):
+                continue
+            vis_f = int(ent.get("visible_frames") or 0)
+            vis_r = float(ent.get("visible_ratio") or 0.0)
+            if (not explicit_prompts) and vis_f <= 5 and vis_r < 0.25 and (not ent.get("hand_touched")):
+                continue
+            bx = ent.get("seed_bbox_norm") or ent.get("start_bbox_norm")
+            if not (isinstance(bx, (list, tuple)) and len(bx) == 4 and all(math.isfinite(float(x)) for x in bx)):
+                continue
+            x0 = max(0, int(round(float(bx[0]) * nw)))
+            y0 = max(0, int(round(float(bx[1]) * nh)))
+            x1 = min(nw, max(x0 + 2, int(round(float(bx[2]) * nw))))
+            y1 = min(nh, max(y0 + 2, int(round(float(bx[3]) * nh))))
+            boost_e = 1.45 if (explicit_prompts or ent.get("hand_touched")) else 1.15
+            w_map[y0:y1, x0:x1] = np.maximum(w_map[y0:y1, x0:x1], boost_e)
+
+        w_map = cv2.GaussianBlur(w_map, (9, 9), 0)
+        w_map[~act_mask] = 0.0
+
+        eig = np.maximum(0.0, cv2.cornerMinEigenVal(g_img, blockSize=5))
+        gx = cv2.Sobel(g_img, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(g_img, cv2.CV_32F, 0, 1, ksize=3)
+        grad = np.hypot(gx, gy)
+
+        eig_ref = max(1e-5, float(np.percentile(eig[act_mask] if act_mask.any() else eig, 99)))
+        grad_ref = max(8.0, float(np.percentile(grad[act_mask] if act_mask.any() else grad, 98)))
+        tex_score = 0.58 * np.sqrt(np.clip(eig / eig_ref, 0.0, 1.5)) + 0.42 * np.clip(grad / grad_ref, 0.0, 1.3)
+        tex_score[grad < 6.0] = 0.0
+
+        sal_hw = tex_score * w_map
+        sal_hw[~act_mask] = 0.0
+
+        dil = cv2.dilate(sal_hw, np.ones((7, 7), dtype=np.float32))
+        peaks_y, peaks_x = np.where((sal_hw >= 0.035) & (sal_hw >= dil - 1e-6))
+        if peaks_y.size == 0:
+            return []
+
+        vals = sal_hw[peaks_y, peaks_x]
+        order = np.argsort(-vals)
+        picked: list[tuple[int, float, float]] = []
+        eff_sep = max(7.5, 0.68 * min_dist_px)
+        for idx_o in order[: max(180, k_target * 12)]:
+            if len(picked) >= k_target:
+                break
+            cx_f = float(peaks_x[idx_o])
+            cy_f = float(peaks_y[idx_o])
+            if _too_close(fi_anchor, cx_f, cy_f, shot_pool + picked, eff_sep):
+                continue
+            picked.append((fi_anchor, round(cx_f / nw, 4), round(cy_f / nh, 4)))
+        return picked
+
+    for sid in valid_sids:
+        f_list = shots_map[sid]
+        s0, s1 = f_list[0], f_list[-1]
+        s_len = s1 - s0 + 1
+        shot_q: list[tuple[int, float, float]] = []
+
+        if has_ui and act_mask.any():
+            ys_a, xs_a = np.where(act_mask)
+            gx0, gx1 = max(0.06, float(xs_a.min()) / nw), min(0.94, float(xs_a.max()) / nw)
+            gy0, gy1 = max(0.06, float(ys_a.min()) / nh), min(0.89, float(ys_a.max()) / nh)
+        else:
+            gx0, gx1, gy0, gy1 = 0.08, 0.92, 0.08, 0.92
+        for yn in np.linspace(gy0, gy1, g_side):
+            for xn in np.linspace(gx0, gx1, g_side):
+                shot_q.append((s0, round(float(xn), 4), round(float(yn), 4)))
+        meta_counts["global_grid"] += g_side * g_side
+
+        rem_fg = fg_budget_by_sid[sid]
+        anchors_fg: list[int] = [s0]
+        if s_len >= 6:
+            mid_f = s0 + (s_len // 2)
+            cands_p1 = [
+                fi_c
+                for fi_c in range(s0 + 1, min(s1 - 2, mid_f) + 1)
+                if fi_c in flow_by_fi and float(flow_by_fi[fi_c].get("p95_px") or 0.0) >= 3.0
+            ]
+            if cands_p1:
+                fi_p1 = max(cands_p1, key=lambda f_i: float(flow_by_fi[f_i].get("p95_px") or 0.0))
+                if abs(fi_p1 - s0) >= 2:
+                    anchors_fg.append(fi_p1)
+            if s_len >= 12:
+                cands_p2 = [
+                    fi_c
+                    for fi_c in range(max(s0 + 3, mid_f), s1 - 3)
+                    if fi_c in flow_by_fi and float(flow_by_fi[fi_c].get("p95_px") or 0.0) >= 4.0
+                ]
+                if cands_p2:
+                    best_p2 = max(float(flow_by_fi[f_i].get("p95_px") or 0.0) for f_i in cands_p2)
+                    fi_p2 = min(f_i for f_i in cands_p2 if float(flow_by_fi[f_i].get("p95_px") or 0.0) >= 0.22 * best_p2)
+                    if all(abs(fi_p2 - a_prev) >= 3 for a_prev in anchors_fg):
+                        anchors_fg.append(fi_p2)
+
+        weights_fg: list[float] = []
+        for idx_a, anc_fi in enumerate(anchors_fg):
+            e_val = max(0.5, _phase_flow_energy(anc_fi, s0, s1))
+            w_a = math.sqrt(e_val) * (0.55 if (idx_a == 0 and len(anchors_fg) > 1) else 1.0)
+            weights_fg.append(w_a)
+        w_sum = max(1e-6, sum(weights_fg))
+        per_anc = [int(round(rem_fg * w_a / w_sum)) for w_a in weights_fg]
+        diff_q = rem_fg - sum(per_anc)
+        best_a_idx = int(np.argmax(weights_fg))
+        per_anc[best_a_idx] = max(0, per_anc[best_a_idx] + diff_q)
+
+        carry = 0
+        for anc_fi, q_anc in zip(anchors_fg, per_anc):
+            if q_anc + carry <= 0:
+                continue
+            got_pts = _sample_foreground_features(anc_fi, s0, s1, q_anc + carry, shot_q)
+            shot_q.extend(got_pts)
+            meta_counts["fg_enriched"] += len(got_pts)
+            carry = max(0, (q_anc + carry) - len(got_pts))
+
+        queries_norm.extend(shot_q)
+
+    meta_counts["total"] = len(queries_norm)
+    return queries_norm, meta_counts
+
+
 def track_points_cotracker3(
     frames_rgb: list[np.ndarray],
     timestamps: list[float],

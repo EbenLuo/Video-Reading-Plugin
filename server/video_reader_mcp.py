@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,7 @@ from knowledge_store import (
 )
 from l3_action_store import (
     action_events_path,
+    backfill_legacy_tier1_hotspots,
     format_segment_l3_foveation_markdown,
     is_l3_event_type,
     search_action_events_local,
@@ -65,7 +67,7 @@ from world_model import (
     format_hierarchical_index_markdown,
     format_world_model_markdown,
 )
-from providers import fetch_video_metadata, search_bilibili, search_youtube
+from providers import compute_local_subtitles_sig, fetch_video_metadata, search_bilibili, search_youtube
 from region_diff import (
     compute_structured_region_diff,
     format_region_diff_markdown,
@@ -123,10 +125,11 @@ def get_data_dir() -> Path:
 mcp = MCPServer(
     "video-reading-server",
     instructions=(
-        "Full-video reading and knowledge synthesis tools for YouTube and Bilibili. "
-        "Always read 100% of a video's segments via prepare_full_video + read_video_segment "
-        "and inspect visual storyboards/keyframes via read_file so slides, code, and diagrams "
-        "are thoroughly understood before synthesizing study notes."
+        "Full-video reading, active dynamic foveation, and knowledge synthesis tools for YouTube, Bilibili, "
+        "and local video files (`D:/path/video.mp4` or `file:///...`). "
+        "Always read 100% of a video's segments via prepare_full_video + read_video_segment, inspect visual "
+        "storyboards/keyframes and proactive L3 dynamic Attention Hints (`zoom_mode='l3_track'`), and use "
+        "clickable `[MM:SS](url_or_file_uri#t=SEC)` deep links before archiving notes via save_study_note."
     ),
 )
 
@@ -213,7 +216,9 @@ def _format_metadata_access_error(action_title: str, target: Any, exc: Exception
         tok in low
         for tok in ("sign in", "not a bot", "confirm you", "login", "cookies", "412", "captcha", "verify")
     )
-    if is_gate:
+    if isinstance(exc, FileNotFoundError) or "本地视频文件不存在" in err_str:
+        hint = "未在本地磁盘找到指定的视频文件，请检查本地路径、盘符挂载状态或文件扩展名是否正确（已零网络快速返回）。"
+    elif is_gate:
         plat = getattr(target, "platform", "")
         plat_label = "Bilibili" if plat == "bilibili" else ("YouTube" if plat == "youtube" else "目标视频平台")
         bili_tip = (
@@ -299,10 +304,10 @@ def get_video_overview(
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> str:
-    """获取视频元数据、B站分P合集目录、章节时间轴与可用字幕列表（无需下载媒体流，极速预览）。
+    """获取视频元数据、B站分P合集目录、章节时间轴与可用字幕列表（支持 YouTube、Bilibili 及本地视频文件，极速零下载预览）。
 
     Args:
-        url_or_id: 视频链接、b23.tv/youtu.be 短链，或直接填 BV 号 / YouTube ID
+        url_or_id: 视频链接、b23.tv/youtu.be 短链、BV 号 / YouTube ID，或本地视频文件路径 / `file:///...` URI（支持 `.mp4/.mov/.mkv/.webm/.avi/.m4v`）
         part: Bilibili 多P视频的分P序号（从 1 开始，默认 1）
         cookies_from_browser: 可选，从浏览器读取登录态以获取会员/AI字幕（如 "edge", "chrome", "firefox"）
         cookie_file: 可选，Netscape 格式 cookies.txt 文件路径
@@ -320,13 +325,23 @@ def get_video_overview(
         logger.warning("get_video_overview failed for %s: %s", target.canonical_url, exc)
         return _format_metadata_access_error("视频概览获取", target, exc)
 
+    is_local_meta = meta.get("platform") == "local" or target.platform == "local"
+    raw_canon = str(meta.get("canonical_url") or target.canonical_url)
+    display_canon = Path(raw_canon).resolve().as_uri() if is_local_meta and raw_canon else raw_canon
+
     lines = [
         f"# 视频概览：{meta.get('title')}",
         f"- **平台**: `{meta.get('platform')}`  |  **缓存标识 (`video_key`)**: `{meta.get('video_key')}`",
-        f"- **标准链接**: {meta.get('canonical_url')}",
-        f"- **作者 / 频道**: {meta.get('author') or '未知'}",
-        f"- **当前分P时长**: `{meta.get('duration')}` ({int(meta.get('duration_sec') or 0)} 秒)",
+        f"- **标准链接**: {display_canon}",
     ]
+    if is_local_meta and raw_canon:
+        lines.append(f"- **本地路径**: `{raw_canon}`")
+    lines.extend(
+        [
+            f"- **作者 / 频道**: {meta.get('author') or '未知'}",
+            f"- **当前分P时长**: `{meta.get('duration')}` ({int(meta.get('duration_sec') or 0)} 秒)",
+        ]
+    )
 
     stats = meta.get("stats") or {}
     stat_parts = [f"{k}: {v:,}" if isinstance(v, int) else f"{k}: {v}" for k, v in stats.items() if v is not None]
@@ -565,23 +580,37 @@ def _target_from_session(session: dict[str, Any]) -> ResolvedVideoTarget:
 
 
 def _is_local_cache_stale(target: ResolvedVideoTarget, cached_session: dict[str, Any] | None) -> bool:
-    """Returns True when a cached `platform=='local'` session's underlying video file changed `(size, mtime_ns)` on disk."""
+    """Returns True when a cached `platform=='local'` session's video file or sibling `.srt/.vtt` changed on disk."""
     if target.platform != "local" or not cached_session:
         return False
     p = Path(target.canonical_url)
     if not p.is_file():
         return False
     prev_stat = ((cached_session.get("metadata") or {}).get("source_stat")) or {}
-    if not isinstance(prev_stat, dict) or "size" not in prev_stat or "mtime_ns" not in prev_stat:
+    if (
+        not isinstance(prev_stat, dict)
+        or "size" not in prev_stat
+        or "mtime_ns" not in prev_stat
+        or "subtitles_sig" not in prev_stat
+    ):
         return True
     try:
         cur_st = p.stat()
     except OSError:
         return False
-    return (
-        int(prev_stat.get("size", -1)) != int(cur_st.st_size)
-        or int(prev_stat.get("mtime_ns", -1)) != int(cur_st.st_mtime_ns)
-    )
+    if int(prev_stat.get("size", -1)) != int(cur_st.st_size) or int(prev_stat.get("mtime_ns", -1)) != int(cur_st.st_mtime_ns):
+        return True
+    return prev_stat.get("subtitles_sig") != compute_local_subtitles_sig(p)
+
+
+def _save_json_atomic(target_path: Path, obj: dict[str, Any]) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = target_path.parent / f"{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp_p.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_p, target_path)
+    except OSError:
+        tmp_p.unlink(missing_ok=True)
 
 
 def _ensure_l3_tier1(
@@ -594,33 +623,53 @@ def _ensure_l3_tier1(
     cookie_file: str = "",
     force_refresh: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Loads or builds cached L3 Tier-1 index via the decoupled Python 3.12 GPU worker."""
+    """Loads, CPU-upgrades (`v2.4 -> v2.5` in `<5ms`), or builds cached L3 Tier-1 index via Python 3.12 GPU worker."""
     l3_dir = sdir / "l3"
     t1_path = l3_dir / "l3_tier1.json"
+    dur = float((session.get("metadata") or {}).get("duration_sec") or 0.0)
     legacy_t1: dict[str, Any] | None = None
     if (not force_refresh) and t1_path.is_file():
         try:
             t1_cached = json.loads(t1_path.read_text(encoding="utf-8"))
             if isinstance(t1_cached, dict):
-                if "action_hotspots" in t1_cached:
+                if isinstance(t1_cached.get("action_hotspots"), list):
+                    seed_action_events_from_tier1(sdir, vk, t1_cached, force_replace_tier1=False)
+                    return t1_cached, ""
+                # Real pre-v2.5 (`v2.4.0`) `l3_tier1.json` already has `camera_motion.shots` + `audio_summary`/`semantic_summary`:
+                # upgrade `action_hotspots` in `< 5 ms` on CPU without wasting ~60s re-running full GPU `tier1_index`!
+                is_complete_v24 = isinstance((t1_cached.get("camera_motion") or {}).get("shots"), list) and (
+                    "audio_summary" in t1_cached or "semantic_summary" in t1_cached
+                )
+                if is_complete_v24:
+                    t1_cached["action_hotspots"] = backfill_legacy_tier1_hotspots(
+                        t1_cached, speech_cues=session.get("cues"), duration_sec=dur
+                    )
+                    _save_json_atomic(t1_path, t1_cached)
                     seed_action_events_from_tier1(sdir, vk, t1_cached, force_replace_tier1=False)
                     return t1_cached, ""
                 legacy_t1 = t1_cached
         except Exception:
             legacy_t1 = None
 
+    def _fallback_to_legacy() -> tuple[dict[str, Any], str]:
+        assert legacy_t1 is not None
+        legacy_t1["action_hotspots"] = backfill_legacy_tier1_hotspots(
+            legacy_t1, speech_cues=session.get("cues"), duration_sec=dur
+        )
+        _save_json_atomic(t1_path, legacy_t1)
+        seed_action_events_from_tier1(sdir, vk, legacy_t1, force_replace_tier1=False)
+        return legacy_t1, ""
+
     vpath, apath = _find_session_media_paths(sdir, session=session, target=target)
     if vpath is None:
         if legacy_t1 is not None:
-            seed_action_events_from_tier1(sdir, vk, legacy_t1, force_replace_tier1=False)
-            return legacy_t1, ""
+            return _fallback_to_legacy()
         return None, "本地缓存目录暂无完整视频流文件（仅抽取了雪碧图或无本地媒体），已保持路线 A 轻量模式。"
 
     client = get_l3_client(get_data_dir())
     if not client.is_available():
         if legacy_t1 is not None:
-            seed_action_events_from_tier1(sdir, vk, legacy_t1, force_replace_tier1=False)
-            return legacy_t1, ""
+            return _fallback_to_legacy()
         return None, "未检测到已启用的 Python 3.12 L3 GPU Worker（可运行 `install.ps1 -EnableL3` 或设置 `L3_PYTHON_EXE`），已自动回退至路线 A。"
 
     # For subtitled YouTube/Bilibili videos cached as video-only DASH, fetch lightweight audio best-effort
@@ -633,7 +682,6 @@ def _ensure_l3_tier1(
         cookie_file=cookie_file,
     )
 
-    dur = float((session.get("metadata") or {}).get("duration_sec") or 0.0)
     # Keep Tier-1 whole-video indexing fast on very long videos by adapting FPS cleanly
     cam_fps = 2.0 if dur <= 1200.0 else 1.0
     sem_fps = 1.0 if dur <= 1200.0 else 0.5
@@ -652,6 +700,8 @@ def _ensure_l3_tier1(
         timeout_sec=300.0,
     )
     if not resp.get("ok"):
+        if legacy_t1 is not None:
+            return _fallback_to_legacy()
         return None, f"L3 Tier-1 索引调用失败（{resp.get('error', 'unknown')}），已回退路线 A。"
 
     t1 = resp.get("result") or {}
@@ -885,7 +935,7 @@ def prepare_full_video(
     3. 如需放大任意秒数的清晰代码/公式/手绘定稿帧、前后区域 Diff 或导出原生短视频切片，使用 `read_video_segment(..., zoom_timestamps=..., zoom_mode=...)`。
 
     Args:
-        url_or_id: 视频链接、短链、BV 号或 YouTube 视频 ID
+        url_or_id: 视频链接、短链、BV 号 / YouTube 视频 ID，或本地视频文件路径 / `file:///...` URI（原生零拷贝支持 `.mp4/.mov/.mkv/.webm/.avi/.m4v` 及同目录 `.srt/.vtt` / 内嵌文本字幕）
         part: Bilibili 分P序号（默认 1）
         include_visuals: 是否同时抽取全片视觉关键帧与 3x3 故事板拼图（默认 True，强烈建议开启以阅读画面 PPT/代码）
         max_keyframes: 全片抽取的最大关键帧数量（默认 0 表示按时长自适应分配：<=15分钟30帧、15~35分钟42帧、35~75分钟54帧、>75分钟66帧；亦可显式传入 6~90）
@@ -906,11 +956,11 @@ def prepare_full_video(
 
     existing_cached = _load_cached_session(target.video_key) if session_file.exists() else None
     local_stale = _is_local_cache_stale(target, existing_cached)
-    if local_stale:
-        existing_cached = None
-        (sdir / "l3" / "l3_tier1.json").unlink(missing_ok=True)
-        action_events_path(sdir).unlink(missing_ok=True)
     eff_force_refresh = bool(force_refresh or local_stale)
+    if eff_force_refresh:
+        existing_cached = None
+        shutil.rmtree(sdir / "l3", ignore_errors=True)
+        shutil.rmtree(sdir / "visuals", ignore_errors=True)
     session: dict[str, Any] | None = None
     if not eff_force_refresh and existing_cached and existing_cached.get("segments"):
         has_v20_visuals = (not include_visuals) or (
@@ -1122,14 +1172,24 @@ def prepare_full_video(
     visual_source = session.get("visual_source") or "unknown"
     visual_error = session.get("visual_error") or ""
 
+    is_local_sess = meta.get("platform") == "local" or target.platform == "local"
+    raw_meta_url = str(meta.get("canonical_url") or target.canonical_url)
+    display_meta_url = Path(raw_meta_url).resolve().as_uri() if is_local_sess and raw_meta_url else raw_meta_url
+
     out = [
         f"# 全片预处理完成：{meta.get('title')}",
         f"- **`video_key`**: `{session['video_key']}`",
-        f"- **链接**: {meta.get('canonical_url')}  |  **作者**: {meta.get('author') or '未知'}",
-        f"- **全片时长**: `{meta.get('duration')}`  |  **总分段数**: `{len(segments)}` 段",
-        f"- **文稿来源**: `{session['transcript_source']}` (语言: `{session['transcript_language']}`, 共 {session['cue_count']} 条字幕 / {session['total_chars']:,} 字)",
-        f"- **视觉抽帧**: 来源 `{visual_source}`，共抽取 `{len(keyframes)}` 张关键帧，合成 `{len(storyboards)}` 张 3x3 故事板拼图",
+        f"- **链接**: {display_meta_url}  |  **作者**: {meta.get('author') or '未知'}",
     ]
+    if is_local_sess and raw_meta_url:
+        out.append(f"- **本地路径**: `{raw_meta_url}`")
+    out.extend(
+        [
+            f"- **全片时长**: `{meta.get('duration')}`  |  **总分段数**: `{len(segments)}` 段",
+            f"- **文稿来源**: `{session['transcript_source']}` (语言: `{session['transcript_language']}`, 共 {session['cue_count']} 条字幕 / {session['total_chars']:,} 字)",
+            f"- **视觉抽帧**: 来源 `{visual_source}`，共抽取 `{len(keyframes)}` 张关键帧，合成 `{len(storyboards)}` 张 3x3 故事板拼图",
+        ]
+    )
     if visual_error:
         out.append(f"- **视觉管道诊断**: {visual_error}")
     if session.get("meta_warning"):
@@ -1838,7 +1898,7 @@ def search_in_video(
         keyword: 要检索的关键词（支持空格分隔多词匹配与 OCR 形近/模糊容错；当指定 `visual_query`、`audio_query`、`event_type` 或 `state_id` 时可留空）
         max_hits: 最大返回命中处数（默认 20）
         search_visuals: 是否同时检索关键帧画面文字与视觉语义（首次自动建立并缓存本地索引，默认 True）
-        event_type: 可选，按事件类型直接筛查全片视觉事件/锚点（如 "silent_active", "correction", "scroll", "revisit", "uncovered_screen", "continuous_motion", "deictic", "all"）
+        event_type: 可选，按事件类型直接筛查全片事件（路线 A 屏幕事件：`"silent_active"`, `"correction"`, `"scroll"`, `"revisit"`, `"uncovered_screen"`, `"continuous_motion"`, `"deictic"`；v2.5 L3 动态与手物交互事件：`"hoi"`, `"3d_orbit"`, `"cross_cut_reid"`, `"l3_action"`, `"occlusion"`, `"acoustic_impact"`, `"onset_click"`，支持逗号分隔组合如 `"hoi,3d_orbit"`，或 `"all"`）
         state_id: 可选，直接查询屏幕世界模型中某个持久状态的完整时段、关键帧与画面文字（如 "S1", "S5"）
         visual_query: 可选，本地 SigLIP2 视觉概念语义检索词（中英文皆可，如 "棋盘格 UV 贴图"、"红色报错弹窗"、"3D wireframe cube"、"architecture flowchart"）
         audio_query: 可选，L3 非语音声学事件检索词（中英文皆可，如 "掌声"、"笑声"、"爆炸"、"键盘敲击"、"提示音"、"applause"、"explosion"、"beep"）
@@ -1870,12 +1930,10 @@ def search_in_video(
         l3_flag == "auto" and bool(session.get("l3_disabled"))
     )
 
-    # Ensure `l3_action_events.json` is lazily seeded whenever `l3_tier1.json` already exists on disk
+    # Ensure `l3_action_events.json` is lazily upgraded/seeded via `_ensure_l3_tier1` (never directly from an
+    # un-upgraded legacy `l3_tier1.json` lacking `"action_hotspots"`, preventing stale cache poisoning!)
     if (not l3_disabled) and l3_t1_file.is_file() and (not l3_act_file.is_file()):
-        try:
-            seed_action_events_from_tier1(sdir, vk, json.loads(l3_t1_file.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+        _ensure_l3_tier1(vk, session, sdir, target=target, force_refresh=False)
 
     # 2. Direct Visual Event / Audio Anchor / L3 Action & HOI Event filter (`event_type=...` only)
     if ev_type and not (keyword or "").strip() and not vq and not aq:

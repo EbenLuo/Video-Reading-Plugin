@@ -554,7 +554,27 @@ def _collect_tier1_peak_vram(sdir: Path) -> float:
         return 0.0
 
 
-def _collect_latest_tier2_json(sdir: Path, st_hint: float, en_hint: float) -> dict[str, Any]:
+def _collect_tier1_cold_elapsed(sdir: Path) -> float | None:
+    """Reads original cold-start Tier-1 GPU/CPU indexing duration from `l3_tier1.json` telemetry."""
+    t1_p = sdir / "l3" / "l3_tier1.json"
+    if not t1_p.is_file():
+        return None
+    try:
+        t1 = json.loads(t1_p.read_text(encoding="utf-8"))
+        tel = t1.get("telemetry") or {}
+        val = tel.get("total_elapsed_sec")
+        return round(float(val), 2) if val is not None else None
+    except Exception:
+        return None
+
+
+def _collect_latest_tier2_json(
+    sdir: Path,
+    st_hint: float,
+    en_hint: float,
+    *,
+    min_mtime: float = 0.0,
+) -> dict[str, Any]:
     l3_dir = sdir / "l3"
     if not l3_dir.is_dir():
         return {}
@@ -562,15 +582,16 @@ def _collect_latest_tier2_json(sdir: Path, st_hint: float, en_hint: float) -> di
     best_mtime = -1.0
     for p in l3_dir.glob("tier2_*/l3_tier2.json"):
         try:
+            mt = p.stat().st_mtime
+            if mt < min_mtime:
+                continue
             obj = json.loads(p.read_text(encoding="utf-8"))
             win = obj.get("window") or {}
             w_st = float(win.get("start_sec", -999.0))
             w_en = float(win.get("end_sec", w_st))
-            if _intervals_overlap(w_st, w_en, st_hint, en_hint, pad=3.0):
-                mt = p.stat().st_mtime
-                if mt > best_mtime:
-                    best_mtime = mt
-                    best_obj = obj
+            if _intervals_overlap(w_st, w_en, st_hint, en_hint, pad=3.0) and mt > best_mtime:
+                best_mtime = mt
+                best_obj = obj
         except Exception:
             continue
     return best_obj
@@ -720,9 +741,17 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
 
     t_bench_start = time.perf_counter()
     if force_refresh:
-        for d in (ISOLATED_MCP_DATA_DIR, BASELINE_MCP_DATA_DIR):
-            if d.exists():
-                shutil.rmtree(d, ignore_errors=True)
+        if set(selected_videos) == set(VIDEOS.keys()):
+            for d in (ISOLATED_MCP_DATA_DIR, BASELINE_MCP_DATA_DIR):
+                if d.exists():
+                    shutil.rmtree(d, ignore_errors=True)
+        else:
+            for vid_id in selected_videos:
+                t_sub = resolve_video_target(str(Path(VIDEOS[vid_id]["path"])))
+                for root_d in (ISOLATED_MCP_DATA_DIR, BASELINE_MCP_DATA_DIR):
+                    cand_sdir = root_d / "cache" / t_sub.video_key
+                    if cand_sdir.exists():
+                        shutil.rmtree(cand_sdir, ignore_errors=True)
 
     prepared_l3: dict[str, dict[str, Any]] = {}
     prepared_route_a: dict[str, dict[str, Any]] = {}
@@ -737,6 +766,8 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
         if not vpath.is_file():
             raise FileNotFoundError(f"Neutral benchmark video missing: {vpath}")
         target = resolve_video_target(str(vpath))
+        sdir_ra = BASELINE_MCP_DATA_DIR / "cache" / target.video_key
+        ra_cache_hit = (not force_refresh) and (sdir_ra / "session.json").is_file()
         t0 = time.perf_counter()
         md_ra = mcp_mod.prepare_full_video(
             str(vpath),
@@ -746,7 +777,6 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
         )
         el_ra = round(time.perf_counter() - t0, 2)
         prep_timings_route_a[vid_id] = el_ra
-        sdir_ra = BASELINE_MCP_DATA_DIR / "cache" / target.video_key
         sess_ra = json.loads((sdir_ra / "session.json").read_text(encoding="utf-8"))
         # Pre-warm clean-deck OCR index once on Route-A session so Col 1 (Text/OCR Only) & `_assert_zero_transcript_ocr_overlap` inspect real keyframe OCR!
         if (sess_ra.get("keyframes") or []) and not ((sess_ra.get("ocr_index") or {}).get("items")):
@@ -759,15 +789,28 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
             "sdir": sdir_ra,
             "session": sess_ra,
             "prepare_markdown": md_ra,
+            "prepare_cache_hit": ra_cache_hit,
             "elapsed_sec": el_ra,
         }
-        print(f"[PREPARE Route-A] {vid_id} ({vpath.name}) -> key={target.video_key} | elapsed={el_ra}s", flush=True)
+        print(
+            f"[PREPARE Route-A] {vid_id} ({vpath.name}) -> key={target.video_key} | "
+            f"cache_hit={ra_cache_hit} | call_elapsed={el_ra}s",
+            flush=True,
+        )
 
     # Step 0B: Prepare Route-B v2.5 Active L3 sessions (`l3_mode="auto"`) in `ISOLATED_MCP_DATA_DIR`
     _set_active_data_dir(ISOLATED_MCP_DATA_DIR)
     for vid_id in selected_videos:
         vpath = Path(VIDEOS[vid_id]["path"])
         target = resolve_video_target(str(vpath))
+        sdir_l3 = ISOLATED_MCP_DATA_DIR / "cache" / target.video_key
+        t1_file = sdir_l3 / "l3" / "l3_tier1.json"
+        exp_r = VIDEOS[vid_id]["expected_route"]
+        l3_cache_hit = (
+            (not force_refresh)
+            and (sdir_l3 / "session.json").is_file()
+            and (exp_r == "route_a_screen" or t1_file.is_file())
+        )
         t0 = time.perf_counter()
         md_l3 = mcp_mod.prepare_full_video(
             str(vpath),
@@ -777,8 +820,13 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
         )
         el_l3 = round(time.perf_counter() - t0, 2)
         prep_timings_l3[vid_id] = el_l3
-        sdir_l3 = ISOLATED_MCP_DATA_DIR / "cache" / target.video_key
-        t1_file = sdir_l3 / "l3" / "l3_tier1.json"
+
+        # Purge any stale `tier2_*` directories and reset `l3_action_events.json` strictly to Tier-1 state
+        l3_sub = sdir_l3 / "l3"
+        if l3_sub.is_dir():
+            for stale_t2 in l3_sub.glob("tier2_*"):
+                if stale_t2.is_dir():
+                    shutil.rmtree(stale_t2, ignore_errors=True)
         if t1_file.is_file() and not force_refresh:
             seed_action_events_from_tier1(
                 sdir_l3,
@@ -786,20 +834,31 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
                 json.loads(t1_file.read_text(encoding="utf-8")),
                 force_replace_tier1=True,
             )
+
         sess_l3 = json.loads((sdir_l3 / "session.json").read_text(encoding="utf-8"))
+        # Pre-warm `ocr_index` identically on `ISOLATED_MCP_DATA_DIR` so cold vs warm runs see identical cognitive/OCR state in E2_05!
+        if (sess_l3.get("keyframes") or []) and not ((sess_l3.get("ocr_index") or {}).get("items")):
+            ocr_idx_l3 = build_clean_deck_ocr_index(sess_l3, max_frames=min(45, len(sess_l3["keyframes"])))
+            if ocr_idx_l3.get("items"):
+                sess_l3["ocr_index"] = ocr_idx_l3
+                (sdir_l3 / "session.json").write_text(json.dumps(sess_l3, ensure_ascii=False, indent=2), encoding="utf-8")
+
         vram_t1 = _collect_tier1_peak_vram(sdir_l3)
+        t1_cold_sec = _collect_tier1_cold_elapsed(sdir_l3)
         peak_vram_mb = max(peak_vram_mb, vram_t1)
         prepared_l3[vid_id] = {
             "video_key": target.video_key,
             "sdir": sdir_l3,
             "session": sess_l3,
             "prepare_markdown": md_l3,
+            "prepare_cache_hit": l3_cache_hit,
+            "tier1_cold_index_sec": t1_cold_sec,
             "tier1_vram_mb": round(vram_t1, 1),
             "elapsed_sec": el_l3,
         }
         print(
             f"[PREPARE v2.5 L3] {vid_id} ({vpath.name}) -> key={target.video_key} | "
-            f"elapsed={el_l3}s | tier1_vram={vram_t1:.1f} MB",
+            f"cache_hit={l3_cache_hit} | call_elapsed={el_l3}s | tier1_cold={t1_cold_sec}s | tier1_vram={vram_t1:.1f} MB",
             flush=True,
         )
 
@@ -1010,7 +1069,7 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
         if cov_pct > MAX_GT_PADDED_COVERAGE_PCT:
             raise AssertionError(f"E2_05 padded GT coverage {cov_pct}% > {MAX_GT_PADDED_COVERAGE_PCT}%!")
 
-        # Col 1: Text-only hints under combat_goal vs code_goal
+        # Col 1: Text-only hints under combat_goal vs code_goal (evaluated with identical gt_combat overlap & Top-2 rank/score promotion)
         t_combat = build_attention_hints(
             sess_ra.get("audio_anchors") or [], visual_events=None, keyframes=sess_ra.get("keyframes") or [],
             total_duration=dur, max_hints=budget, goal=combat_goal, l3_hotspots=None,
@@ -1019,7 +1078,16 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
             sess_ra.get("audio_anchors") or [], visual_events=None, keyframes=sess_ra.get("keyframes") or [],
             total_duration=dur, max_hints=budget, goal=code_goal, l3_hotspots=None,
         )
-        col1_pass = bool(t_combat and t_code and float(t_combat[0]["score"]) > float(t_code[0]["score"]))
+
+        def _best_text_hint_rank_score(raw_hints: list[dict[str, Any]]) -> tuple[int, float]:
+            for rk_idx, h in enumerate(raw_hints, start=1):
+                if _any_gt_window_overlaps(float(h.get("start", 0.0)), float(h.get("end", 0.0)), gt_combat, pad=E2_PAD_SEC)[0]:
+                    return rk_idx, float(h.get("score", 0.0))
+            return 999, 0.0
+
+        t_rk_c, t_sc_c = _best_text_hint_rank_score(t_combat)
+        t_rk_k, t_sc_k = _best_text_hint_rank_score(t_code)
+        col1_pass = (t_rk_c <= 2) and ((t_rk_c < t_rk_k) or (t_sc_c > t_sc_k))
 
         # Col 2: True Route-A (`l3_mode="off"`) parsed DIRECTLY from `prepare_full_video` Markdown!
         _set_active_data_dir(BASELINE_MCP_DATA_DIR)
@@ -1364,6 +1432,7 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
             and _intervals_overlap(float(e.get("start_sec", 0.0)), float(e.get("end_sec", 0.0)), z_st, z_en, pad=3.0)
         ]
 
+        t_seg_wall0 = time.time()
         t0 = time.perf_counter()
         seg_md = mcp_mod.read_video_segment(
             vk_l3,
@@ -1374,7 +1443,7 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
         )
         t2_elapsed = round(time.perf_counter() - t0, 2)
 
-        t2_json = _collect_latest_tier2_json(sdir_l3, z_st, z_en)
+        t2_json = _collect_latest_tier2_json(sdir_l3, z_st, z_en, min_mtime=t_seg_wall0 - 0.5)
         tel = t2_json.get("telemetry") or {}
         stage_vram = float(tel.get("max_stage_vram_mb") or 0.0)
         peak_vram_mb = max(peak_vram_mb, stage_vram)
@@ -1553,6 +1622,16 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
         "total_elapsed_sec": total_elapsed,
         "prepare_timings_route_a_sec": prep_timings_route_a,
         "prepare_timings_v25_l3_sec": prep_timings_l3,
+        "prepare_cache_hits": {
+            v: {
+                "route_a": prepared_route_a[v]["prepare_cache_hit"],
+                "v25_l3": prepared_l3[v]["prepare_cache_hit"],
+            }
+            for v in selected_videos
+        },
+        "tier1_cold_index_sec": {
+            v: prepared_l3[v]["tier1_cold_index_sec"] for v in selected_videos
+        },
         "peak_gpu_vram_mb": round(peak_vram_mb, 1),
         "vram_budget_mb": 2500.0,
         "vram_within_budget": peak_vram_mb <= 2500.0,
@@ -1576,8 +1655,11 @@ def run_benchmark(selected_videos: list[str], *, force_refresh: bool = False) ->
                 "expected_route": VIDEOS[v]["expected_route"],
                 "route_a_video_key": prepared_route_a[v]["video_key"],
                 "v25_l3_video_key": prepared_l3[v]["video_key"],
+                "prepare_route_a_cache_hit": prepared_route_a[v]["prepare_cache_hit"],
+                "prepare_cache_hit": prepared_l3[v]["prepare_cache_hit"],
                 "prepare_route_a_sec": prepared_route_a[v]["elapsed_sec"],
                 "prepare_v25_l3_sec": prepared_l3[v]["elapsed_sec"],
+                "tier1_cold_index_sec": prepared_l3[v]["tier1_cold_index_sec"],
                 "tier1_vram_mb": prepared_l3[v]["tier1_vram_mb"],
                 "gt_sheets": VIDEOS[v]["gt_sheets"],
             }
@@ -1592,11 +1674,16 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     e1 = report["e1_routing_and_0vram_gate"]
     ov = report["dynamic_3col_overall"]
     suites = report["suites_3col"]
+    t1_cold_bits = ", ".join(
+        f"{v}={report.get('tier1_cold_index_sec', {}).get(v)}s (cache_hit={report.get('prepare_cache_hits', {}).get(v, {}).get('v25_l3')})"
+        for v in report["selected_videos"]
+    )
     lines = [
         "# v2.5 Audit-Hardened Multi-Minute Real Audio-Visual Long-Video E2E Report",
         "",
         f"- **Videos Evaluated**: `{len(report['selected_videos'])}` real multi-minute videos under neutral filenames `vid_01..vid_04` (`{report['total_footage_sec']}s` = **`{report['total_footage_min']} min`** total audio-visual footage)",
         f"- **End-to-End Elapsed**: `{report['total_elapsed_sec']}s` | **Peak GPU VRAM**: **`{report['peak_gpu_vram_mb']} MB`** (Budget `<= {report['vram_budget_mb']} MB` -> `{'PASS' if report['vram_within_budget'] else 'EXCEEDED'}`)",
+        f"- **Tier-1 Cold Indexing Telemetry**: `{t1_cold_bits}`",
         "- **Hardened Anti-Tautology Guarantees**:",
         "  1. Neutral filenames (`vid_01..vid_04`) eliminate title-keyword routing leakage.",
         "  2. Un-handicapped 3-column comparison: True Route-A runs on physically isolated `BASELINE_MCP_DATA_DIR` with its full 30-keyframe CPU ONNX SigLIP 2 & motion events intact.",

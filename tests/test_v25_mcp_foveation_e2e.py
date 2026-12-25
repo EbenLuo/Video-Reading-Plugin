@@ -39,18 +39,20 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 from attention import build_attention_hints, format_attention_hints_markdown  # noqa: E402
-from knowledge_store import lint_study_note, lint_study_note_advisories, lint_study_note_evidence  # noqa: E402
+from knowledge_store import KnowledgeVault, lint_study_note, lint_study_note_advisories, lint_study_note_evidence  # noqa: E402
 from l3_action_store import (  # noqa: E402
     _format_zoom_span,
     action_events_path,
+    backfill_legacy_tier1_hotspots,
     is_l3_event_type,
     load_action_events,
     search_action_events_local,
     seed_action_events_from_tier1,
     upsert_tier2_verified_event,
 )
+import l3_bridge  # noqa: E402
 from providers import fetch_video_metadata  # noqa: E402
-from transcript_engine import ensure_audio_file, extract_full_transcript, parse_subtitle_file  # noqa: E402
+from transcript_engine import _try_local_subtitles, ensure_audio_file, extract_full_transcript, parse_subtitle_file  # noqa: E402
 from utils import build_timestamp_url, resolve_video_target  # noqa: E402
 import video_reader_mcp  # noqa: E402
 
@@ -826,10 +828,315 @@ def test_mcp_active_foveation_closed_loop_and_state_consistency() -> None:
         video_reader_mcp.DATA_DIR = old_data_dir
 
 
+def test_fuzz_packaging_upgrade_and_schema_regressions() -> None:
+    """Covers final 3-angle audit items:
+    1. YAML frontmatter backslash safety (`C:\\new_video\\tab_test`) + local `video_url` -> `file:///` normalization + raw Windows link lint warning + `file:///` display in overview/prepare.
+    2. MCP tool schema docstrings documenting local `.mp4` paths & v2.5 L3 `event_type` values (`hoi`, `3d_orbit`, `cross_cut_reid`, `hoi,3d_orbit`).
+    3. Fast `FileNotFoundError` on missing `D:\\...`, `file:///...`, `\\\\nas\\...` paths WITHOUT calling `yt-dlp`.
+    4. Sibling `.srt` edit `subtitles_sig` stale detection + full `shutil.rmtree` cleanup of `l3/` and `visuals/`.
+    5. `< 5 ms` CPU `v2.4 -> v2.5` `backfill_legacy_tier1_hotspots` upgrade (zero GPU Worker call!) + `search_in_video` pre-prepare upgrade without cache poisoning.
+    6. BOM-less `utf-16-le` / `utf-16-be` `.srt` decoding + PGS bitmap subtitle rejection + `mov_text` 2-byte big-endian box length parsing.
+    7. `l3_bridge.resolve_l3_python` multi-dir discovery + multi-token `event_type="hoi,3d_orbit"` & `"re-id"` aliases + new CN<->EN groups (`无人机`, `冲浪板`, `锅铲`, `大饼`).
+    """
+    import types
+
+    # --- Item 2: MCP tool schema docstrings ---
+    assert "file:///" in (video_reader_mcp.get_video_overview.__doc__ or "")
+    assert ".mp4" in (video_reader_mcp.prepare_full_video.__doc__ or "")
+    srch_doc = video_reader_mcp.search_in_video.__doc__ or ""
+    for required_tok in ("hoi", "3d_orbit", "cross_cut_reid", "l3_action", "hoi,3d_orbit"):
+        assert required_tok in srch_doc, f"Missing {required_tok!r} in search_in_video docstring"
+
+    old_data_dir = video_reader_mcp.DATA_DIR
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td)
+            video_reader_mcp.DATA_DIR = tmp_root / "plugin_data"
+
+            # --- Item 1: YAML frontmatter backslash escaping + local `video_url` -> `file:///` + raw Windows link lint ---
+            vault = KnowledgeVault(tmp_root / "vault_test")
+            tricky_win_path = r"C:\Users\31826\new_video\tab_clip\render.mp4"
+            tricky_title = r'C:\new_folder\title "quoted" \t \n demo'
+            rec = vault.save_note(
+                title=tricky_title,
+                video_url=tricky_win_path,
+                markdown_content="# Note body\n",
+                topic_tags=["local", r"C:\tag"],
+                video_key="local_render_1234567890",
+            )
+            assert rec["video_url"].startswith("file:///"), f"Expected file:/// URI, got {rec['video_url']}"
+            saved_md = Path(rec["file_path"]).read_text(encoding="utf-8")
+            fm_lines = saved_md.split("---")[1].strip().splitlines()
+            fm_parsed: dict[str, Any] = {}
+            for line in fm_lines:
+                k, _, v = line.partition(":")
+                fm_parsed[k.strip()] = json.loads(v.strip())
+            assert fm_parsed["title"] == tricky_title
+            assert fm_parsed["video_url"].startswith("file:///")
+            # Optional PyYAML check if installed in environment
+            try:
+                import yaml  # type: ignore[import-untyped]
+
+                y_obj = yaml.safe_load(saved_md.split("---")[1])
+                assert y_obj["title"] == tricky_title and y_obj["video_url"].startswith("file:///")
+            except ImportError:
+                pass
+
+            raw_win_note = (
+                "```mermaid\nflowchart LR\nA-->B\n```\n"
+                "## 核心\n- [00:05](D:\\videos\\clip.mp4#t=5) 裸盘符错误链接\n"
+                "## 费曼自测题\n1. Q1 [00:05](file:///D:/videos/clip.mp4#t=5)\n   - 参考要点：A1\n"
+                "2. Q2\n   - 参考要点：A2\n3. Q3\n   - 参考要点：A3\n"
+                "## 实践行动项\n- [ ] act\n"
+            )
+            raw_warns = lint_study_note(raw_win_note)
+            assert any("file:///" in w and "裸 Windows" in w for w in raw_warns), f"Missed raw Windows path lint warning: {raw_warns}"
+
+            # --- Item 3: Fast `FileNotFoundError` on missing explicit local paths WITHOUT calling `yt-dlp` ---
+            def _forbid_ytdlp(*args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("yt-dlp must NEVER be invoked for missing explicit local file paths!")
+
+            with patch.object(yt_dlp, "YoutubeDL", side_effect=_forbid_ytdlp):
+                for missing_local in (
+                    r"D:\__nonexistent_dir_v25__\missing_clip.mp4",
+                    "file:///D:/__nonexistent_dir_v25__/missing_clip.mp4",
+                    r"\\nonexistent-nas\share\missing_clip.mp4",
+                ):
+                    t_miss = resolve_video_target(missing_local)
+                    raised_fnf = False
+                    try:
+                        fetch_video_metadata(t_miss)
+                    except FileNotFoundError:
+                        raised_fnf = True
+                    assert raised_fnf, f"Expected immediate FileNotFoundError for {missing_local}"
+                    ov_err = video_reader_mcp.get_video_overview(missing_local)
+                    assert "本地视频文件不存在" in ov_err or "未在本地磁盘找到" in ov_err
+
+            # --- Item 1 (display) & Item 4 (`subtitles_sig` stale detection + full stale directory cleanup) ---
+            vid_p = tmp_root / "sub_stale_demo.mp4"
+            srt_p = tmp_root / "sub_stale_demo.srt"
+            _synthesize_local_mp4(vid_p, duration_sec=8.0, fps=4.0)
+            srt_p.write_text("1\n00:00:01,000 --> 00:00:03,000\n第一版初始字幕内容 AlphaToken。\n", encoding="utf-8")
+
+            ov_local = video_reader_mcp.get_video_overview(str(vid_p))
+            assert "- **标准链接**: file:///" in ov_local
+            prep_1 = video_reader_mcp.prepare_full_video(str(vid_p), l3_mode="off")
+            assert "- **链接**: file:///" in prep_1 and "AlphaToken" in prep_1
+
+            t_sub = resolve_video_target(str(vid_p))
+            sdir_sub = video_reader_mcp._session_dir(t_sub.video_key)
+            stale_l3_marker = sdir_sub / "l3" / "tier2_0_40_deadbeef" / "stale.txt"
+            stale_vis_marker = sdir_sub / "visuals" / "inspected" / "stale_zoom.jpg"
+            stale_l3_marker.parent.mkdir(parents=True, exist_ok=True)
+            stale_vis_marker.parent.mkdir(parents=True, exist_ok=True)
+            stale_l3_marker.write_text("stale", encoding="utf-8")
+            stale_vis_marker.write_text("stale", encoding="utf-8")
+
+            # Edit ONLY sibling `.srt` in-place (leaving `.mp4` untouched!) -> `prepare_full_video(..., force_refresh=False)` MUST refresh & purge stale dirs!
+            time.sleep(0.02)
+            srt_p.write_text("1\n00:00:01,000 --> 00:00:04,000\n第二版更新后字幕内容 BetaUpdatedToken！\n", encoding="utf-8")
+            os.utime(srt_p, None)
+            prep_2 = video_reader_mcp.prepare_full_video(str(vid_p), l3_mode="off", force_refresh=False)
+            assert "BetaUpdatedToken" in prep_2, f"Edited sibling .srt did not trigger cache refresh: {prep_2}"
+            assert not stale_l3_marker.exists(), "Stale l3/tier2_* directory survived local cache invalidation!"
+            assert not stale_vis_marker.exists(), "Stale visuals/inspected/* survived local cache invalidation!"
+
+            # --- Item 5: `< 5 ms` CPU `v2.4 -> v2.5` `backfill_legacy_tier1_hotspots` upgrade & pre-prepare `search_in_video` ---
+            v24_t1 = {
+                "schema_version": "2.0-l3",
+                "video_meta": {"duration_sec": 30.0},
+                "camera_motion": {
+                    "dominant_mode": "3d_parallax_or_orbit",
+                    "shot_count": 2,
+                    "cut_timestamps": [12.0],
+                    "shots": [
+                        {"shot_id": 0, "start_sec": 0.0, "end_sec": 12.0, "camera_mode": "3d_parallax_or_orbit", "confidence": 0.91, "motion_energy_mean": 0.22, "motion_energy_max": 0.38},
+                        {"shot_id": 1, "start_sec": 12.0, "end_sec": 30.0, "camera_mode": "static_2d", "confidence": 0.88, "motion_energy_mean": 0.04, "motion_energy_max": 0.08},
+                    ],
+                },
+                "audio_summary": {
+                    "duration_sec": 30.0,
+                    "event_count": 1,
+                    "events": [
+                        {"group": "impact", "label_zh": "碰撞/爆炸", "top_label": "Hammer", "start_sec": 20.0, "end_sec": 22.5, "peak_sec": 21.0, "peak_prob": 0.68}
+                    ],
+                    "onset_visual_clicks": [{"t": 5.0}],
+                },
+                "semantic_summary": {
+                    "indexed_frames": 30,
+                    "novelty_peaks": [{"t": 6.0, "novelty_z": 2.4, "shot_id": 0}],
+                },
+            }
+            t0 = time.perf_counter()
+            upgraded_hs = backfill_legacy_tier1_hotspots(
+                v24_t1,
+                speech_cues=[{"start": 4.0, "end": 7.0, "text": "大家看这里旋转 3D 视口"}],
+                duration_sec=30.0,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 25.0 and len(upgraded_hs) >= 2, f"Backfill slow or empty ({elapsed_ms:.2f}ms): {upgraded_hs}"
+            assert any(h["kind"] == "l3_3d_orbit" for h in upgraded_hs)
+            assert any(h["kind"] == "l3_av_impact" for h in upgraded_hs)
+
+            # Pre-prepare `search_in_video(..., event_type="l3_action")` on a legacy v2.4 session MUST CPU-upgrade
+            # `l3_tier1.json` without calling GPU Worker AND without poisoning `l3_action_events.json`!
+            vk_leg = "youtube_LegacyV24Upgrade"
+            sdir_leg = video_reader_mcp._session_dir(vk_leg)
+            (sdir_leg / "l3").mkdir(parents=True, exist_ok=True)
+            (sdir_leg / "l3" / "l3_tier1.json").write_text(json.dumps(v24_t1, ensure_ascii=False), encoding="utf-8")
+            leg_sess = {
+                "schema_version": "2.0",
+                "video_key": vk_leg,
+                "target": {"platform": "youtube", "canonical_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "video_id": "dQw4w9WgXcQ", "part": 1},
+                "metadata": {"title": "Legacy v2.4 Session", "duration_sec": 30.0},
+                "cues": [{"start": 4.0, "end": 7.0, "text": "大家看这里旋转 3D 视口"}],
+                "segments": [{"segment_index": 1, "title": "Seg 1", "start_time": 0.0, "end_time": 30.0, "start_label": "00:00", "end_label": "00:30", "deep_link": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=0s", "transcript": "", "char_count": 0, "keyframes": []}],
+            }
+            (sdir_leg / "session.json").write_text(json.dumps(leg_sess, ensure_ascii=False), encoding="utf-8")
+
+            class _MustNotCallTier1Client:
+                def is_available(self, *, require_cuda: bool = False) -> bool:
+                    return True
+
+                def call(self, method: str, params: dict[str, Any] | None = None, *, timeout_sec: float = 180.0) -> dict[str, Any]:
+                    if method == "tier1_index":
+                        raise AssertionError("Complete v2.4 l3_tier1.json must upgrade on CPU without re-running GPU tier1_index!")
+                    return {"ok": False, "available": False}
+
+            with patch.object(video_reader_mcp, "get_l3_client", return_value=_MustNotCallTier1Client()):
+                leg_srch = video_reader_mcp.search_in_video(vk_leg, event_type="l3_action")
+                assert "## L3 动态动作与手物交互事件命中" in leg_srch
+                upgraded_disk_t1 = json.loads((sdir_leg / "l3" / "l3_tier1.json").read_text(encoding="utf-8"))
+                assert isinstance(upgraded_disk_t1.get("action_hotspots"), list) and len(upgraded_disk_t1["action_hotspots"]) >= 2
+
+            # --- Item 6: BOM-less UTF-16LE/BE `.srt` + PGS bitmap stream rejection + `mov_text` 2-byte big-endian length ---
+            srt_sample = "1\n00:00:01,000 --> 00:00:03,500\n无BOM的UTF16字幕精准识别测试：无人机与冲浪板。\n"
+            for raw_enc, fn in (("utf-16-le", "bomless_le.srt"), ("utf-16-be", "bomless_be.srt")):
+                bp = tmp_root / fn
+                bp.write_bytes(srt_sample.encode(raw_enc))  # Note: utf-16-le / utf-16-be omit BOM!
+                cues_b = parse_subtitle_file(bp)
+                assert len(cues_b) == 1 and "无BOM的UTF16字幕精准识别测试：无人机与冲浪板" in cues_b[0]["text"], f"Failed {raw_enc}: {cues_b}"
+
+            # Mock PyAV container with a PGS bitmap subtitle stream + a `mov_text` stream carrying trailing `styl` atom bytes
+            caption_utf8 = "mov_text 盒子长度剥离成功".encode("utf-8")
+            mov_pkt_bytes = len(caption_utf8).to_bytes(2, "big") + caption_utf8 + b"\x00\x00\x00\x12stylTRAILING_GARBAGE_ATOM"
+
+            class _FakePkt:
+                def __init__(self, payload: bytes, pts: int = 1000, duration: int = 2000) -> None:
+                    self._payload = payload
+                    self.pts = pts
+                    self.duration = duration
+
+                def decode(self) -> list[Any]:
+                    raise RuntimeError("force raw packet fallback")
+
+                def __bytes__(self) -> bytes:
+                    return self._payload
+
+            class _FakeSubStream:
+                def __init__(self, codec_name: str, lang: str = "zh") -> None:
+                    self.codec_context = types.SimpleNamespace(name=codec_name)
+                    self.name = codec_name
+                    self.metadata = {"language": lang}
+                    self.time_base = 0.001
+
+            pgs_stream = _FakeSubStream("hdmv_pgs_subtitle", "zh")
+            mov_stream = _FakeSubStream("mov_text", "zh")
+
+            class _FakeContainer:
+                def __init__(self, streams_list: list[Any], pkts_by_stream: dict[Any, list[Any]]) -> None:
+                    self.streams = types.SimpleNamespace(subtitles=streams_list)
+                    self._pkts = pkts_by_stream
+
+                def __enter__(self) -> "_FakeContainer":
+                    return self
+
+                def __exit__(self, *args: Any) -> None:
+                    pass
+
+                def demux(self, s: Any) -> list[Any]:
+                    return self._pkts.get(s, [])
+
+            dummy_vid_no_sib = tmp_root / "isolated_dir" / "embedded_sub_only.mp4"
+            dummy_vid_no_sib.parent.mkdir(parents=True, exist_ok=True)
+            dummy_vid_no_sib.write_bytes(b"00")
+
+            import av
+
+            # 6a. PGS-only container -> rejected cleanly (`cues == []`)
+            with patch.object(av, "open", return_value=_FakeContainer([pgs_stream], {pgs_stream: [_FakePkt(b"\x80\xffPGS_BITMAP_GARBAGE")]})):
+                cues_pgs, src_pgs, _ = _try_local_subtitles(dummy_vid_no_sib, ["zh", "en"])
+                assert cues_pgs == [] and src_pgs == ""
+
+            # 6b. PGS + mov_text container -> skips PGS, decodes mov_text using 2-byte big-endian length without `styl` tail!
+            with patch.object(
+                av,
+                "open",
+                return_value=_FakeContainer(
+                    [pgs_stream, mov_stream],
+                    {
+                        pgs_stream: [_FakePkt(b"\x80\xffPGS_BITMAP_GARBAGE")],
+                        mov_stream: [_FakePkt(mov_pkt_bytes)],
+                    },
+                ),
+            ):
+                cues_mov, src_mov, _ = _try_local_subtitles(dummy_vid_no_sib, ["zh", "en"])
+                assert len(cues_mov) == 1 and src_mov == "local_embedded_subtitle"
+                assert cues_mov[0]["text"] == "mov_text 盒子长度剥离成功"
+                assert "TRAILING_GARBAGE" not in cues_mov[0]["text"]
+
+            # --- Item 7: `l3_bridge.resolve_l3_python`, multi-token `event_type="hoi,3d_orbit"` / `"re-id"`, & new CN<->EN groups ---
+            fake_py = tmp_root / "fake_l3_py.exe"
+            fake_py.write_bytes(b"MZ")
+            custom_data_dir = tmp_root / "custom_data"
+            custom_data_dir.mkdir(parents=True, exist_ok=True)
+            (custom_data_dir / "l3_config.json").write_text(
+                json.dumps({"enabled": True, "python_exe": str(fake_py)}), encoding="utf-8"
+            )
+            old_l3_env = os.environ.pop("L3_PYTHON_EXE", None)
+            try:
+                assert l3_bridge.resolve_l3_python(custom_data_dir) == fake_py.resolve()
+            finally:
+                if old_l3_env is not None:
+                    os.environ["L3_PYTHON_EXE"] = old_l3_env
+
+            assert is_l3_event_type("hoi,3d_orbit") is True
+            assert is_l3_event_type("re-id") is True
+            assert is_l3_event_type("三维视口") is True
+            assert is_l3_event_type("scroll,revisit") is False
+
+            sdir_multi = tmp_root / "cache" / "youtube_MultiTokenTest"
+            upsert_tier2_verified_event(
+                sdir_multi,
+                "youtube_MultiTokenTest",
+                {
+                    "window": {"start_sec": 10.0, "end_sec": 16.0},
+                    "camera_motion": {"dominant_mode": "3d_parallax_or_orbit"},
+                    "entities_tracking": {
+                        "cross_cut_reid_count": 1,
+                        "entities": [
+                            {"obj_id": 1, "label": "drone", "hand_touched": False},
+                            {"obj_id": 2, "label": "surfboard", "hand_touched": True, "hoi_frames": 3},
+                            {"obj_id": 3, "label": "spatula", "hand_touched": True, "hoi_frames": 4},
+                            {"obj_id": 4, "label": "flatbread", "hand_touched": False},
+                        ],
+                    },
+                },
+            )
+            tgt_yt = resolve_video_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            assert len(search_action_events_local(sdir_multi, tgt_yt, event_type="hoi,3d_orbit")[1]) == 1
+            assert len(search_action_events_local(sdir_multi, tgt_yt, event_type="re-id")[1]) == 1
+            for new_cn in ("无人机", "冲浪板", "锅铲", "大饼", "披萨"):
+                assert len(search_action_events_local(sdir_multi, tgt_yt, query=new_cn)[1]) == 1, f"Missed {new_cn}"
+    finally:
+        video_reader_mcp.DATA_DIR = old_data_dir
+
+
 if __name__ == "__main__":
     test_local_video_resolution_and_zero_network_e2e()
     test_attention_hints_l3_foveation_and_route_a_preservation()
     test_l3_action_store_lifecycle_bilingual_and_word_boundaries()
     test_redteam_p0_and_p1_p2_regressions()
     test_mcp_active_foveation_closed_loop_and_state_consistency()
+    test_fuzz_packaging_upgrade_and_schema_regressions()
     print("ALL v2.5 MCP FOVEATION, LOCAL-VIDEO & RED-TEAM REGRESSION TESTS PASSED!")

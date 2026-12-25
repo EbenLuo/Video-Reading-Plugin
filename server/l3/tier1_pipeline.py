@@ -105,14 +105,21 @@ def _resolve_effective_tier1_duration(
 
 
 def _find_sibling_audio(video_path: Path) -> Path | None:
-    """Auto-detects Bilibili/YouTube sibling separate audio files (e.g. `audio.m4a`) when video is video-only."""
+    """Auto-detects Bilibili/YouTube sibling separate audio files (e.g. `media/audio.m4a`) when video is video-only.
+
+    Requires stem-matched `{stem}_audio{ext}` or `{stem}{ext}` in arbitrary user directories so a silent
+    local file (e.g. `D:\\Downloads\\silent.mp4`) never ingests an unrelated `audio.mp3`; generic `audio{ext}`
+    is permitted strictly inside `media/` session cache folders or `video*` split-stream filenames.
+    """
     parent = video_path.parent
     stem = video_path.stem
+    allow_generic_audio = parent.name.lower() == "media" or stem.lower().startswith("video")
     candidates: list[Path] = []
     for ext in _SIBLING_AUDIO_EXTS:
-        candidates.append(parent / f"audio{ext}")
         candidates.append(parent / f"{stem}_audio{ext}")
         candidates.append(parent / f"{stem}{ext}")
+        if allow_generic_audio:
+            candidates.append(parent / f"audio{ext}")
     for c in candidates:
         if c != video_path and c.exists() and c.stat().st_size > 0:
             return c

@@ -491,6 +491,31 @@ def download_bilibili_public_stream(
     return None
 
 
+_EXPLICIT_LOCAL_PATH_SYNTAX_RE = re.compile(r"^(?:file://|[A-Za-z]:[/\\]|\\\\)", re.IGNORECASE)
+_TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text", "utf8"}
+
+
+def is_explicit_local_path_syntax(raw: str) -> bool:
+    """Returns True when `raw` is explicitly a `file://` URI, Windows drive path (`C:\\...`), or UNC path (`\\\\...`)."""
+    s = (raw or "").strip().strip('"').strip("'")
+    return bool(_EXPLICIT_LOCAL_PATH_SYNTAX_RE.match(s))
+
+
+def compute_local_subtitles_sig(video_path: Path) -> list[list[Any]]:
+    """Computes a JSON-serializable signature `[[name, size, mtime_ns], ...]` for all sibling `.srt`/`.vtt` files."""
+    subs = _discover_local_sibling_subtitles(video_path.resolve())
+    sig: list[list[Any]] = []
+    for s in subs:
+        sp = Path(str(s.get("path") or ""))
+        try:
+            sst = sp.stat()
+            sig.append([sp.name, int(sst.st_size), int(sst.st_mtime_ns)])
+        except OSError:
+            continue
+    sig.sort(key=lambda item: str(item[0]).lower())
+    return sig
+
+
 def _discover_local_sibling_subtitles(video_path: Path) -> list[dict[str, Any]]:
     """Discovers sibling `.srt` / `.vtt` files next to `video_path` without glob bracket pitfalls."""
     parent = video_path.parent
@@ -534,7 +559,7 @@ def fetch_local_video_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
     """Probes a local video file via PyAV (with OpenCV fallback) with zero network calls."""
     p = Path(target.canonical_url).resolve()
     if not p.is_file():
-        raise FileNotFoundError(f"Local video file does not exist: {p}")
+        raise FileNotFoundError(f"本地视频文件不存在: {target.canonical_url}")
 
     dur = 0.0
     width = 0
@@ -589,6 +614,13 @@ def fetch_local_video_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
                     continue
 
             for s_idx, sub_s in enumerate(container.streams.subtitles, start=1):
+                codec_name = str(
+                    getattr(getattr(sub_s, "codec_context", None), "name", "")
+                    or getattr(sub_s, "name", "")
+                    or ""
+                ).strip().lower()
+                if codec_name and codec_name not in _TEXT_SUBTITLE_CODECS:
+                    continue
                 s_meta = sub_s.metadata or {}
                 s_lang = str(s_meta.get("language") or f"track_{s_idx}")
                 embedded_subs.append({"lang": s_lang, "source": "embedded_subtitle"})
@@ -643,6 +675,7 @@ def fetch_local_video_metadata(target: ResolvedVideoTarget) -> dict[str, Any]:
         "source_stat": {
             "size": int(st_info.st_size),
             "mtime_ns": int(st_info.st_mtime_ns),
+            "subtitles_sig": compute_local_subtitles_sig(p),
         },
         "description": desc,
         "stats": {},
@@ -660,6 +693,8 @@ def fetch_video_metadata(
     """Fetches comprehensive metadata, multi-part info, chapters, and subtitle tracks."""
     if target.platform == "local":
         return fetch_local_video_metadata(target)
+    if is_explicit_local_path_syntax(target.canonical_url):
+        raise FileNotFoundError(f"本地视频文件不存在: {target.canonical_url}")
 
     if target.platform == "bilibili":
         try:

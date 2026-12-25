@@ -56,10 +56,21 @@ def resolve_l3_python(data_dir: Path | None = None) -> Path | None:
         p = Path(env_raw).expanduser()
         return p.resolve() if p.is_file() else None
 
-    candidates: list[Path] = []
+    home_dir = Path.home()
+    cfg_dirs: list[Path] = []
     if data_dir is not None:
+        cfg_dirs.append(Path(data_dir))
+    for default_cfg_dir in (
+        home_dir / ".gemini" / "antigravity" / "plugin_data" / "video-reading-plugin",
+        home_dir / ".video-reading-plugin" / "data",
+    ):
+        if default_cfg_dir not in cfg_dirs:
+            cfg_dirs.append(default_cfg_dir)
+
+    candidates: list[Path] = []
+    for cdir in cfg_dirs:
         for cfg_name in ("l3_config.json", "config.json"):
-            cfg_p = Path(data_dir) / cfg_name
+            cfg_p = cdir / cfg_name
             if cfg_p.is_file():
                 try:
                     cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
@@ -73,12 +84,16 @@ def resolve_l3_python(data_dir: Path | None = None) -> Path | None:
                 except Exception:
                     pass
 
-    # Local repo `.venv-l3` (Windows & POSIX)
+    # Local repo, installed global plugin dir, and sibling L3 repo `.venv-l3` (Windows & POSIX)
+    installed_plugin_dir = home_dir / ".gemini" / "config" / "plugins" / "video-reading-plugin"
     candidates.extend(
         [
             _REPO_ROOT / ".venv-l3" / "Scripts" / "python.exe",
             _REPO_ROOT / ".venv-l3" / "bin" / "python",
+            installed_plugin_dir / ".venv-l3" / "Scripts" / "python.exe",
+            installed_plugin_dir / ".venv-l3" / "bin" / "python",
             _REPO_ROOT.parent / "Video-Reading-Plugin-L3" / ".venv-l3" / "Scripts" / "python.exe",
+            _REPO_ROOT.parent / "Video-Reading-Plugin-L3" / ".venv-l3" / "bin" / "python",
         ]
     )
 

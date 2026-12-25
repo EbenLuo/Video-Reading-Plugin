@@ -24,7 +24,7 @@ from .camera_motion import analyze_camera_motion, compute_static_ui_mask
 from .clip_bundle import export_clip_bundle
 from .config import apply_l3_cache_env
 from .entity_tracker import has_explicit_prompts
-from .flow_tracker import compute_dense_residual_flow, track_points_cotracker3
+from .flow_tracker import build_hybrid_cotracker_queries, compute_dense_residual_flow, track_points_cotracker3
 from .json_utils import dumps_strict_json
 from .media_io import decode_video_rgb_pts
 from .model_host import ModelHost, get_model_host
@@ -91,7 +91,7 @@ def run_tier2_window_analysis(
 
     # Stage 1: P1-Lite Camera Motion & Static UI Mask (CPU)
     cam_rep = analyze_camera_motion(frames_rgb, ts_list, work_width=512)
-    static_mask, _, _, has_ui = compute_static_ui_mask(frames_rgb)
+    static_mask, _, active_vp_bbox, has_ui = compute_static_ui_mask(frames_rgb)
 
     # Stage 2: P1 Tier-2 Dense Residual Optical Flow (RAFT-Small GPU -> unload)
     flow_res: dict[str, Any] = {}
@@ -110,7 +110,6 @@ def run_tier2_window_analysis(
 
     # Stage 3: P2 Tier-2 Prompt-Free Auto-Entity Discovery (or Open-Vocab) + Shot-Aware Cross-Cut Re-ID
     entity_res: dict[str, Any] = {}
-    entity_query_pts: list[tuple[int, float, float]] | None = None
     if run_entities:
         # Clean stale overlay from any prior run in this directory before writing new results
         (out_p / "entities_overlay.jpg").unlink(missing_ok=True)
@@ -129,55 +128,27 @@ def run_tier2_window_analysis(
             det_m = entity_res.setdefault("detection_meta", {})
             if isinstance(det_m, dict):
                 det_m["motion_discovery_disabled_by_run_flow_false"] = True
-        # Build targeted CoTracker3 seed points from tracked entities (explicit prompts OR top dynamic auto-discovered
-        # entities on single-shot clips; guard against seeding at the final 2 frames where forward tracking has 0 span!).
-        use_ent_pts = has_explicit_prompts(entity_prompts) or (
-            len(cam_rep.shots) <= 1
-            and any(
-                e.get("hand_touched") or "motion" in str(e.get("discovery_source", ""))
-                for e in (entity_res.get("entities") or [])
-            )
-        )
-        if use_ent_pts and entity_res.get("entities"):
-            pts: list[tuple[int, float, float]] = []
-            for ent in entity_res["entities"][:4]:
-                fi_first = int(ent.get("first_visible_frame_idx", ent.get("seed_frame_idx", 0)))
-                fi_seed = int(ent.get("seed_frame_idx", 0))
-                if ent.get("start_bbox_norm") and fi_first <= fi_seed:
-                    bx = ent["start_bbox_norm"]
-                    fi = fi_first
-                elif ent.get("seed_bbox_norm"):
-                    bx = ent["seed_bbox_norm"]
-                    fi = fi_seed
-                else:
-                    bx = ent.get("start_bbox_norm")
-                    fi = fi_first
-                if bx and fi < len(frames_rgb) - 2:
-                    cx = 0.5 * (bx[0] + bx[2])
-                    cy = 0.5 * (bx[1] + bx[3])
-                    dx = 0.22 * (bx[2] - bx[0])
-                    dy = 0.22 * (bx[3] - bx[1])
-                    pts.extend(
-                        [
-                            (fi, cx, cy),
-                            (fi, cx - dx, cy - dy),
-                            (fi, cx + dx, cy - dy),
-                            (fi, cx - dx, cy + dy),
-                            (fi, cx + dx, cy + dy),
-                        ]
-                    )
-            if pts:
-                entity_query_pts = pts
 
     # Stage 4: P1 Tier-2 CoTracker3 Online Long-Range Point Tracking (BF16 -> unload)
     tracks_res: dict[str, Any] = {}
     (out_p / "tracks_overlay.jpg").unlink(missing_ok=True)
     if run_cotracker and len(frames_rgb) >= 2:
+        hybrid_query_pts, hybrid_query_meta = build_hybrid_cotracker_queries(
+            frames_rgb,
+            ts_list,
+            static_mask=static_mask if has_ui else None,
+            active_viewport_bbox=active_vp_bbox if has_ui else None,
+            has_ui=has_ui,
+            cut_timestamps=cam_rep.cut_timestamps,
+            flow_frame_proposals=flow_res.get("frame_proposals") or [],
+            entities=entity_res.get("entities") or [],
+            explicit_prompts=has_explicit_prompts(entity_prompts),
+        )
         ct = track_points_cotracker3(
             frames_rgb,
             ts_list,
             grid_size=12,
-            query_points_norm=entity_query_pts,
+            query_points_norm=hybrid_query_pts or None,
             cut_timestamps=cam_rep.cut_timestamps,
             max_width=512,
             use_gpu=use_gpu,
@@ -185,6 +156,7 @@ def run_tier2_window_analysis(
             overlay_path=out_p / "tracks_overlay.jpg",
         )
         tracks_res = ct.to_dict()
+        tracks_res["query_meta"] = hybrid_query_meta
 
     # Stage 5: P5 Native VLM Clip Bundle (`clip.mp4` + optional `slowmo` + `contact_sheet.jpg` + `sidecar.json`)
     bundle_dict: dict[str, Any] | None = None

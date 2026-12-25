@@ -1130,6 +1130,308 @@ def test_uncut_long_3d_shot_localizes_frame_3d_orbit_vs_2d_ui_motion() -> None:
     print("PASS test_uncut_long_3d_shot_localizes_frame_3d_orbit_vs_2d_ui_motion")
 
 
+def test_hybrid_cotracker_queries_ui_viewport_and_multishot_budget() -> None:
+    """Covers Gap 1: `build_hybrid_cotracker_queries` excludes static UI chrome / bottom Screencast-Key strip,
+    enriches multi-phase high-flow corners & 3D edges inside `active_viewport_bbox`, and bounds multi-shot queries."""
+    from l3.flow_tracker import build_hybrid_cotracker_queries, track_points_cotracker3
+
+    h, w = 288, 512
+    frames: list[np.ndarray] = []
+    ts: list[float] = []
+    # Build a synthetic 3D viewport frame with surrounding UI chrome + moving foreground mesh inside [0.20..0.55, 0.30..0.75]
+    static_mask = np.ones((h, w), dtype=bool)
+    vx0, vy0, vx1, vy1 = int(0.20 * w), int(0.30 * h), int(0.55 * w), int(0.75 * h)
+    static_mask[vy0:vy1, vx0:vx1] = False
+    av_bbox = [0.20, 0.30, 0.55, 0.75]
+
+    for fi in range(16):
+        img = np.full((h, w, 3), 42, dtype=np.uint8)
+        # Sharp high-contrast static UI header/panel text lines (would steal naive Shi-Tomasi corners if unmasked!)
+        img[6:16:2, 10:490:6] = (250, 250, 250)
+        img[30:270:8, 430:500:6] = (245, 245, 245)
+        # Bottom Screencast-Keys HUD flash at y >= 0.90
+        if 2 <= fi <= 4:
+            img[int(0.91 * h) : int(0.96 * h), 220:290] = (80, 255, 100)
+        # Moving high-gradient foreground wireframe grid inside active viewport starting at fi >= 3
+        shift = 0 if fi < 3 else (fi - 2) * 4
+        cx, cy = int(0.30 * w) + shift, int(0.50 * h)
+        img[cy - 28 : cy + 28, cx - 28 : cx + 28] = (175, 175, 185)
+        img[cy - 28 : cy + 28 : 7, cx - 28 : cx + 28] = (25, 25, 30)
+        img[cy - 28 : cy + 28, cx - 28 : cx + 28 : 7] = (25, 25, 30)
+        frames.append(img)
+        ts.append(round(fi * 0.25, 3))
+
+    flow_props = [
+        {
+            "frame_idx": 3,
+            "t": 0.75,
+            "p95_px": 45.0,
+            "proposals": [
+                {"bbox_norm": [0.42, 0.91, 0.57, 0.96], "area_pct": 0.5, "mean_residual_px": 30.0},
+                {"bbox_norm": [0.23, 0.38, 0.50, 0.65], "area_pct": 4.2, "mean_residual_px": 12.0},
+            ],
+        },
+        {
+            "frame_idx": 10,
+            "t": 2.50,
+            "p95_px": 28.0,
+            "proposals": [{"bbox_norm": [0.28, 0.38, 0.54, 0.65], "area_pct": 4.5, "mean_residual_px": 15.0}],
+        },
+    ]
+
+    hyb_q, q_meta = build_hybrid_cotracker_queries(
+        frames,
+        ts,
+        static_mask=static_mask,
+        active_viewport_bbox=av_bbox,
+        has_ui=True,
+        flow_frame_proposals=flow_props,
+    )
+    assert q_meta["global_grid"] == 16 and q_meta["fg_enriched"] >= 12
+    assert len(hyb_q) == q_meta["total"] <= 40
+    # Zero points wasted on top header (y < 0.15), right UI panel (x > 0.70), or bottom Screencast Keys (y >= 0.89)!
+    for q_fi, q_x, q_y in hyb_q:
+        assert 0 <= q_fi < len(frames)
+        assert 0.12 <= q_x <= 0.63 and 0.20 <= q_y <= 0.89, f"Query leaked onto static UI chrome / HUD: {(q_fi, q_x, q_y)}"
+    # Verify multi-phase anchoring seeded foreground corners after f00 (`q_fi >= 3`) AND CPU PyrLK contract holds!
+    assert any(q_fi >= 3 for q_fi, _, _ in hyb_q), f"Expected post-f00 peak-flow anchors in {hyb_q}"
+    ct_cpu = track_points_cotracker3(frames, ts, query_points_norm=hyb_q, use_gpu=False)
+    assert ct_cpu.track_count == len(hyb_q) and ct_cpu.active_track_count >= 4
+
+    # Multi-shot budget bound check (7 shots -> bounded <= 135 total queries)
+    cuts_6 = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    hyb_ms, meta_ms = build_hybrid_cotracker_queries(frames, ts, cut_timestamps=cuts_6)
+    assert meta_ms["shots"] == 7 and len(hyb_ms) <= 135
+    print("PASS test_hybrid_cotracker_queries_ui_viewport_and_multishot_budget")
+
+
+def test_multishot_pf_clutter_consolidation_sibling_audio_and_bilingual_vocab() -> None:
+    """Covers Gap 2 (multi-shot prompt-free tail pruning while protecting HOI/Re-ID & single-shot),
+    Worker bilingual vocab sync (`枪` <-> `machine gun`, `砧板` <-> `board`), and `_find_sibling_audio` stem hygiene."""
+    from unittest import mock
+    from l3.entity_tracker import _is_pf_scene_or_verb_label
+    from l3.tier1_pipeline import _find_sibling_audio
+
+    # 1) Architectural scene heads filtered without touching trackable foreground nouns
+    for arch_lbl in ("burial chamber", "elevator shaft", "stone balustrade", "ancient obelisk", "dry riverbed"):
+        assert _is_pf_scene_or_verb_label(arch_lbl) is True, f"Expected architectural scene head filtered: {arch_lbl}"
+    for fg_lbl in ("machine gun", "cutting board", "succulent", "flatbread", "spatula"):
+        assert _is_pf_scene_or_verb_label(fg_lbl) is False
+
+    # 2) Multi-shot post-Re-ID clutter pruning (`n_shots >= 2`, `seed_overrides_by_shot=None`, `prompts=None`)
+    #    Mock `discover_shot_entities` + `propagate_entities_sam2` across 3 shots with realistic clutter vs HOI/Re-ID!
+    h, w = 120, 160
+    rng = np.random.default_rng(42)
+    f_s0 = [rng.integers(20, 35, size=(h, w, 3), dtype=np.uint8) for _ in range(5)]
+    f_s1 = [rng.integers(25, 40, size=(h, w, 3), dtype=np.uint8) for _ in range(5)]
+    f_s2 = [rng.integers(20, 35, size=(h, w, 3), dtype=np.uint8) for _ in range(4)]
+    for fi in range(5):
+        f_s0[fi][30:80, 30:80] = (220, 35, 35)  # red recurring 'pole' in S0
+        f_s0[fi][12:42, 88 + fi * 2 : 128 + fi * 2] = (30, 200, 210)  # cyan low-conf 'catfish'
+        f_s0[fi][6:34, 8:36] = (220, 210, 30)  # yellow stationary 'cowbell'
+        f_s0[fi][78:102, 104:136] = (170, 40, 200)  # purple 1-frame 'whistle'
+    for fi in range(5):
+        f_s1[fi][48:84, 24:76] = (35, 210, 60)  # green held 'machine gun' in S1
+        f_s1[fi][18:105, 92 + fi * 3 : 136 + fi * 3] = (45, 85, 225)  # blue moving 'person' in S1
+    for fi in range(4):
+        f_s2[fi][32:82, 34:84] = (220, 35, 35)  # same red recurring 'pole' in S2 (Re-ID!)
+        f_s2[fi][24:54, 96 + fi * 2 : 136 + fi * 2] = (215, 215, 225)  # achromatic silver low-conf 'zoom lens'
+    frames_14 = f_s0 + f_s1 + f_s2
+    ts_14 = [round(i * 0.25, 3) for i in range(14)]
+    shots_3 = [
+        {"shot_id": 0, "start_idx": 0, "end_idx": 4},
+        {"shot_id": 1, "start_idx": 5, "end_idx": 9},
+        {"shot_id": 2, "start_idx": 10, "end_idx": 13},
+    ]
+
+    fake_seeds_by_call = [
+        # Shot 0: 1 recurring red target + 1 low-conf 'catfish' (0.32) + 1 stationary 'cowbell' + 1 1-frame 'whistle'
+        [
+            {"seed_frame_idx": 0, "label": "pole", "conf": 0.78, "bbox_norm": [30 / w, 30 / h, 80 / w, 80 / h], "discovery_source": "yoloe_generic", "hand_touched": False, "open_vocab_pf": True},
+            {"seed_frame_idx": 0, "label": "catfish", "conf": 0.32, "bbox_norm": [88 / w, 12 / h, 128 / w, 42 / h], "discovery_source": "motion+yoloe", "hand_touched": False, "open_vocab_pf": True},
+            {"seed_frame_idx": 0, "label": "cowbell", "conf": 0.68, "bbox_norm": [8 / w, 6 / h, 36 / w, 34 / h], "discovery_source": "yoloe_generic", "hand_touched": False, "open_vocab_pf": True},
+            {"seed_frame_idx": 2, "label": "whistle", "conf": 0.65, "bbox_norm": [104 / w, 78 / h, 136 / w, 102 / h], "discovery_source": "yoloe_generic", "hand_touched": False, "open_vocab_pf": True},
+        ],
+        # Shot 1: 1 true HOI 'machine gun' + 1 moving 'person' + 1 giant 60% bleed slab 'typewriter'
+        [
+            {"seed_frame_idx": 0, "label": "machine gun", "conf": 0.74, "bbox_norm": [24 / w, 48 / h, 76 / w, 84 / h], "discovery_source": "yoloe_generic+hand_interaction", "hand_touched": True, "hand_contact_source": "mediapipe_full", "hand_contact_frames": [0, 1], "hoi_score": 0.91, "open_vocab_pf": True},
+            {"seed_frame_idx": 0, "label": "person", "conf": 0.91, "bbox_norm": [92 / w, 18 / h, 136 / w, 105 / h], "discovery_source": "motion+yoloe", "hand_touched": False, "is_person": True, "open_vocab_pf": True},
+            {"seed_frame_idx": 0, "label": "typewriter", "conf": 0.60, "bbox_norm": [0.01, 0.01, 0.98, 0.92], "discovery_source": "motion+yoloe", "hand_touched": False, "open_vocab_pf": True},
+        ],
+        # Shot 2: recurring red 'pole' + low-conf 'zoom lens' (0.21)
+        [
+            {"seed_frame_idx": 0, "label": "pole", "conf": 0.76, "bbox_norm": [34 / w, 32 / h, 84 / w, 82 / h], "discovery_source": "yoloe_generic", "hand_touched": False, "open_vocab_pf": True},
+            {"seed_frame_idx": 0, "label": "zoom lens", "conf": 0.21, "bbox_norm": [96 / w, 24 / h, 136 / w, 54 / h], "discovery_source": "motion+yoloe", "hand_touched": False, "open_vocab_pf": True},
+        ],
+    ]
+    call_idx = {"i": 0}
+
+    def _fake_discover(*_a, **_kw):
+        idx = call_idx["i"]
+        call_idx["i"] += 1
+        s_list = [dict(x) for x in fake_seeds_by_call[idx]]
+        return s_list, {"mode": "prompt_free_auto", "detector_backend": "yoloe_26s_seg_pf", "selected": len(s_list)}
+
+    def _fake_prop(s_frames, s_ts, local_seeds, **_kw):
+        t_l = len(s_frames)
+        m_bf: dict[int, dict[int, np.ndarray]] = {fi: {} for fi in range(t_l)}
+        ents_p = []
+        for s in local_seeds:
+            oid = int(s["obj_id"])
+            lbl = s["label"]
+            bn = s["bbox_norm"]
+            # Make 'whistle' survive only 1 frame; 'typewriter' bleed to 60% slab; 'person' move rightward
+            vis_fs = [0] if lbl == "whistle" else list(range(t_l))
+            for fi in vis_fs:
+                m = np.zeros((h, w), dtype=bool)
+                if lbl == "typewriter":
+                    m[2 : int(0.82 * h), 2 : int(0.95 * w)] = True
+                else:
+                    dx_p = (fi * 4) if lbl in ("person", "catfish", "zoom lens") else 0
+                    x0 = max(0, min(w - 6, int(bn[0] * w) + dx_p))
+                    y0 = max(0, min(h - 6, int(bn[1] * h)))
+                    x1 = max(x0 + 4, min(w, int(bn[2] * w) + dx_p))
+                    y1 = max(y0 + 4, min(h, int(bn[3] * h)))
+                    m[y0:y1, x0:x1] = True
+                m_bf[fi][oid] = m
+            ents_p.append(
+                {
+                    "obj_id": oid,
+                    "label": lbl,
+                    "seed_frame_idx": int(s.get("seed_frame_idx", 0)),
+                    "seed_conf": float(s.get("conf", 0.8)),
+                    "visible_frames": len(vis_fs),
+                    "visible_spans": [[float(s_ts[vis_fs[0]]), float(s_ts[vis_fs[-1]])]],
+                    "occlusion_events": [],
+                    "seed_bbox_norm": bn,
+                }
+            )
+        return {"backend": "mock_sam2", "entity_count": len(ents_p), "entities": ents_p, "masks_by_frame": m_bf}
+
+    with (
+        mock.patch("l3.auto_reid.discover_shot_entities", side_effect=_fake_discover),
+        mock.patch("l3.auto_reid.propagate_entities_sam2", side_effect=_fake_prop),
+    ):
+        res_ms = track_entities_auto_reid(
+            frames_14,
+            ts_14,
+            prompts=None,
+            shots=shots_3,
+            cut_timestamps=[1.25, 2.5],
+            max_entities=5,
+            use_gpu=False,
+            return_masks=True,
+        )
+
+    kept_labels = [e["label"] for e in res_ms["entities"]]
+    assert "machine gun" in kept_labels and res_ms["hand_interacted_count"] == 1
+    assert "pole" in kept_labels and res_ms["cross_cut_reid_count"] >= 1
+    assert "person" in kept_labels
+    for clutter_lbl in ("catfish", "cowbell", "whistle", "typewriter", "zoom lens"):
+        assert clutter_lbl not in kept_labels, f"Multi-shot clutter leaked into final output: {clutter_lbl} in {kept_labels}"
+    assert [e["obj_id"] for e in res_ms["entities"]] == list(range(1, len(res_ms["entities"]) + 1))
+
+    # 2b) Direct `discover_shot_entities` PF `conf >= 0.28` motion-seed guard + `0.20` zero-candidate fallback
+    from l3.auto_reid import discover_shot_entities
+
+    flow_props = [
+        {
+            "frame_idx": 0,
+            "proposals": [
+                {"bbox_norm": [0.10, 0.20, 0.40, 0.60], "mean_residual_px": 5.5, "area_norm": 0.12},
+                {"bbox_norm": [0.55, 0.20, 0.85, 0.60], "mean_residual_px": 4.8, "area_norm": 0.12},
+            ],
+        }
+    ]
+    pf_mixed = [
+        {"seed_frame_idx": 0, "label": "person", "conf": 0.88, "bbox_norm": [0.10, 0.20, 0.40, 0.60], "open_vocab_pf": True},
+        {"seed_frame_idx": 0, "label": "zoom lens", "conf": 0.22, "bbox_norm": [0.55, 0.20, 0.85, 0.60], "open_vocab_pf": True},
+    ]
+    with mock.patch("l3.auto_reid.detect_entities_yoloe_pf", return_value=(pf_mixed, {"backend": "yoloe_26s_seg_pf"})):
+        seeds_pf, _ = discover_shot_entities(
+            f_s0,
+            prompts=None,
+            shot_flow_proposals=flow_props,
+            use_gpu=True,
+            precomputed_hands_poses=([], {}, {"backend": "mock"}),
+        )
+    assert "person" in [s["label"] for s in seeds_pf]
+    assert "zoom lens" not in [s["label"] for s in seeds_pf], f"0.22 PF hallucination hijacked motion seed: {seeds_pf}"
+
+    pf_low_only = [
+        {"seed_frame_idx": 0, "label": "skateboard", "conf": 0.22, "bbox_norm": [0.30, 0.30, 0.60, 0.65], "open_vocab_pf": True},
+    ]
+    with mock.patch("l3.auto_reid.detect_entities_yoloe_pf", return_value=(pf_low_only, {"backend": "yoloe_26s_seg_pf"})):
+        seeds_fb, _ = discover_shot_entities(
+            f_s0,
+            prompts=None,
+            shot_flow_proposals=[],
+            use_gpu=True,
+            precomputed_hands_poses=([], {}, {"backend": "mock"}),
+        )
+    assert [s["label"] for s in seeds_fb] == ["skateboard"], f"0.20 zero-candidate PF fallback failed: {seeds_fb}"
+
+    # 3) Worker bilingual query expansion matches `枪` -> `machine gun` and `砧板` -> `board`
+    ae_bilingual = {
+        "events": [
+            {
+                "event_id": "t2_weapon",
+                "source_tier": "tier2_verified",
+                "start_sec": 141.0,
+                "end_sec": 147.0,
+                "peak_sec": 143.5,
+                "score": 0.93,
+                "kind": "l3_verified_track",
+                "event_types": ["l3_action", "hoi"],
+                "entities": ["craftsman", "machine gun"],
+                "hoi_interactions": [{"label": "machine gun", "hoi_frames": 3}],
+                "summary_zh": "L3 实测追踪",
+            },
+            {
+                "event_id": "t2_kitchen",
+                "source_tier": "tier2_verified",
+                "start_sec": 21.0,
+                "end_sec": 27.0,
+                "peak_sec": 24.0,
+                "score": 0.91,
+                "kind": "l3_verified_track",
+                "event_types": ["l3_action", "hoi"],
+                "entities": ["person", "board"],
+                "hoi_interactions": [{"label": "board", "hoi_frames": 3}],
+                "summary_zh": "L3 实测追踪",
+            },
+        ]
+    }
+    gun_hits = query_l3_action_candidates(action_events_data=ae_bilingual, query="枪", event_type="hoi")
+    assert len(gun_hits) >= 1 and gun_hits[0].anchor_t == 143.5 and "machine gun" in gun_hits[0].extra["entities"]
+    board_hits = query_l3_action_candidates(action_events_data=ae_bilingual, query="砧板", event_type="hoi")
+    assert len(board_hits) >= 1 and board_hits[0].anchor_t == 24.0 and "board" in board_hits[0].extra["entities"]
+
+    # 4) `_find_sibling_audio` stem hygiene: user folder `Downloads/silent.mp4` MUST NOT ingest `Downloads/audio.mp3`,
+    #    whereas `media/video.mp4` or `Downloads/silent_audio.m4a` IS matched cleanly!
+    with tempfile.TemporaryDirectory() as td:
+        dl_dir = Path(td) / "Downloads"
+        dl_dir.mkdir()
+        silent_vid = dl_dir / "silent.mp4"
+        silent_vid.write_bytes(b"video")
+        unrelated_aud = dl_dir / "audio.mp3"
+        unrelated_aud.write_bytes(b"unrelated")
+        assert _find_sibling_audio(silent_vid) is None, "Unrelated generic audio.mp3 leaked into arbitrary user folder!"
+
+        matched_aud = dl_dir / "silent_audio.m4a"
+        matched_aud.write_bytes(b"matched")
+        assert _find_sibling_audio(silent_vid) == matched_aud
+
+        media_dir = Path(td) / "media"
+        media_dir.mkdir()
+        cache_vid = media_dir / "stream.mp4"
+        cache_vid.write_bytes(b"v")
+        cache_aud = media_dir / "audio.m4a"
+        cache_aud.write_bytes(b"a")
+        assert _find_sibling_audio(cache_vid) == cache_aud
+    print("PASS test_multishot_pf_clutter_consolidation_sibling_audio_and_bilingual_vocab")
+
+
 if __name__ == "__main__":
     test_zero_heavy_gpu_imports_in_active_foveation()
     test_static_screen_zero_false_positives_even_with_speech_and_bgm()
@@ -1141,4 +1443,6 @@ if __name__ == "__main__":
     test_p2_1_onset_click_precision_and_tier2_overlap_dedup()
     test_p2_3_underreported_container_duration_preserves_late_hotspots()
     test_uncut_long_3d_shot_localizes_frame_3d_orbit_vs_2d_ui_motion()
+    test_hybrid_cotracker_queries_ui_viewport_and_multishot_budget()
+    test_multishot_pf_clutter_consolidation_sibling_audio_and_bilingual_vocab()
     print("ALL v2.5 L3 Active Foveation tests PASSED.")

@@ -29,31 +29,46 @@ _L3_EVENT_TYPE_ALIASES: dict[str, str] = {
     "l3_dynamic_action": "l3_action",
     "dynamic_action": "l3_action",
     "l3_verified_track": "l3_action",
+    "dynamic": "l3_action",
+    "action": "l3_action",
     "hoi": "hoi",
     "hand": "hoi",
     "hand_interaction": "hoi",
     "hand_object_interaction": "hoi",
     "手物交互": "hoi",
     "手部交互": "hoi",
+    "手物": "hoi",
+    "手部": "hoi",
     "3d_orbit": "3d_orbit",
     "camera_3d_orbit": "3d_orbit",
     "l3_3d_orbit": "3d_orbit",
     "orbit": "3d_orbit",
     "parallax": "3d_orbit",
     "3d_parallax_or_orbit": "3d_orbit",
+    "3d": "3d_orbit",
+    "3d视口": "3d_orbit",
+    "三维视口": "3d_orbit",
     "cross_cut_reid": "cross_cut_reid",
     "reid": "cross_cut_reid",
+    "re-id": "cross_cut_reid",
     "cross_cut": "cross_cut_reid",
+    "cross-cut": "cross_cut_reid",
     "l3_cross_cut_action": "cross_cut_reid",
     "cross_cut_action": "cross_cut_reid",
     "跨切镜": "cross_cut_reid",
+    "切镜": "cross_cut_reid",
+    "重识别": "cross_cut_reid",
     "occlusion": "occlusion",
     "occlusion_recovery": "occlusion",
+    "occluded": "occlusion",
     "遮挡": "occlusion",
+    "跨遮挡": "occlusion",
     "acoustic_impact": "acoustic_impact",
     "av_impact": "acoustic_impact",
     "l3_av_impact": "acoustic_impact",
     "audio_impact": "acoustic_impact",
+    "音画冲击": "acoustic_impact",
+    "声画冲击": "acoustic_impact",
     "onset_click": "onset_click",
     "click_onset": "onset_click",
 }
@@ -149,6 +164,17 @@ _BILINGUAL_EQUIV_GROUPS: tuple[tuple[str, ...], ...] = (
     ("book", "paper", "document", "书", "书本", "纸", "文档"),
     ("box", "carton", "package", "parcel", "crate", "箱子", "盒子", "包裹", "纸箱"),
     ("chair", "seat", "stool", "table", "desk", "椅子", "座椅", "桌子", "书桌"),
+    ("drone", "quadcopter", "uav", "无人机", "航拍机"),
+    ("boat", "ship", "kayak", "canoe", "sailboat", "yacht", "watercraft", "船", "小船", "皮划艇", "帆船", "游艇"),
+    ("surfboard", "surfing", "冲浪板", "冲浪"),
+    ("snowboard", "ski", "skis", "滑雪板", "单板", "双板"),
+    ("bus", "coach", "minibus", "公交车", "巴士", "大巴"),
+    ("horse", "pony", "stallion", "马", "骏马", "小马"),
+    ("bird", "eagle", "duck", "swan", "goose", "pigeon", "鸟", "小鸟", "飞鸟", "老鹰", "鸭子", "天鹅"),
+    ("racket", "tennis racket", "badminton racket", "网球拍", "球拍", "羽毛球拍"),
+    ("umbrella", "parasol", "雨伞", "伞"),
+    ("flatbread", "pizza", "dough", "pancake", "tortilla", "naan", "大饼", "薄饼", "面饼", "披萨", "烙饼"),
+    ("spatula", "turner", "ladle", "scoop", "锅铲", "铲子", "炒勺"),
     ("hand", "hoi", "hand_interaction", "手", "手拿", "手握", "手持", "手物交互", "手部交互"),
     ("3d", "orbit", "3d_orbit", "parallax", "3d视口", "视口", "环绕", "视差", "建模"),
     ("reid", "cross_cut_reid", "cross_cut", "跨切镜", "重识别", "跨镜头", "保号"),
@@ -216,17 +242,43 @@ def _format_zoom_span(start_sec: float, end_sec: float) -> str:
     return f"{format_timestamp(st)}-{format_timestamp(en)}"
 
 
+_EVENT_TYPE_SPLIT_RE = re.compile(r"[,|;，]+")
+_LEGACY_DEICTIC_RE = re.compile(
+    r"(?:看这里|注意看|注意这|看我手|拿起|旋转|拖动|点击|按住|观察|演示|"
+    r"\b(?:watch|look\s+at|notice|grab|rotate|orbit|drag|hold|press)\b)",
+    re.IGNORECASE,
+)
+
+
+def _parse_l3_event_types(event_type: str) -> list[str]:
+    """Splits single or multi-token `event_type` (`"hoi,3d_orbit"`) into canonical L3 event types."""
+    raw = (event_type or "").strip().lower()
+    if not raw:
+        return []
+    tokens = [t.strip() for t in _EVENT_TYPE_SPLIT_RE.split(raw) if t.strip()]
+    out: list[str] = []
+    for tok in tokens:
+        if tok in _PURE_ROUTE_A_EVENT_TYPES:
+            continue
+        if tok == "all":
+            if "all" not in out:
+                out.append("all")
+        elif tok in _L3_EVENT_TYPE_ALIASES:
+            canon = _L3_EVENT_TYPE_ALIASES[tok]
+            if canon not in out:
+                out.append(canon)
+    return out
+
+
 def action_events_path(sdir: Path) -> Path:
     """Returns `<sdir>/l3/l3_action_events.json`."""
     return Path(sdir) / "l3" / "l3_action_events.json"
 
 
 def is_l3_event_type(event_type: str) -> bool:
-    """Returns True ONLY when `event_type` specifically targets L3 dynamic/HOI/3D/Re-ID/acoustic events."""
-    raw = (event_type or "").strip().lower()
-    if not raw or raw in _PURE_ROUTE_A_EVENT_TYPES or raw == "all":
-        return False
-    return raw in _L3_EVENT_TYPE_ALIASES
+    """Returns True ONLY when `event_type` contains at least one L3 dynamic/HOI/3D/Re-ID/acoustic event type."""
+    parsed = _parse_l3_event_types(event_type)
+    return any(t != "all" for t in parsed)
 
 
 def load_action_events(sdir: Path) -> dict[str, Any]:
@@ -399,6 +451,274 @@ def _is_non_bgm_physical_audio_event(ev: Any) -> bool:
     if "音乐" in lbl_zh or "BGM" in lbl_zh.upper():
         return False
     return True
+
+
+def backfill_legacy_tier1_hotspots(
+    t1_data: dict[str, Any],
+    speech_cues: list[dict[str, Any]] | None = None,
+    duration_sec: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Upgrades a pre-v2.5 (`v2.4.0`) `l3_tier1.json` in `< 5 ms` on CPU by deriving `action_hotspots`
+    from cached `camera_motion.shots`, `audio_summary` (`events` & `onset_visual_clicks`),
+    `semantic_summary.novelty_peaks`, and optional `speech_cues` — zero GPU Worker re-run required."""
+    if not isinstance(t1_data, dict):
+        return []
+    existing_hs = t1_data.get("action_hotspots")
+    if isinstance(existing_hs, list):
+        return existing_hs
+
+    cam = t1_data.get("camera_motion") if isinstance(t1_data.get("camera_motion"), dict) else {}
+    aud = t1_data.get("audio_summary") if isinstance(t1_data.get("audio_summary"), dict) else {}
+    sem = t1_data.get("semantic_summary") if isinstance(t1_data.get("semantic_summary"), dict) else {}
+    shots = [s for s in (cam.get("shots") or []) if isinstance(s, dict)]
+    cut_ts = sorted(_safe_float(t, -1.0) for t in (cam.get("cut_timestamps") or []) if _safe_float(t, -1.0) >= 0.0)
+    aud_evs = [
+        e for e in (aud.get("events") or []) if isinstance(e, dict) and _is_non_bgm_physical_audio_event(e)
+    ]
+    clicks = [c for c in (aud.get("onset_visual_clicks") or []) if isinstance(c, dict) and c.get("t") is not None]
+    nov_peaks = [p for p in (sem.get("novelty_peaks") or []) if isinstance(p, dict) and p.get("t") is not None]
+    cues = [c for c in (speech_cues or []) if isinstance(c, dict) and str(c.get("text") or "").strip()]
+
+    max_shot_end = max((_safe_float(s.get("end_sec"), 0.0) for s in shots), default=0.0)
+    dur = max(
+        _safe_float(duration_sec, 0.0),
+        _safe_float((t1_data.get("video_meta") or {}).get("duration_sec"), 0.0),
+        _safe_float(aud.get("duration_sec"), 0.0),
+        max_shot_end,
+    )
+
+    def _clamp_win(st_v: float, en_v: float) -> tuple[float, float]:
+        s0 = max(0.0, st_v)
+        e0 = max(s0 + 3.5, en_v)
+        if e0 - s0 > 10.0:
+            mid = 0.5 * (s0 + e0)
+            s0, e0 = max(0.0, mid - 5.0), mid + 5.0
+        if dur > 1.0:
+            e0 = min(dur, e0)
+            if e0 - s0 < min(3.0, dur):
+                s0 = max(0.0, e0 - min(4.5, dur))
+        return round(s0, 3), round(max(s0 + 0.5, e0), 3)
+
+    raw_cands: list[dict[str, Any]] = []
+
+    # 1. 3D parallax / viewport orbit & high-motion shots
+    for sh in shots:
+        s_st = _safe_float(sh.get("start_sec"), 0.0)
+        s_en = _safe_float(sh.get("end_sec"), s_st)
+        span = s_en - s_st
+        if span < 1.2:
+            continue
+        c_mode = str(sh.get("camera_mode") or "static_2d").strip()
+        m_mean = _safe_float(sh.get("motion_energy_mean"), 0.0)
+        m_max = _safe_float(sh.get("motion_energy_max"), m_mean)
+        conf = _safe_float(sh.get("confidence"), 0.78)
+        pk = round(0.5 * (s_st + s_en), 3)
+        if c_mode == "3d_parallax_or_orbit" and span >= 1.5:
+            w_st, w_en = _clamp_win(s_st, min(s_en, s_st + 9.0))
+            raw_cands.append(
+                {
+                    "start_sec": w_st,
+                    "end_sec": w_en,
+                    "peak_sec": round(min(w_en, max(w_st, pk)), 3),
+                    "score": 0.82 + min(0.09, 0.06 * conf + 0.05 * m_max),
+                    "kind": "l3_3d_orbit",
+                    "camera_mode": c_mode,
+                    "event_tags": ["l3_action", "3d_orbit"],
+                    "audio_tags": [],
+                    "why_zh": f"L3 动态焦点（3D 视口环绕/视差，时长 {w_en - w_st:.1f}s）",
+                    "signals": {"motion": round(m_max, 3), "camera_conf": round(conf, 3)},
+                }
+            )
+        elif m_max >= 0.14 or (c_mode in ("handheld_shaky", "planar_pan_zoom") and m_mean >= 0.10):
+            w_st, w_en = _clamp_win(pk - 3.0, pk + 3.0)
+            raw_cands.append(
+                {
+                    "start_sec": w_st,
+                    "end_sec": w_en,
+                    "peak_sec": pk,
+                    "score": 0.76 + min(0.14, 0.25 * m_max),
+                    "kind": "l3_dynamic_action",
+                    "camera_mode": c_mode,
+                    "event_tags": ["l3_action"],
+                    "audio_tags": [],
+                    "why_zh": f"L3 高动态镜头区间（相机模式 {c_mode}）",
+                    "signals": {"motion": round(m_max, 3)},
+                }
+            )
+
+    # 2. Rapid multi-cut action montage clusters (>=2 cuts within 5.5s)
+    for idx_c in range(len(cut_ts) - 1):
+        c0 = cut_ts[idx_c]
+        near_cuts = [c for c in cut_ts[idx_c:] if c - c0 <= 5.5]
+        if len(near_cuts) >= 2:
+            w_st, w_en = _clamp_win(c0 - 1.5, near_cuts[-1] + 2.0)
+            pk = round(0.5 * (w_st + w_en), 3)
+            raw_cands.append(
+                {
+                    "start_sec": w_st,
+                    "end_sec": w_en,
+                    "peak_sec": pk,
+                    "score": min(0.90, 0.79 + 0.03 * len(near_cuts)),
+                    "kind": "l3_cross_cut_action",
+                    "camera_mode": str(cam.get("dominant_mode") or "scene_cut"),
+                    "event_tags": ["l3_action", "cross_cut_reid"],
+                    "audio_tags": [],
+                    "why_zh": f"L3 跨切镜连续动作区间（含 {len(near_cuts)} 次快速切镜）",
+                    "signals": {"cut_count": len(near_cuts)},
+                }
+            )
+
+    # 3. Physical non-BGM acoustic events & onset-visual clicks
+    for aev in aud_evs:
+        prob = _safe_float(aev.get("peak_prob"), 0.0)
+        if prob < 0.25:
+            continue
+        a_st = _safe_float(aev.get("start_sec"), 0.0)
+        a_en = max(a_st + 1.0, _safe_float(aev.get("end_sec"), a_st + 2.0))
+        pk = round(_safe_float(aev.get("peak_sec"), 0.5 * (a_st + a_en)), 3)
+        w_st, w_en = _clamp_win(a_st - 1.5, a_en + 1.5)
+        top_lbl = str(aev.get("top_label") or aev.get("group") or "impact").strip()
+        lbl_zh = str(aev.get("label_zh") or top_lbl).strip()
+        tags = ["l3_action", "acoustic_impact"]
+        if "click" in top_lbl.lower():
+            tags.append("onset_click")
+        raw_cands.append(
+            {
+                "start_sec": w_st,
+                "end_sec": w_en,
+                "peak_sec": round(min(w_en, max(w_st, pk)), 3),
+                "score": 0.77 + min(0.16, 0.20 * prob),
+                "kind": "l3_av_impact",
+                "camera_mode": str(cam.get("dominant_mode") or "static_2d"),
+                "event_tags": tags,
+                "audio_tags": [top_lbl],
+                "why_zh": f"L3 声画物理事件焦点（{lbl_zh}: {top_lbl}, p={prob:.2f}）",
+                "signals": {"audio_prob": round(prob, 3)},
+            }
+        )
+
+    for clk in clicks[:16]:
+        t_c = round(_safe_float(clk.get("t"), 0.0), 3)
+        w_st, w_en = _clamp_win(t_c - 2.0, t_c + 3.0)
+        raw_cands.append(
+            {
+                "start_sec": w_st,
+                "end_sec": w_en,
+                "peak_sec": t_c,
+                "score": 0.79,
+                "kind": "l3_av_impact",
+                "camera_mode": str(cam.get("dominant_mode") or "static_2d"),
+                "event_tags": ["l3_action", "onset_click"],
+                "audio_tags": ["Clicking"],
+                "why_zh": "L3 声画同步瞬态点击焦点",
+                "signals": {"onset_click": True},
+            }
+        )
+
+    # 4. Semantic novelty peaks
+    for npk in nov_peaks[:16]:
+        nz = _safe_float(npk.get("novelty_z"), 0.0)
+        if nz < 1.8:
+            continue
+        t_n = round(_safe_float(npk.get("t"), 0.0), 3)
+        w_st, w_en = _clamp_win(t_n - 2.5, t_n + 3.0)
+        raw_cands.append(
+            {
+                "start_sec": w_st,
+                "end_sec": w_en,
+                "peak_sec": t_n,
+                "score": 0.75 + min(0.14, (nz - 1.5) * 0.05),
+                "kind": "l3_dynamic_action",
+                "camera_mode": str(cam.get("dominant_mode") or "static_2d"),
+                "event_tags": ["l3_action"],
+                "audio_tags": [],
+                "why_zh": f"L3 视觉语义突变焦点（novelty_z={nz:.2f}）",
+                "signals": {"novelty_z": round(nz, 3)},
+            }
+        )
+
+    if not raw_cands:
+        return []
+
+    # Enrich candidates with co-occurring audio / novelty / deictic speech signals within +-3.5s
+    for cand in raw_cands:
+        pk = cand["peak_sec"]
+        bonus = 0.0
+        for aev in aud_evs:
+            apk = _safe_float(aev.get("peak_sec"), _safe_float(aev.get("start_sec"), -99.0))
+            if abs(apk - pk) <= 3.5:
+                bonus += 0.03
+                tl = str(aev.get("top_label") or "").strip()
+                if tl and tl not in cand["audio_tags"]:
+                    cand["audio_tags"].append(tl)
+                if "acoustic_impact" not in cand["event_tags"]:
+                    cand["event_tags"].append("acoustic_impact")
+                break
+        if any(abs(_safe_float(c.get("t"), -99.0) - pk) <= 2.5 for c in clicks):
+            bonus += 0.02
+            if "onset_click" not in cand["event_tags"]:
+                cand["event_tags"].append("onset_click")
+        if any(abs(_safe_float(p.get("t"), -99.0) - pk) <= 3.0 for p in nov_peaks):
+            bonus += 0.02
+        speech_snip = ""
+        for cue in cues:
+            c_st = _safe_float(cue.get("start"), -99.0)
+            c_en = _safe_float(cue.get("end"), c_st + 2.0)
+            if c_st - 2.0 <= pk <= c_en + 2.0:
+                txt = str(cue.get("text") or "").strip()
+                if _LEGACY_DEICTIC_RE.search(txt):
+                    speech_snip = txt[:64]
+                    bonus += 0.03
+                    if "deictic_action" not in cand["event_tags"]:
+                        cand["event_tags"].append("deictic_action")
+                    break
+        cand["speech_snippet"] = speech_snip
+        cand["score"] = round(max(0.72, min(0.96, cand["score"] + bonus)), 3)
+
+    # Temporal NMS & budget cap
+    raw_cands.sort(key=lambda c: (-c["score"], c["start_sec"]))
+    budget = min(16, max(4, int(dur // 45.0) + 4)) if dur > 0 else 8
+    kept: list[dict[str, Any]] = []
+    for cand in raw_cands:
+        if len(kept) >= budget:
+            break
+        if any(
+            _intervals_overlap_or_near(
+                cand["start_sec"],
+                cand["end_sec"],
+                prev["start_sec"],
+                prev["end_sec"],
+                min_iou=0.35,
+                max_center_dist=4.5,
+            )
+            for prev in kept
+        ):
+            continue
+        kept.append(cand)
+
+    kept.sort(key=lambda c: c["start_sec"])
+    hotspots: list[dict[str, Any]] = []
+    for idx, c in enumerate(kept, start=1):
+        st_s, en_s = c["start_sec"], c["end_sec"]
+        hotspots.append(
+            {
+                "hotspot_id": f"l3_hs_{idx:02d}",
+                "start_sec": st_s,
+                "end_sec": en_s,
+                "peak_sec": c["peak_sec"],
+                "score": c["score"],
+                "kind": c["kind"],
+                "camera_mode": c["camera_mode"],
+                "event_tags": _dedup_preserve(c["event_tags"]),
+                "audio_tags": _dedup_preserve(c["audio_tags"]),
+                "speech_snippet": c.get("speech_snippet", ""),
+                "signals": c.get("signals") or {},
+                "recommended_zoom_timestamps": _format_zoom_span(st_s, en_s),
+                "recommended_zoom_mode": "l3_track",
+                "why_zh": c["why_zh"],
+            }
+        )
+    return hotspots
 
 
 def seed_action_events_from_tier1(
@@ -1067,19 +1387,14 @@ def search_action_events_local(
     lexical hits to `source_tier == "tier2_verified"` entity/HOI records.
     """
     raw_et = (event_type or "").strip().lower()
-    canon_et = ""
+    canon_ets: list[str] = []
     if raw_et:
-        if raw_et in _PURE_ROUTE_A_EVENT_TYPES:
-            return [], []
-        if raw_et == "all":
-            canon_et = "all"
-        elif raw_et in _L3_EVENT_TYPE_ALIASES:
-            canon_et = _L3_EVENT_TYPE_ALIASES[raw_et]
-        else:
+        canon_ets = _parse_l3_event_types(raw_et)
+        if not canon_ets:
             return [], []
 
     q_clean = (query or "").strip()
-    if not q_clean and not canon_et:
+    if not q_clean and not canon_ets:
         return [], []
 
     store = load_action_events(sdir)
@@ -1092,7 +1407,7 @@ def search_action_events_local(
         for t in _QUERY_SPLIT_RE.split(_strip_boilerplate(q_clean).lower())
         if t and not (_PURE_ASCII_TOK_RE.fullmatch(t) and (t in _QUERY_STOP_ASCII or (len(t) < 3 and t not in _ALLOWED_SHORT_ASCII)))
     ]
-    if q_clean and not valid_q_tokens and not canon_et:
+    if q_clean and not valid_q_tokens and not canon_ets:
         return [], []
     total_q_terms = max(1, len(valid_q_tokens)) if q_clean else 0
 
@@ -1100,15 +1415,19 @@ def search_action_events_local(
     for ev in events:
         if require_verified and ev.get("source_tier") != "tier2_verified":
             continue
-        if canon_et and not _event_matches_l3_type(ev, canon_et):
-            continue
+        ev_type_hits = 0
+        if canon_ets:
+            ev_type_hits = sum(1 for cet in canon_ets if _event_matches_l3_type(ev, cet))
+            if ev_type_hits <= 0:
+                continue
         if q_clean:
             m_cnt, m_qual = _score_query_match(ev, q_clean)
             if m_cnt <= 0:
                 continue
+            m_qual += 0.08 * max(0, ev_type_hits - 1)
             full_match = 1 if m_cnt >= total_q_terms else 0
         else:
-            m_cnt, m_qual, full_match = 1, 1.0, 1
+            m_cnt, m_qual, full_match = 1, 1.0 + 0.08 * max(0, ev_type_hits - 1), 1
 
         is_t2 = 1 if ev.get("source_tier") == "tier2_verified" else 0
         ev_score = _safe_float(ev.get("score"), 0.5)
