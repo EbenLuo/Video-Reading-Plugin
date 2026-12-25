@@ -197,7 +197,8 @@ def run_tier2_window_analysis(
         )
         bundle_dict = bundle.to_dict()
 
-    # Collect peak VRAM across all GPU stages executed serially
+    # Collect process-owned peak VRAM across all GPU stages executed serially
+    # (preferring PyTorch allocator / per-process NVML over OS-wide WDDM device deltas)
     stage_peaks: list[float] = []
     for sub in (
         flow_res.get("vram_telemetry") or {},
@@ -206,10 +207,14 @@ def run_tier2_window_analysis(
         entity_res.get("reid_vram_telemetry") or {},
         tracks_res.get("vram_telemetry") or {},
     ):
-        for k in ("torch_peak_reserved_mb", "nvml_device_delta_mb"):
-            val = float(sub.get(k) or 0.0)
-            if val > 0:
-                stage_peaks.append(val)
+        t_res = max(
+            float(sub.get("torch_peak_reserved_mb") or 0.0),
+            float(sub.get("torch_peak_alloc_mb") or 0.0),
+        )
+        p_proc = float(sub.get("nvml_proc_peak_mb") or 0.0)
+        eff_val = max(t_res, p_proc) if (t_res > 0.0 or p_proc > 0.0) else float(sub.get("nvml_device_delta_mb") or 0.0)
+        if eff_val > 0.0:
+            stage_peaks.append(eff_val)
 
     result: dict[str, Any] = {
         "schema_version": "2.3-l3-tier2",

@@ -144,6 +144,10 @@ def _cleanup_ultralytics_model(model: Any) -> None:
         if inner is not None and hasattr(inner, "pe"):
             inner.pe = None
         if hasattr(model, "predictor"):
+            pred = getattr(model, "predictor", None)
+            pm = getattr(pred, "model", None) if pred is not None else None
+            if pm is not None and hasattr(pm, "to"):
+                pm.to("cpu")
             model.predictor = None
         if hasattr(model, "to"):
             model.to("cpu")
@@ -151,6 +155,50 @@ def _cleanup_ultralytics_model(model: Any) -> None:
             inner.to("cpu")
     except Exception:
         pass
+
+
+def _park_ultralytics_model_to_cpu(model: Any) -> Any:
+    """Non-destructively parks fixed-vocab Ultralytics YOLO/YOLOE-PF/Pose on CPU (0 MB VRAM, preserves `pe`)."""
+    if model is None:
+        return None
+    pred = getattr(model, "predictor", None)
+    if pred is not None:
+        pm = getattr(pred, "model", None)
+        if pm is not None and hasattr(pm, "to"):
+            try:
+                pm.to("cpu")
+            except Exception:
+                pass
+        try:
+            model.predictor = None
+        except Exception:
+            pass
+    inner = getattr(model, "model", None)
+    if hasattr(model, "to"):
+        model.to("cpu")
+    elif inner is not None and hasattr(inner, "to"):
+        inner.to("cpu")
+    # Move any non-buffer CUDA tensor attributes on `inner` and its submodules (e.g. `pe`) without deleting them!
+    if inner is not None:
+        try:
+            import torch
+
+            for k, v in list(vars(inner).items()):
+                if isinstance(v, torch.Tensor) and v.is_cuda:
+                    setattr(inner, k, v.to("cpu"))
+            if hasattr(inner, "modules"):
+                for mod in inner.modules():
+                    for k, v in list(vars(mod).items()):
+                        if isinstance(v, torch.Tensor) and v.is_cuda:
+                            setattr(mod, k, v.to("cpu"))
+        except Exception:
+            pass
+    return model
+
+
+def _unpark_ultralytics_model_for_gpu(model: Any, _device: str) -> Any:
+    """Leaves Ultralytics wrapper in exact freshly-loaded CPU state so `.predict(device=0)` fuses/transfers bit-identically."""
+    return model
 
 
 def _find_yoloe_pf_weights() -> Path | None:
@@ -547,6 +595,8 @@ def detect_entities_yoloe_pf(
             on_gpu=on_gpu,
             unload_after=unload_after,
             cleanup=_cleanup_ultralytics_model,
+            park_cpu=_park_ultralytics_model_to_cpu,
+            unpark_gpu=_unpark_ultralytics_model_for_gpu,
         ) as (model, rep):
             names = getattr(model, "names", {}) or {}
             preds = r0 = boxes = masks_obj = None
@@ -1006,17 +1056,8 @@ def _clear_method_lru_cache(fn: Any) -> None:
                 pass
 
 
-def _cleanup_sam2_bundle(bundle: Any) -> None:
-    """Releases SAM 2.1 GPU model weights AND clears HF transformers CUDA lru_cache position embeddings."""
-    if isinstance(bundle, dict):
-        mdl = bundle.get("model")
-        if mdl is not None and hasattr(mdl, "to"):
-            try:
-                mdl.to("cpu")
-            except Exception:
-                pass
-        bundle.clear()
-    # Clear HF SAM 2.1 module-level @compile_compatible_method_lru_cache CUDA sine position tables (~32.5 MB alloc / 50 MB reserved)
+def _clear_sam2_cuda_lru_caches() -> None:
+    """Clears HF SAM 2.1 module-level `@compile_compatible_method_lru_cache` CUDA sine position tables (~32.5 MB alloc)."""
     try:
         from transformers.models.sam2.modeling_sam2 import Sam2SinePositionEmbedding
 
@@ -1029,6 +1070,26 @@ def _cleanup_sam2_bundle(bundle: Any) -> None:
         _clear_method_lru_cache(getattr(Sam2VideoPositionEmbeddingSine, "build_sine_position_embedding", None))
     except Exception:
         pass
+
+
+def _park_sam2_bundle_to_cpu(bundle: Any) -> Any:
+    """Moves SAM 2.1 model weights to CPU and clears HF CUDA sine caches WITHOUT destroying `bundle` dict."""
+    if isinstance(bundle, dict):
+        mdl = bundle.get("model")
+        if mdl is not None and hasattr(mdl, "to"):
+            mdl.to("cpu")
+    _clear_sam2_cuda_lru_caches()
+    return bundle
+
+
+def _cleanup_sam2_bundle(bundle: Any) -> None:
+    """Releases SAM 2.1 GPU model weights, clears HF CUDA lru_cache position embeddings, and destroys `bundle`."""
+    try:
+        _park_sam2_bundle_to_cpu(bundle)
+    except Exception:
+        pass
+    if isinstance(bundle, dict):
+        bundle.clear()
 
 
 def _load_sam2_image_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str = "cuda") -> dict[str, Any]:
@@ -1094,6 +1155,7 @@ def discover_sam2_grid_seeds(
             on_gpu=True,
             unload_after=unload_after,
             cleanup=_cleanup_sam2_bundle,
+            park_cpu=_park_sam2_bundle_to_cpu,
         ) as (bundle, rep):
             model = bundle["model"]
             proc = bundle["processor"]
@@ -1520,20 +1582,25 @@ def propagate_entities_sam2(
                     on_gpu=True,
                     unload_after=unload_after,
                     cleanup=_cleanup_sam2_bundle,
+                    park_cpu=_park_sam2_bundle_to_cpu,
                 ) as (bundle, rep):
                     model = bundle["model"]
                     proc = bundle["processor"]
                     dtype = bundle["dtype"]
-                    session = out = pm = None
-                    try:
-                        with torch.inference_mode():
-                            session = proc.init_video_session(
+                    earliest_fi = min(by_fi.keys()) if by_fi else 0
+                    latest_fi = max(by_fi.keys()) if by_fi else 0
+
+                    def _run_sam2_session(state_dev: str, cache_sz: int) -> None:
+                        session_loc = out_loc = pm_loc = None
+                        use_cuda_vid = state_dev == "cuda" and t_len <= 28
+                        try:
+                            session_loc = proc.init_video_session(
                                 video=pil_frames,
                                 inference_device="cuda",
-                                processing_device="cpu",
-                                video_storage_device="cpu",
-                                inference_state_device="cpu",
-                                max_vision_features_cache_size=1,
+                                processing_device="cuda" if use_cuda_vid else "cpu",
+                                video_storage_device="cuda" if use_cuda_vid else "cpu",
+                                inference_state_device=state_dev,
+                                max_vision_features_cache_size=cache_sz,
                                 dtype=dtype,
                             )
 
@@ -1544,26 +1611,24 @@ def propagate_entities_sam2(
                                 batch_oids = [oid for oid, _ in pairs]
                                 batch_boxes = [[bx for _, bx in pairs]]
                                 proc.add_inputs_to_inference_session(
-                                    inference_session=session,
+                                    inference_session=session_loc,
                                     frame_idx=fi,
                                     obj_ids=batch_oids,
                                     input_boxes=batch_boxes,
                                 )
-                                model(inference_session=session, frame_idx=fi)
+                                model(inference_session=session_loc, frame_idx=fi)
 
                             # Forward propagation from earliest seed frame + reverse propagation from latest seed frame
                             # so late-seeded objects (e.g. frame n//3 when obj #1 was at frame 0) also get full history!
-                            earliest_fi = min(by_fi.keys()) if by_fi else 0
-                            latest_fi = max(by_fi.keys()) if by_fi else 0
-                            ordered_oids = list(session.obj_ids)
-                            for out in model.propagate_in_video_iterator(session, start_frame_idx=earliest_fi):
-                                fi = int(out.frame_idx)
-                                pm = proc.post_process_masks(
-                                    [out.pred_masks],
+                            ordered_oids = list(session_loc.obj_ids)
+                            for out_loc in model.propagate_in_video_iterator(session_loc, start_frame_idx=earliest_fi):
+                                fi = int(out_loc.frame_idx)
+                                pm_loc = proc.post_process_masks(
+                                    [out_loc.pred_masks],
                                     original_sizes=[[h, w]],
                                     binarize=True,
                                 )[0]  # (num_obj, 1, H, W)
-                                pm_np = pm.detach().cpu().numpy()
+                                pm_np = pm_loc.detach().cpu().numpy()
                                 for oi, oid in enumerate(ordered_oids):
                                     if oi < pm_np.shape[0]:
                                         m = pm_np[oi]
@@ -1574,16 +1639,16 @@ def propagate_entities_sam2(
                                             masks_by_frame[fi][oid_i] = m.astype(bool)
 
                             if latest_fi > 0:
-                                for out in model.propagate_in_video_iterator(
-                                    session, start_frame_idx=latest_fi, reverse=True
+                                for out_loc in model.propagate_in_video_iterator(
+                                    session_loc, start_frame_idx=latest_fi, reverse=True
                                 ):
-                                    fi = int(out.frame_idx)
-                                    pm = proc.post_process_masks(
-                                        [out.pred_masks],
+                                    fi = int(out_loc.frame_idx)
+                                    pm_loc = proc.post_process_masks(
+                                        [out_loc.pred_masks],
                                         original_sizes=[[h, w]],
                                         binarize=True,
                                     )[0]
-                                    pm_np = pm.detach().cpu().numpy()
+                                    pm_np = pm_loc.detach().cpu().numpy()
                                     for oi, oid in enumerate(ordered_oids):
                                         if oi < pm_np.shape[0]:
                                             oid_i = int(oid)
@@ -1592,14 +1657,44 @@ def propagate_entities_sam2(
                                                 if m.ndim == 3:
                                                     m = m[0]
                                                 masks_by_frame[fi][oid_i] = m.astype(bool)
-                        rep.extra.update({"frames": t_len, "entities": len(id_to_seed), "resolution": [w, h]})
-                    finally:
-                        if session is not None and hasattr(session, "reset_inference_session"):
+                        finally:
+                            if session_loc is not None and hasattr(session_loc, "reset_inference_session"):
+                                try:
+                                    session_loc.reset_inference_session()
+                                except Exception:
+                                    pass
+                            del session_loc, out_loc, pm_loc
+
+                    used_state_dev = "cuda" if t_len <= 48 else "cpu"
+                    used_cache_sz = (min(t_len, 28) if latest_fi > 0 else 2) if t_len <= 48 else 1
+                    try:
+                        with torch.inference_mode():
                             try:
-                                session.reset_inference_session()
-                            except Exception:
-                                pass
-                        del session, out, pm, model, proc, bundle
+                                _run_sam2_session(used_state_dev, used_cache_sz)
+                            except torch.cuda.OutOfMemoryError:
+                                if used_state_dev == "cpu":
+                                    raise
+                                logger.warning(
+                                    "SAM 2.1 CUDA inference_state OOM on %d frames; retrying with CPU state offload",
+                                    t_len,
+                                )
+                                masks_by_frame = {fi: {} for fi in range(t_len)}
+                                gc.collect()
+                                torch.cuda.empty_cache()
+                                used_state_dev = "cpu"
+                                used_cache_sz = 1
+                                _run_sam2_session("cpu", 1)
+                        rep.extra.update(
+                            {
+                                "frames": t_len,
+                                "entities": len(id_to_seed),
+                                "resolution": [w, h],
+                                "inference_state_device": used_state_dev,
+                                "vision_cache_size": used_cache_sz,
+                            }
+                        )
+                    finally:
+                        del model, proc, bundle
                 backend = "sam2.1_hiera_tiny_bf16"
                 vram_report = rep.to_dict()
         except Exception as exc:

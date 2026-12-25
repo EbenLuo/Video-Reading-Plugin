@@ -1432,6 +1432,243 @@ def test_multishot_pf_clutter_consolidation_sibling_audio_and_bilingual_vocab() 
     print("PASS test_multishot_pf_clutter_consolidation_sibling_audio_and_bilingual_vocab")
 
 
+def test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency() -> None:
+    """Locks in v2.5 zero-accuracy-loss speed optimizations:
+    1) ModelHost bounded LRU `_cpu_cache` (`max_cpu_cache_models`), `park_cpu`/`unpark_gpu` vs destructive `cleanup`,
+       `get_model_host()` `keep_cpu_cache=True` default vs `ModelHost()` `keep_cpu_cache=False` default, & `_cmd_unload`.
+    2) `_park_sam2_bundle_to_cpu` non-destructive dict preservation + Pre-SAM2 Micro-Cut Seed Budget (`n_shots >= 3`).
+    3) Multi-threaded (`>=16` frames) & static-short-circuited (`mad < 1.0, p99 < 5.0`) `analyze_camera_motion`.
+    4) `run_tier1_index` default `siglip_batch_size=32` and concurrent CPU audio + GPU SigLIP2 execution.
+    """
+    import inspect
+    import threading
+    import time
+    from unittest import mock
+
+    import cv2
+
+    from l3.auto_reid import track_entities_auto_reid
+    from l3.camera_motion import analyze_camera_motion
+    from l3.entity_tracker import _cleanup_sam2_bundle, _park_sam2_bundle_to_cpu
+    from l3.model_host import ModelHost, get_model_host, reset_model_host
+    from l3.tier1_pipeline import run_tier1_index
+    from l3.worker import _cmd_unload
+
+    # 1a) Direct ModelHost() keeps default keep_cpu_cache=False, while get_model_host() enables bounded LRU cache
+    direct_mh = ModelHost()
+    assert direct_mh.keep_cpu_cache is False and direct_mh.max_cpu_cache_models == 4
+    reset_model_host(unload=True)
+    try:
+        singleton_mh = get_model_host()
+        assert singleton_mh.keep_cpu_cache is True and singleton_mh.max_cpu_cache_models == 4
+    finally:
+        reset_model_host(unload=True)
+
+    # 1b) Bounded LRU eviction + park_cpu/unpark_gpu + worker `_cmd_unload(drop_cpu_cache=False|True)`
+    events: list[str] = []
+    mh_lru = ModelHost(keep_cpu_cache=True, max_cpu_cache_models=2)
+
+    class _FakeBundle(dict):
+        pass
+
+    def _mk_loader(tag: str):
+        def _ld():
+            events.append(f"load:{tag}")
+            return _FakeBundle(tag=tag, dev="cuda:0")
+
+        return _ld
+
+    def _park(b: _FakeBundle) -> _FakeBundle:
+        b["dev"] = "cpu"
+        events.append(f"park:{b['tag']}")
+        return b
+
+    def _unpark(b: _FakeBundle, dev: str) -> _FakeBundle:
+        b["dev"] = dev
+        events.append(f"unpark:{b['tag']}->{dev}")
+        return b
+
+    def _destroy(b: _FakeBundle) -> None:
+        events.append(f"destroy:{b.get('tag')}")
+        b.clear()
+
+    with mh_lru.stage("s_a", "m_a", _mk_loader("a"), on_gpu=True, unload_after=True, cleanup=_destroy, park_cpu=_park, unpark_gpu=_unpark):
+        pass
+    assert list(mh_lru._cpu_cache.keys()) == ["m_a"] and mh_lru._cpu_cache["m_a"]["dev"] == "cpu"
+    assert "destroy:a" not in events
+
+    # Warm restore from `_cpu_cache` does NOT re-run loader
+    with mh_lru.stage("s_a2", "m_a", _mk_loader("a"), on_gpu=True, unload_after=True, cleanup=_destroy, park_cpu=_park, unpark_gpu=_unpark) as (ma2, _):
+        assert ma2["dev"] == "cuda:0"
+    assert events.count("load:a") == 1 and "unpark:a->cuda:0" in events
+
+    # Fill m_b then m_c -> LRU evicts oldest (m_a) and runs destructive cleanup on m_a!
+    with mh_lru.stage("s_b", "m_b", _mk_loader("b"), on_gpu=True, unload_after=True, cleanup=_destroy, park_cpu=_park, unpark_gpu=_unpark):
+        pass
+    # Touch m_a so m_b becomes oldest!
+    with mh_lru.stage("s_a3", "m_a", _mk_loader("a"), on_gpu=True, unload_after=True, cleanup=_destroy, park_cpu=_park, unpark_gpu=_unpark):
+        pass
+    with mh_lru.stage("s_c", "m_c", _mk_loader("c"), on_gpu=True, unload_after=True, cleanup=_destroy, park_cpu=_park, unpark_gpu=_unpark):
+        pass
+    assert list(mh_lru._cpu_cache.keys()) == ["m_a", "m_c"]
+    assert "destroy:b" in events and "destroy:a" not in events
+
+    # Worker `_cmd_unload` defaults to drop_cpu_cache=False (freeing GPU while keeping CPU cache),
+    # and drops CPU cache when drop_cpu_cache=True!
+    u_keep = _cmd_unload({}, mh_lru)
+    assert u_keep["unloaded"] is True and u_keep["cpu_cached_models"] == ["m_a", "m_c"]
+    u_drop = _cmd_unload({"drop_cpu_cache": True}, mh_lru)
+    assert u_drop["cpu_cached_models"] == [] and "destroy:a" in events and "destroy:c" in events
+
+    # 2a) `_park_sam2_bundle_to_cpu` keeps dict intact whereas `_cleanup_sam2_bundle` clears it
+    class _DummyTorchMod:
+        def __init__(self) -> None:
+            self.dev = "cuda:0"
+
+        def to(self, d: str):
+            self.dev = d
+            return self
+
+    sam_b = {"model": _DummyTorchMod(), "processor": "proc", "dtype": "bf16"}
+    _park_sam2_bundle_to_cpu(sam_b)
+    assert sam_b["model"].dev == "cpu" and sam_b["processor"] == "proc"
+    _cleanup_sam2_bundle(sam_b)
+    assert sam_b == {}
+
+    # 2b) Pre-SAM2 Micro-Cut Seed Budget (`n_shots >= 3`: <=3f -> 2, 4..6f -> 3, >=7f -> 4, keeping ALL HOI seeds!)
+    h, w = 96, 128
+    frames_15 = [np.full((h, w, 3), 40 + (i * 5) % 120, dtype=np.uint8) for i in range(15)]
+    ts_15 = [round(i * 0.25, 3) for i in range(15)]
+    shots_budget = [
+        {"shot_id": 0, "start_idx": 0, "end_idx": 1},    # len=2 -> cap 2 (unless >2 HOI)
+        {"shot_id": 1, "start_idx": 2, "end_idx": 6},    # len=5 -> cap 3 (with 3 HOI -> all 3 HOI kept!)
+        {"shot_id": 2, "start_idx": 7, "end_idx": 14},   # len=8 -> cap 4
+    ]
+    disc_calls = {"i": 0}
+    seeds_per_shot = [
+        [
+            {"seed_frame_idx": 0, "label": f"s0_obj_{k}", "conf": 0.9 - 0.05 * k, "bbox_norm": [0.1 * k, 0.1, 0.1 * k + 0.18, 0.5], "discovery_source": "motion+yoloe", "hand_touched": False}
+            for k in range(5)
+        ],
+        [
+            {"seed_frame_idx": 0, "label": f"s1_hoi_{k}", "conf": 0.85 - 0.04 * k, "bbox_norm": [0.15 * k, 0.2, 0.15 * k + 0.2, 0.6], "discovery_source": "yoloe_generic+hand_interaction", "hand_touched": True}
+            for k in range(3)
+        ]
+        + [
+            {"seed_frame_idx": 0, "label": "s1_bg", "conf": 0.80, "bbox_norm": [0.65, 0.2, 0.9, 0.6], "discovery_source": "yoloe_generic", "hand_touched": False},
+        ],
+        [
+            {"seed_frame_idx": 0, "label": f"s2_obj_{k}", "conf": 0.92 - 0.05 * k, "bbox_norm": [0.12 * k, 0.15, 0.12 * k + 0.18, 0.55], "discovery_source": "motion+yoloe", "hand_touched": False}
+            for k in range(5)
+        ],
+    ]
+    prop_counts: list[tuple[int, list[str]]] = []
+
+    def _mock_disc(*_a, **_kw):
+        idx = disc_calls["i"]
+        disc_calls["i"] += 1
+        return [dict(x) for x in seeds_per_shot[idx]], {"mode": "prompt_free_auto", "detector_backend": "yoloe_26s_seg_pf"}
+
+    def _mock_sam2(s_frames, s_ts, loc_seeds, **_kw):
+        prop_counts.append((len(s_frames), [str(s["label"]) for s in loc_seeds]))
+        t_l = len(s_frames)
+        m_bf = {fi: {} for fi in range(t_l)}
+        ents = []
+        for s in loc_seeds:
+            oid = int(s["obj_id"])
+            m = np.zeros((h, w), dtype=bool)
+            m[10:40, 10:40] = True
+            for fi in range(t_l):
+                m_bf[fi][oid] = m
+            ents.append({"obj_id": oid, "label": s["label"], "seed_frame_idx": 0, "seed_conf": s["conf"], "visible_frames": t_l, "visible_spans": [[float(s_ts[0]), float(s_ts[-1])]], "occlusion_events": [], "seed_bbox_norm": s["bbox_norm"]})
+        return {"backend": "mock_sam2", "entity_count": len(ents), "entities": ents, "masks_by_frame": m_bf}
+
+    with (
+        mock.patch("l3.auto_reid.discover_shot_entities", side_effect=_mock_disc),
+        mock.patch("l3.auto_reid.propagate_entities_sam2", side_effect=_mock_sam2),
+    ):
+        track_entities_auto_reid(frames_15, ts_15, shots=shots_budget, cut_timestamps=[0.5, 1.75], max_entities=5, use_gpu=False)
+    assert [c[0] for c in prop_counts] == [2, 5, 8]
+    assert len(prop_counts[0][1]) == 2, f"2-frame micro-cut failed to cap to 2 seeds: {prop_counts[0]}"
+    assert prop_counts[1][1] == ["s1_hoi_0", "s1_hoi_1", "s1_hoi_2"], f"HOI seeds lost in 5-frame shot: {prop_counts[1]}"
+    assert len(prop_counts[2][1]) == 4, f"8-frame shot failed to cap to 4 seeds: {prop_counts[2]}"
+
+    # 3) Multi-threaded (>=16 frames) & static-short-circuited `analyze_camera_motion`
+    rng = np.random.default_rng(99)
+    base_canvas = np.full((320, 800, 3), 38, dtype=np.uint8)
+    for _ in range(220):
+        rx = int(rng.integers(10, 750))
+        ry = int(rng.integers(10, 275))
+        rw = int(rng.integers(12, 38))
+        rh = int(rng.integers(12, 38))
+        rcol = tuple(int(c) for c in rng.integers(70, 245, size=3))
+        cv2.rectangle(base_canvas, (rx, ry), (rx + rw, ry + rh), rcol, -1)
+        cv2.circle(base_canvas, (rx + rw // 2, ry + rh // 2), max(3, min(rw, rh) // 4), (250, 250, 250), 1)
+    static_20 = [base_canvas[:288, :512].copy() for _ in range(20)]
+    ts_20 = [i * 0.5 for i in range(20)]
+    with mock.patch("l3.camera_motion._match_pair_points", side_effect=AssertionError("Static short-circuit should skip _match_pair_points!")):
+        rep_st = analyze_camera_motion(static_20, ts_20)
+    assert rep_st.dominant_mode == "static_2d" and rep_st.shots[0].dup_cel_ratio == 1.0
+
+    pan_20 = [base_canvas[:288, i * 10 : 512 + i * 10].copy() for i in range(20)]
+    rep_pan = analyze_camera_motion(pan_20, ts_20)
+    assert rep_pan.dominant_mode == "planar_pan_zoom" and rep_pan.shots[0].mean_h_inlier_ratio >= 0.80
+
+    # 4) `run_tier1_index` default `siglip_batch_size == 32` & concurrent CPU audio + GPU SigLIP2 overlap
+    sig = inspect.signature(run_tier1_index)
+    assert sig.parameters["siglip_batch_size"].default == 32
+
+    overlap_seen = {"both_active": False}
+    active_lock = threading.Lock()
+    active_stages: set[str] = set()
+
+    def _slow_audio(*_a, **_kw):
+        with active_lock:
+            active_stages.add("audio")
+            if "siglip" in active_stages:
+                overlap_seen["both_active"] = True
+        time.sleep(0.08)
+        if "siglip" in active_stages:
+            overlap_seen["both_active"] = True
+        with active_lock:
+            active_stages.discard("audio")
+        from l3.audio_events import AudioAnalysisResult
+
+        z = np.zeros((2,), dtype=np.float32)
+        return AudioAnalysisResult(duration_sec=2.0, events=[], onset_peaks=[], non_speech_active_spans=[], prosody_emphasis=[], rms_times=z, rms_db=z, flux_times=z, flux_z=z, elapsed_sec=0.08)
+
+    def _slow_siglip(s_frames, s_ts, **kw):
+        assert kw.get("batch_size") == 32
+        with active_lock:
+            active_stages.add("siglip")
+            if "audio" in active_stages:
+                overlap_seen["both_active"] = True
+        time.sleep(0.08)
+        if "audio" in active_stages:
+            overlap_seen["both_active"] = True
+        with active_lock:
+            active_stages.discard("siglip")
+        from l3.semantic_index import SigLIP2SemanticIndex
+
+        embs = np.ones((len(s_ts), 16), dtype=np.float16)
+        return SigLIP2SemanticIndex(timestamps=np.asarray(s_ts, dtype=np.float32), frame_embs=embs, logit_scale=4.6, logit_bias=-10.0, shot_ids=np.zeros((len(s_ts),), dtype=np.int32)), {"elapsed_sec": 0.08}
+
+    with tempfile.TemporaryDirectory() as td:
+        fake_v = Path(td) / "v.mp4"
+        fake_v.write_bytes(b"fake")
+        f_4 = [base_canvas[:180, :320].copy() for _ in range(4)]
+        with (
+            mock.patch("l3.tier1_pipeline.decode_video_rgb_pts", return_value=(f_4, [0.0, 0.5, 1.0, 1.5], {"duration_sec": 2.0, "has_audio": True})),
+            mock.patch("l3.tier1_pipeline.decode_audio_to_16k_mono", return_value=(np.ones((32000,), dtype=np.float32) * 0.01, 2.0)),
+            mock.patch("l3.tier1_pipeline.analyze_audio_events", side_effect=_slow_audio),
+            mock.patch("l3.tier1_pipeline.build_siglip2_index", side_effect=_slow_siglip),
+        ):
+            manifest = run_tier1_index(fake_v, Path(td) / "out")
+        assert overlap_seen["both_active"] is True, "Audio CPU stage and SigLIP2 GPU stage did not execute concurrently!"
+        assert manifest["schema_version"] == "2.0-l3"
+    print("PASS test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency")
+
+
 if __name__ == "__main__":
     test_zero_heavy_gpu_imports_in_active_foveation()
     test_static_screen_zero_false_positives_even_with_speech_and_bgm()
@@ -1445,4 +1682,5 @@ if __name__ == "__main__":
     test_uncut_long_3d_shot_localizes_frame_3d_orbit_vs_2d_ui_motion()
     test_hybrid_cotracker_queries_ui_viewport_and_multishot_budget()
     test_multishot_pf_clutter_consolidation_sibling_audio_and_bilingual_vocab()
+    test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency()
     print("ALL v2.5 L3 Active Foveation tests PASSED.")

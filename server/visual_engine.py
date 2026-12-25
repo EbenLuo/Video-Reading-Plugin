@@ -800,7 +800,11 @@ def scan_visual_timeline(
         mag = cv2.magnitude(cv2.Sobel(sig, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sig, cv2.CV_32F, 0, 1, ksize=3))
         sharp = float(np.mean(np.abs(cv2.Laplacian(sig, cv2.CV_32F))))
         small = cv2.resize(sig, (128, 72), interpolation=cv2.INTER_AREA).astype(np.uint8)
-        q_rgb = cv2.resize(rgb, (480, 270), interpolation=cv2.INTER_AREA).astype(np.int16)
+        q_rgb = (
+            rgb.astype(np.int16)
+            if (rgb.shape[0] == 270 and rgb.shape[1] == 480)
+            else cv2.resize(rgb, (480, 270), interpolation=cv2.INTER_AREA).astype(np.int16)
+        )
 
         t_list.append(round(float(t_sec), 2))
         bright_list.append(round(bright, 1))
@@ -859,10 +863,45 @@ def scan_visual_timeline(
         prev_sig = sig
         prev_mag = mag
 
-    # Primary fast path: single sequential PyAV decode pass (much faster than random seeks)
+    # Primary fast path: single sequential PyAV decode pass with C-SIMD libswscale YUV->480x270 RGB24 downscale
     decoded_ok = False
     try:
         import av
+
+        reformatter: Any = None
+        try:
+            from av.video.reformatter import VideoReformatter
+
+            reformatter = VideoReformatter()
+        except Exception:
+            reformatter = None
+
+        interp_mode: str | None = "AREA"
+
+        def _frame_to_small_rgb(vf: Any) -> np.ndarray:
+            nonlocal interp_mode
+            if int(getattr(vf, "width", 0) or 0) > 480 and int(getattr(vf, "height", 0) or 0) > 270:
+                if interp_mode is not None:
+                    for cand_interp in (interp_mode, "BILINEAR"):
+                        try:
+                            if reformatter is not None:
+                                rf = reformatter.reformat(
+                                    vf, width=480, height=270, format="rgb24", interpolation=cand_interp
+                                )
+                            else:
+                                rf = vf.reformat(width=480, height=270, format="rgb24", interpolation=cand_interp)
+                            interp_mode = cand_interp
+                            return rf.to_ndarray()
+                        except Exception:
+                            continue
+                    interp_mode = None
+                try:
+                    if reformatter is not None:
+                        return reformatter.reformat(vf, width=480, height=270, format="rgb24").to_ndarray()
+                    return vf.reformat(width=480, height=270, format="rgb24").to_ndarray()
+                except Exception:
+                    pass
+            return vf.to_ndarray(format="rgb24")
 
         with av.open(str(video_path)) as container:
             if not container.streams.video:
@@ -876,7 +915,7 @@ def scan_visual_timeline(
                 t_sec = float(frame.time) if frame.time is not None else next_t
                 if not use_nonkey and t_sec + 1e-6 < next_t:
                     continue
-                _process_rgb(t_sec, frame.to_ndarray(format="rgb24"))
+                _process_rgb(t_sec, _frame_to_small_rgb(frame))
                 if not use_nonkey:
                     next_t = (math.floor(t_sec / step) + 1.0) * step
         decoded_ok = len(t_list) > 0
@@ -1975,12 +2014,17 @@ def extract_smart_keyframes(
     use_anchors: bool = True,
     dedup_revisits: bool = True,
     refine_progressive: bool = True,
+    precomputed_scan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Scans the full video stream at 1fps, classifies dynamic events, picks surprise-ranked keyframes + deltas,
     applies path-monotonic progressive final-state deduplication, and builds the persistent Screen World Model.
     """
     from world_model import build_screen_world_model, detect_uncovered_screens, refine_progressive_keyframes
 
+    if total_duration <= 0 and precomputed_scan is not None:
+        tl_t = (precomputed_scan.get("timeline") or {}).get("t") or []
+        if tl_t:
+            total_duration = float(tl_t[-1])
     if total_duration <= 0:
         cap = cv2.VideoCapture(str(video_path))
         if cap.isOpened():
@@ -1992,7 +2036,7 @@ def extract_smart_keyframes(
     if total_duration <= 0:
         total_duration = 300.0
 
-    scan = scan_visual_timeline(video_path, total_duration=total_duration)
+    scan = precomputed_scan if precomputed_scan is not None else scan_visual_timeline(video_path, total_duration=total_duration)
     visual_events = classify_visual_events(scan, audio_anchors=audio_anchors) if use_events else []
 
     picks = select_keyframes_by_surprise(
@@ -2198,15 +2242,20 @@ def extract_visuals_for_video(
     cookies_from_browser: str = "",
     cookie_file: str = "",
     audio_anchors: list[dict[str, Any]] | None = None,
+    precomputed_scan: tuple[Path | None, str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Two-tier visual pipeline: direct 720p HTTPS video stream -> YouTube native storyboard fallback."""
-    video_path, stream_err = ensure_video_stream(
-        target,
-        media_cache_dir=media_cache_dir,
-        max_height=720,
-        cookies_from_browser=cookies_from_browser,
-        cookie_file=cookie_file,
-    )
+    scan_cached: dict[str, Any] | None = None
+    if precomputed_scan is not None:
+        video_path, stream_err, scan_cached = precomputed_scan
+    else:
+        video_path, stream_err = ensure_video_stream(
+            target,
+            media_cache_dir=media_cache_dir,
+            max_height=720,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
     if video_path is not None:
         vis = extract_smart_keyframes(
             target,
@@ -2216,6 +2265,7 @@ def extract_visuals_for_video(
             chapters=chapters,
             max_keyframes=max_keyframes,
             audio_anchors=audio_anchors,
+            precomputed_scan=scan_cached,
         )
         if vis.get("keyframes"):
             vis["visual_error"] = ""

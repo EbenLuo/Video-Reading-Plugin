@@ -166,7 +166,7 @@ def _cmd_tier1_index(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
         camera_fps=float(params.get("camera_fps", 2.0)),
         semantic_fps=float(params.get("semantic_fps", 1.0)),
         max_num_patches=int(params.get("max_num_patches", 256)),
-        siglip_batch_size=int(params.get("siglip_batch_size", 16)),
+        siglip_batch_size=int(params.get("siglip_batch_size", 32)),
         run_siglip=bool(params.get("run_siglip", True)),
         run_audio=bool(params.get("run_audio", True)),
         host=host,
@@ -378,10 +378,13 @@ def _cmd_export_clip_bundle(params: dict[str, Any], host: ModelHost) -> dict[str
 
 
 def _cmd_unload(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
-    host.unload(drop_cpu_cache=True)
+    drop_cpu = bool(params.get("drop_cpu_cache", False))
+    host.unload(drop_cpu_cache=drop_cpu)
     snap = host.snapshot_memory()
     return {
         "unloaded": True,
+        "dropped_cpu_cache": drop_cpu,
+        "cpu_cached_models": list(host._cpu_cache.keys()),
         "vram_free_mb": round(snap.device_free_mb, 1),
         "torch_reserved_mb": round(snap.torch_reserved_mb, 1),
     }

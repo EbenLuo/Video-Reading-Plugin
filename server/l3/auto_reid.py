@@ -2155,6 +2155,8 @@ def track_entities_auto_reid(
 
     deferred_sam2_by_shot: dict[int, dict[str, Any]] = {}
     defer_sam2_multi = bool(use_gpu and n_shots >= 2 and (not explicit or want_hybrid))
+    disc_sids = [int(sh["shot_id"]) for sh in shot_ranges if _match_override_for_shot(sh) is None]
+    last_disc_sid = disc_sids[-1] if disc_sids else -1
 
     try:
         for idx_sh, sh in enumerate(shot_ranges):
@@ -2246,7 +2248,7 @@ def track_entities_auto_reid(
                     s_flow.append(remapped)
 
             s_hands = _shot_caller_hands(s0, s1)
-            is_last_shot = idx_sh == (n_shots - 1)
+            is_last_shot = sid == last_disc_sid
             hoi_capture: dict[str, Any] = {}
             defer_capture: dict[str, Any] | None = {} if defer_sam2_multi else None
             s_seeds, s_meta = discover_shot_entities(
@@ -2450,6 +2452,31 @@ def track_entities_auto_reid(
         return no_ent_ret
 
     # Step 2: Run SAM 2.1 propagation per shot (keep SAM 2.1 warm across shots, unload ONCE after last shot!)
+    # Pre-SAM2 Micro-Cut Seed Budget on >=3-shot prompt-free/hybrid clips: caps non-HOI seeds by shot length
+    # (`shot_len <= 3` -> 2, `4..6` -> 3, `>=7` -> min(max_entities, 4)) while ALWAYS keeping all `hand_touched`
+    # HOI seeds up to `max_entities`, avoiding 10+ seconds propagating throwaway micro-cut clutter.
+    if n_shots >= 3 and discovery_mode != "explicit_prompt" and seed_overrides_by_shot is None:
+        max_e_cap = max(1, int(max_entities))
+        for sh_b in shot_ranges:
+            sid_b = int(sh_b["shot_id"])
+            cur_s_b = per_shot_seeds.get(sid_b) or []
+            if not cur_s_b:
+                continue
+            sh_len_b = max(1, int(sh_b["end_idx"]) - int(sh_b["start_idx"]) + 1)
+            shot_cap_b = 2 if sh_len_b <= 3 else (3 if sh_len_b <= 6 else min(max_e_cap, 4))
+            if len(cur_s_b) <= shot_cap_b:
+                continue
+            hoi_s_b = [s for s in cur_s_b if s.get("hand_touched")][:max_e_cap]
+            other_s_b = [s for s in cur_s_b if not s.get("hand_touched")]
+            rem_b = max(0, shot_cap_b - len(hoi_s_b))
+            keep_ids_b = {id(s) for s in hoi_s_b} | {id(s) for s in other_s_b[:rem_b]}
+            capped_b = [s for s in cur_s_b if id(s) in keep_ids_b]
+            per_shot_seeds[sid_b] = capped_b
+            dm_b = det_meta_by_sid.get(sid_b)
+            if dm_b is not None:
+                dm_b["pre_sam2_budget_capped_from"] = len(cur_s_b)
+                dm_b["selected"] = len(capped_b)
+
     # Assign deterministic contiguous shot-local `obj_id = 1..K` so `seed_by_local_oid` NEVER swaps metadata!
     shot_prop_results: dict[int, dict[str, Any]] = {}
     shot_seed_maps: dict[int, dict[int, dict[str, Any]]] = {}

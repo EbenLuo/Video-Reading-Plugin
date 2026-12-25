@@ -13,6 +13,7 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
@@ -106,6 +107,7 @@ class ModelHost:
         device_index: int = 0,
         memory_fraction: float | None = None,
         keep_cpu_cache: bool = False,
+        max_cpu_cache_models: int = 4,
         max_history: int = MAX_HISTORY_ENTRIES,
         nvml_poll_interval_sec: float = 0.05,
     ) -> None:
@@ -123,6 +125,7 @@ class ModelHost:
             self.memory_fraction = 0.55
 
         self.keep_cpu_cache = bool(keep_cpu_cache)
+        self.max_cpu_cache_models = max(1, int(max_cpu_cache_models))
         self.max_history = max(1, int(max_history))
         self.nvml_poll_interval_sec = max(0.01, float(nvml_poll_interval_sec))
 
@@ -134,7 +137,11 @@ class ModelHost:
         self._active_name: str | None = None
         self._active_model: Any | None = None
         self._active_cleanup: Callable[[Any], None] | None = None
-        self._cpu_cache: dict[str, Any] = {}
+        self._active_park_cpu: Callable[[Any], Any] | None = None
+        self._active_unpark_gpu: Callable[[Any, str], Any] | None = None
+        self._cpu_cache: OrderedDict[str, Any] = OrderedDict()
+        self._cpu_cache_cleanups: dict[str, Callable[[Any], None]] = {}
+        self._cpu_cache_unparks: dict[str, Callable[[Any, str], Any]] = {}
         self._gpu_stage_depth: int = 0
         self._gpu_stage_model: str | None = None
         self._pending_cuda_flush: bool = False
@@ -309,31 +316,88 @@ class ModelHost:
             except Exception:
                 pass
 
-    def unload(self, *, drop_cpu_cache: bool = False) -> None:
+    def _evict_cpu_cache_entry(self, name: str) -> None:
+        ev_model = self._cpu_cache.pop(name, None)
+        ev_cleanup = self._cpu_cache_cleanups.pop(name, None)
+        self._cpu_cache_unparks.pop(name, None)
+        if ev_model is None:
+            return
+        if ev_cleanup is not None:
+            try:
+                ev_cleanup(ev_model)
+            except Exception as exc:
+                logger.debug("ModelHost CPU-cache eviction cleanup for %s failed: %s", name, exc)
+        else:
+            self._move_to_device(ev_model, "cpu", strict=False)
+        del ev_model
+
+    def _enforce_cpu_cache_limit(self) -> None:
+        while len(self._cpu_cache) > self.max_cpu_cache_models:
+            oldest_name = next(iter(self._cpu_cache))
+            self._evict_cpu_cache_entry(oldest_name)
+
+    def unload(self, *, drop_cpu_cache: bool = False, allow_cache: bool = True) -> None:
         """Explicitly releases the currently active GPU model and flushes CUDA cache."""
         with self._lock:
             if self._active_model is not None:
                 name = self._active_name or "<unnamed>"
                 model = self._active_model
                 cleanup = self._active_cleanup
+                park_cpu = self._active_park_cpu
+                unpark_gpu = self._active_unpark_gpu
                 self._active_model = None
                 self._active_name = None
                 self._active_cleanup = None
+                self._active_park_cpu = None
+                self._active_unpark_gpu = None
 
-                if cleanup is not None:
+                can_park = (
+                    self.keep_cpu_cache
+                    and (not drop_cpu_cache)
+                    and allow_cache
+                    and (park_cpu is not None or cleanup is None)
+                )
+                if can_park:
+                    try:
+                        moved = park_cpu(model) if park_cpu is not None else self._move_to_device(model, "cpu", strict=False)
+                    except Exception as exc:
+                        logger.debug("ModelHost park_cpu callback for %s failed (%s); falling back to cleanup", name, exc)
+                        if cleanup is not None:
+                            try:
+                                cleanup(model)
+                            except Exception:
+                                pass
+                        else:
+                            self._move_to_device(model, "cpu", strict=False)
+                    else:
+                        if name in self._cpu_cache:
+                            self._cpu_cache.pop(name, None)
+                        self._cpu_cache[name] = moved
+                        self._cpu_cache.move_to_end(name)
+                        if cleanup is not None:
+                            self._cpu_cache_cleanups[name] = cleanup
+                        else:
+                            self._cpu_cache_cleanups.pop(name, None)
+                        if unpark_gpu is not None:
+                            self._cpu_cache_unparks[name] = unpark_gpu
+                        else:
+                            self._cpu_cache_unparks.pop(name, None)
+                        self._enforce_cpu_cache_limit()
+                elif cleanup is not None:
                     try:
                         cleanup(model)
                     except Exception as exc:
                         logger.debug("ModelHost cleanup callback for %s failed: %s", name, exc)
-                elif self.keep_cpu_cache and not drop_cpu_cache:
-                    moved = self._move_to_device(model, "cpu", strict=False)
-                    self._cpu_cache[name] = moved
                 else:
                     self._move_to_device(model, "cpu", strict=False)
                 del model
 
             if drop_cpu_cache:
+                for cached_name in list(self._cpu_cache.keys()):
+                    self._evict_cpu_cache_entry(cached_name)
                 self._cpu_cache.clear()
+                self._cpu_cache_cleanups.clear()
+                self._cpu_cache_unparks.clear()
 
             self._flush_cuda_cache()
 
@@ -344,12 +408,18 @@ class ModelHost:
         *,
         on_gpu: bool = True,
         cleanup: Callable[[Any], None] | None = None,
+        park_cpu: Callable[[Any], Any] | None = None,
+        unpark_gpu: Callable[[Any, str], Any] | None = None,
     ) -> Any:
         """Loads `name`, strictly unloading any other resident GPU model first."""
         with self._lock:
             if on_gpu and self._active_name == name and self._active_model is not None:
                 if cleanup is not None:
                     self._active_cleanup = cleanup
+                if park_cpu is not None:
+                    self._active_park_cpu = park_cpu
+                if unpark_gpu is not None:
+                    self._active_unpark_gpu = unpark_gpu
                 return self._active_model
 
             if on_gpu:
@@ -359,16 +429,36 @@ class ModelHost:
 
             if on_gpu and name in self._cpu_cache:
                 cached = self._cpu_cache.pop(name)
+                saved_cleanup = self._cpu_cache_cleanups.pop(name, None)
+                saved_unpark = self._cpu_cache_unparks.pop(name, None)
+                eff_cleanup = cleanup if cleanup is not None else saved_cleanup
+                eff_unpark = unpark_gpu if unpark_gpu is not None else saved_unpark
+                target_dev = f"cuda:{self.device_index}"
                 try:
-                    moved = self._move_to_device(cached, f"cuda:{self.device_index}", strict=True)
+                    moved = (
+                        eff_unpark(cached, target_dev)
+                        if eff_unpark is not None
+                        else self._move_to_device(cached, target_dev, strict=True)
+                    )
                 except Exception:
                     # Put back safely on CPU and flush partial CUDA allocations before re-raising
-                    self._cpu_cache[name] = self._move_to_device(cached, "cpu", strict=False)
+                    try:
+                        restored = park_cpu(cached) if park_cpu is not None else self._move_to_device(cached, "cpu", strict=False)
+                    except Exception:
+                        restored = self._move_to_device(cached, "cpu", strict=False)
+                    self._cpu_cache[name] = restored
+                    if eff_cleanup is not None:
+                        self._cpu_cache_cleanups[name] = eff_cleanup
+                    if eff_unpark is not None:
+                        self._cpu_cache_unparks[name] = eff_unpark
+                    self._enforce_cpu_cache_limit()
                     self._flush_cuda_cache()
                     raise
                 self._active_name = name
                 self._active_model = moved
-                self._active_cleanup = cleanup
+                self._active_cleanup = eff_cleanup
+                self._active_park_cpu = park_cpu
+                self._active_unpark_gpu = eff_unpark
                 return moved
 
             try:
@@ -382,6 +472,8 @@ class ModelHost:
                 self._active_name = name
                 self._active_model = model
                 self._active_cleanup = cleanup
+                self._active_park_cpu = park_cpu
+                self._active_unpark_gpu = unpark_gpu
             return model
 
     def _append_history(self, report: StageMemoryReport) -> None:
@@ -399,6 +491,8 @@ class ModelHost:
         on_gpu: bool = True,
         unload_after: bool = True,
         cleanup: Callable[[Any], None] | None = None,
+        park_cpu: Callable[[Any], Any] | None = None,
+        unpark_gpu: Callable[[Any, str], Any] | None = None,
     ) -> Iterator[tuple[Any, StageMemoryReport]]:
         """Thread-safe context manager enforcing serial GPU residency & live NVML peak tracking."""
         with self._lock:
@@ -475,7 +569,14 @@ class ModelHost:
             model: Any = None
             had_error = False
             try:
-                model = self.acquire(model_name, loader, on_gpu=on_gpu, cleanup=cleanup)
+                model = self.acquire(
+                    model_name,
+                    loader,
+                    on_gpu=on_gpu,
+                    cleanup=cleanup,
+                    park_cpu=park_cpu,
+                    unpark_gpu=unpark_gpu,
+                )
                 yield model, report
             except BaseException as exc:
                 had_error = True
@@ -531,7 +632,7 @@ class ModelHost:
                         except Exception as exc:
                             logger.debug("CPU ModelHost cleanup for %s failed: %s", model_name, exc)
                 elif not is_nested_same and (unload_after or had_error):
-                    self.unload()
+                    self.unload(allow_cache=not had_error)
                     if had_error:
                         self._pending_cuda_flush = True
 
@@ -545,7 +646,14 @@ def get_model_host() -> ModelHost:
     if _GLOBAL_HOST is None:
         with _GLOBAL_HOST_LOCK:
             if _GLOBAL_HOST is None:
-                _GLOBAL_HOST = ModelHost()
+                raw_keep = os.environ.get("L3_KEEP_CPU_CACHE", "1").strip().lower()
+                keep_cpu = raw_keep not in ("0", "false", "no", "off")
+                raw_max = os.environ.get("L3_MAX_CPU_CACHE_MODELS", "4").strip()
+                try:
+                    max_models = max(1, int(raw_max))
+                except ValueError:
+                    max_models = 4
+                _GLOBAL_HOST = ModelHost(keep_cpu_cache=keep_cpu, max_cpu_cache_models=max_models)
     return _GLOBAL_HOST
 
 

@@ -12,7 +12,10 @@ Hardened after adversarial real-video testing:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -401,6 +404,20 @@ def _sampson_error(F: np.ndarray, pts1: np.ndarray, pts2: np.ndarray) -> np.ndar
     return np.sqrt(num / denom)
 
 
+_ORB_TLS = threading.local()
+
+
+def _get_thread_local_orb_and_bf() -> tuple[Any, Any]:
+    orb = getattr(_ORB_TLS, "orb", None)
+    bf = getattr(_ORB_TLS, "bf", None)
+    if orb is None or bf is None:
+        orb = cv2.ORB_create(nfeatures=800)
+        bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+        _ORB_TLS.orb = orb
+        _ORB_TLS.bf = bf
+    return orb, bf
+
+
 def _match_pair_points(
     g1: np.ndarray,
     g2: np.ndarray,
@@ -446,11 +463,10 @@ def _match_pair_points(
 
     # Large-displacement fallback: ORB + strict Lowe ratio (0.72) when LK loses track on 2fps fast action
     if len(p1) < 24:
-        orb = cv2.ORB_create(nfeatures=800)
+        orb, bf = _get_thread_local_orb_and_bf()
         kp1, des1 = orb.detectAndCompute(g1, valid_mask_u8)
         kp2, des2 = orb.detectAndCompute(g2, valid_mask_u8)
         if des1 is not None and des2 is not None and len(kp1) >= 12 and len(kp2) >= 12:
-            bf = cv2.BFMatcher(cv2.NORM_HAMMING)
             knn = bf.knnMatch(des1, des2, k=2)
             good = [m for pair in knn if len(pair) == 2 for m, n_m in [pair] if m.distance < 0.72 * n_m.distance]
             if len(good) > len(p1):
@@ -637,7 +653,13 @@ def analyze_camera_motion(
     frame_3d_orbit = [0.0] * n
     shot_summaries: list[ShotMotionSummary] = []
 
-    for sid, (s0, s1) in enumerate(shots_idx):
+    shared_pool = (
+        ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+        if n >= 16
+        else None
+    )
+
+    def _analyze_single_shot(sid: int, s0: int, s1: int) -> None:
         sub_rgb = work_frames[s0 : s1 + 1]
         sub_gray = grays[s0 : s1 + 1]
         sub_ts = [float(timestamps[i]) for i in range(s0, s1 + 1)]
@@ -682,36 +704,115 @@ def analyze_camera_motion(
         hann_win = cv2.createHanningWindow((cw, ch), cv2.CV_32F) if (cw >= 32 and ch >= 32) else None
         upper_h = max(16, int(round(wh * 0.80)))
         upper_active_mask = (~static_mask[:upper_h, :]) if has_mask else None
+        upper_active_any = bool(upper_active_mask is not None and upper_active_mask.any())
 
-        for k in range(1, len(sub_rgb)):
+        def _eval_pair(k: int) -> dict[str, Any]:
             g_prev, g_cur = sub_gray[k - 1], sub_gray[k]
             diff = np.abs(sub_rgb[k].astype(np.int16) - sub_rgb[k - 1].astype(np.int16))
             if has_mask:
                 active_diff = diff[~static_mask]
-                mad = float(active_diff.mean()) if active_diff.size else 0.0
-                p99 = float(np.percentile(active_diff, 99)) if active_diff.size else 0.0
+                mad_k = float(active_diff.mean()) if active_diff.size else 0.0
+                p99_k = float(np.percentile(active_diff, 99)) if active_diff.size else 0.0
             else:
-                mad = float(diff.mean())
-                p99 = float(np.percentile(diff, 99))
+                mad_k = float(diff.mean())
+                p99_k = float(diff.max()) if diff.size == 1 else float(np.percentile(diff, 99))
 
             # Upper-80% active diff ignores burned-in bottom subtitles AND avoids UI chrome dilution
             u_diff = diff[:upper_h, :, :]
-            if upper_active_mask is not None and upper_active_mask.any():
+            if upper_active_any and upper_active_mask is not None:
                 u_vals = u_diff[upper_active_mask]
-                u_mad = float(u_vals.mean())
-                u_p99 = float(np.percentile(u_vals, 99))
+                u_mad_k = float(u_vals.mean())
+                u_p99_k = float(np.percentile(u_vals, 99))
             else:
-                u_mad = float(u_diff.mean())
-                u_p99 = float(np.percentile(u_diff, 99))
-            upper_mads.append(u_mad)
-            upper_p99s.append(u_p99)
+                u_mad_k = float(u_diff.mean())
+                u_p99_k = float(np.percentile(u_diff, 99))
 
-            if mad < 1.5 and p99 < 8.0:
+            is_dup_k = bool(mad_k < 1.5 and p99_k < 8.0)
+            v_hit: tuple[float, float] | None = None
+            h_hit: tuple[float, float] | None = None
+
+            if mad_k < 1.0 and p99_k < 5.0:
+                geom_k: dict[str, Any] = {
+                    "n_pts": 0,
+                    "r_h": 1.0,
+                    "r_f": 1.0,
+                    "med_disp": 0.0,
+                    "p90_disp": 0.0,
+                    "tx": 0.0,
+                    "ty": 0.0,
+                    "scale_delta": 0.0,
+                    "H": None,
+                    "F": None,
+                    "n_moving": 0,
+                    "mov_r_h": 0.0,
+                    "mov_r_f": 0.0,
+                    "mov_spread": 0.0,
+                    "mov_f_valid": False,
+                }
+            else:
+                p1, p2 = _match_pair_points(g_prev, g_cur, active_u8)
+                geom_k = fit_dual_h_f(p1, p2, frame_diag=frame_diag)
+
+                # Windowed phase correlation scroll check (supports BOTH vertical AND horizontal 1D scroll!)
+                if hann_win is not None:
+                    a_crop = g_prev[vy0:vy1, vx0:vx1].astype(np.float32)
+                    b_crop = g_cur[vy0:vy1, vx0:vx1].astype(np.float32)
+                    if a_crop.shape == (ch, cw) and b_crop.shape == (ch, cw):
+                        (sx, sy), resp = cv2.phaseCorrelate(a_crop, b_crop, hann_win)
+                        if resp >= 0.25:
+                            if abs(sy) >= 2.2 and abs(sy) > abs(sx) * 3.0:
+                                v_hit = (float(resp), float(sy))
+                            elif abs(sx) >= 2.2 and abs(sx) > abs(sy) * 3.0:
+                                h_hit = (float(resp), float(sx))
+
+            e_val_k = min(1.0, (geom_k["p90_disp"] / 25.0) * 0.65 + (mad_k / 30.0) * 0.35)
+            gap_g = 0.0
+            if (
+                geom_k["med_disp"] >= 1.0
+                and geom_k["n_pts"] >= 15
+                and geom_k["F"] is not None
+                and geom_k["r_h"] < 0.78
+                and geom_k["r_f"] >= 0.68
+                and (geom_k["r_f"] - geom_k["r_h"]) >= 0.10
+            ):
+                gap_g = float(geom_k["r_f"] - geom_k["r_h"])
+            gap_m = 0.0
+            if (
+                has_ui
+                and geom_k["mov_f_valid"]
+                and geom_k["mov_r_h"] < 0.78
+                and geom_k["mov_r_f"] >= 0.68
+                and (geom_k["mov_r_f"] - geom_k["mov_r_h"]) >= 0.10
+            ):
+                gap_m = float(geom_k["mov_r_f"] - geom_k["mov_r_h"])
+            orbit_val_k = round(min(1.0, max(gap_g, gap_m) / 0.25), 4) if (gap_g > 0.0 or gap_m > 0.0) else 0.0
+            return {
+                "k": k,
+                "mad": mad_k,
+                "u_mad": u_mad_k,
+                "u_p99": u_p99_k,
+                "is_dup": is_dup_k,
+                "geom": geom_k,
+                "v_hit": v_hit,
+                "h_hit": h_hit,
+                "e_val": e_val_k,
+                "orbit_val": orbit_val_k,
+            }
+
+        pair_indices = list(range(1, len(sub_rgb)))
+        if shared_pool is not None and len(pair_indices) >= 2:
+            pair_results = list(shared_pool.map(_eval_pair, pair_indices))
+        else:
+            pair_results = [_eval_pair(k) for k in pair_indices]
+
+        for pr in pair_results:
+            k = int(pr["k"])
+            geom = pr["geom"]
+            upper_mads.append(pr["u_mad"])
+            upper_p99s.append(pr["u_p99"])
+            if pr["is_dup"]:
                 dup_pairs += 1
-            mads.append(mad)
-
-            p1, p2 = _match_pair_points(g_prev, g_cur, active_u8)
-            geom = fit_dual_h_f(p1, p2, frame_diag=frame_diag)
+            mads.append(pr["mad"])
             n_pts_list.append(int(geom["n_pts"]))
             r_hs.append(geom["r_h"])
             r_fs.append(geom["r_f"])
@@ -724,48 +825,19 @@ def analyze_camera_motion(
             scales.append(geom["scale_delta"])
             med_disps.append(geom["med_disp"])
             p90_disps.append(geom["p90_disp"])
-
-            # Windowed phase correlation scroll check (supports BOTH vertical AND horizontal 1D scroll!)
-            if hann_win is not None:
-                a_crop = g_prev[vy0:vy1, vx0:vx1].astype(np.float32)
-                b_crop = g_cur[vy0:vy1, vx0:vx1].astype(np.float32)
-                if a_crop.shape == (ch, cw) and b_crop.shape == (ch, cw):
-                    (sx, sy), resp = cv2.phaseCorrelate(a_crop, b_crop, hann_win)
-                    if resp >= 0.25:
-                        if abs(sy) >= 2.2 and abs(sy) > abs(sx) * 3.0:
-                            v_scroll_hits += 1
-                            v_scroll_resps.append(float(resp))
-                            v_scroll_dys.append(float(sy))
-                        elif abs(sx) >= 2.2 and abs(sx) > abs(sy) * 3.0:
-                            h_scroll_hits += 1
-                            h_scroll_resps.append(float(resp))
-                            h_scroll_dxs.append(float(sx))
-
-            e_val = min(1.0, (geom["p90_disp"] / 25.0) * 0.65 + (mad / 30.0) * 0.35)
+            if pr["v_hit"] is not None:
+                v_scroll_hits += 1
+                v_scroll_resps.append(pr["v_hit"][0])
+                v_scroll_dys.append(pr["v_hit"][1])
+            elif pr["h_hit"] is not None:
+                h_scroll_hits += 1
+                h_scroll_resps.append(pr["h_hit"][0])
+                h_scroll_dxs.append(pr["h_hit"][1])
+            e_val = float(pr["e_val"])
             frame_energy[s0 + k] = round(e_val, 4)
             energies.append(e_val)
-
-            gap_g = 0.0
-            if (
-                geom["med_disp"] >= 1.0
-                and geom["n_pts"] >= 15
-                and geom["F"] is not None
-                and geom["r_h"] < 0.78
-                and geom["r_f"] >= 0.68
-                and (geom["r_f"] - geom["r_h"]) >= 0.10
-            ):
-                gap_g = float(geom["r_f"] - geom["r_h"])
-            gap_m = 0.0
-            if (
-                has_ui
-                and geom["mov_f_valid"]
-                and geom["mov_r_h"] < 0.78
-                and geom["mov_r_f"] >= 0.68
-                and (geom["mov_r_f"] - geom["mov_r_h"]) >= 0.10
-            ):
-                gap_m = float(geom["mov_r_f"] - geom["mov_r_h"])
-            if gap_g > 0.0 or gap_m > 0.0:
-                frame_3d_orbit[s0 + k] = round(min(1.0, max(gap_g, gap_m) / 0.25), 4)
+            if pr["orbit_val"] > 0.0:
+                frame_3d_orbit[s0 + k] = pr["orbit_val"]
 
         m = max(1, len(sub_rgb) - 1)
         dup_ratio = dup_pairs / float(m)
@@ -974,6 +1046,13 @@ def analyze_camera_motion(
                 motion_energy_max=float(np.max(energies)) if energies else 0.0,
             )
         )
+
+    try:
+        for sid_i, (s0_i, s1_i) in enumerate(shots_idx):
+            _analyze_single_shot(sid_i, s0_i, s1_i)
+    finally:
+        if shared_pool is not None:
+            shared_pool.shutdown(wait=True)
 
     dur_by_mode: dict[str, float] = {}
     for sh in shot_summaries:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -89,11 +90,15 @@ from utils import (
 )
 from visual_engine import (
     build_motion_burst_sheets,
+    ensure_video_stream,
     extract_precision_frames,
     extract_video_clip,
     extract_visuals_for_video,
+    scan_visual_timeline,
 )
 from visual_search import search_visual_semantic
+
+_ORIG_EXTRACT_VISUALS_FOR_VIDEO = extract_visuals_for_video
 
 
 def _resolve_data_dir(cli_arg: str | None = None) -> Path:
@@ -694,6 +699,7 @@ def _ensure_l3_tier1(
             "speech_cues": session.get("cues") or None,
             "camera_fps": cam_fps,
             "semantic_fps": sem_fps,
+            "siglip_batch_size": 32,
             "run_siglip": True,
             "run_audio": True,
         },
@@ -1001,9 +1007,26 @@ def prepare_full_video(
         media_dir = sdir / "media"
         visual_dir = sdir / "visuals"
 
+        # Warm-start persistent L3 Worker subprocess ONLY when explicit L3 mode is requested (NEVER on auto/off,
+        # preserving 0.0 MB VRAM and 0 Worker spawns for Route-A screen tutorials!).
+        if (l3_mode or "").strip().lower() in ("on", "l3", "route_b", "b", "true", "1"):
+            warm_data_dir = get_data_dir()
+
+            def _warm_start_l3_worker(ddir: Path = warm_data_dir) -> None:
+                try:
+                    c = get_l3_client(ddir)
+                    h_fn = getattr(c, "health", None)
+                    if callable(h_fn):
+                        h_fn()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_warm_start_l3_worker, daemon=True, name="vr-l3-warmstart").start()
+
         meta_warning = ""
+        precomputed_vis_scan: tuple[Path | None, str, dict[str, Any] | None] | None = None
         # Reuse cached metadata & transcript during seamless v1.4 -> v1.5 visual upgrade
-        upgrading_cached = (not force_refresh) and bool(existing_cached and existing_cached.get("cues") and existing_cached.get("metadata"))
+        upgrading_cached = (not eff_force_refresh) and bool(existing_cached and existing_cached.get("cues") and existing_cached.get("metadata"))
         if upgrading_cached:
             meta = existing_cached["metadata"]
             transcript_data = {
@@ -1027,16 +1050,52 @@ def prepare_full_video(
                     logger.warning(meta_warning)
                 else:
                     return _format_metadata_access_error("视频预处理", target, meta_exc)
-            transcript_data = extract_full_transcript(
-                target,
-                metadata=meta,
-                media_cache_dir=media_dir,
-                preferred_langs=preferred_langs,
-                enable_asr_fallback=enable_asr_fallback,
-                whisper_model=whisper_model,
-                cookies_from_browser=effective_browser,
-                cookie_file=effective_cookie_file,
-            )
+
+            can_parallel_prescan = include_visuals and (extract_visuals_for_video is _ORIG_EXTRACT_VISUALS_FOR_VIDEO)
+            if can_parallel_prescan:
+                prescan_dur = float(meta.get("duration_sec") or 0.0)
+
+                def _run_visual_prescan() -> tuple[Path | None, str, dict[str, Any] | None]:
+                    v_p, s_err = ensure_video_stream(
+                        target,
+                        media_cache_dir=media_dir,
+                        max_height=720,
+                        cookies_from_browser=effective_browser,
+                        cookie_file=effective_cookie_file,
+                    )
+                    if v_p is None:
+                        return None, s_err, None
+                    try:
+                        sc = scan_visual_timeline(v_p, total_duration=prescan_dur)
+                    except (RuntimeError, OSError, ValueError) as sc_exc:
+                        logger.debug("Parallel visual timeline prescan fallback (%s)", sc_exc)
+                        return v_p, s_err, None
+                    return v_p, s_err, sc
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="vr-vis-scan") as vis_pool:
+                    vis_future = vis_pool.submit(_run_visual_prescan)
+                    transcript_data = extract_full_transcript(
+                        target,
+                        metadata=meta,
+                        media_cache_dir=media_dir,
+                        preferred_langs=preferred_langs,
+                        enable_asr_fallback=enable_asr_fallback,
+                        whisper_model=whisper_model,
+                        cookies_from_browser=effective_browser,
+                        cookie_file=effective_cookie_file,
+                    )
+                    precomputed_vis_scan = vis_future.result()
+            else:
+                transcript_data = extract_full_transcript(
+                    target,
+                    metadata=meta,
+                    media_cache_dir=media_dir,
+                    preferred_langs=preferred_langs,
+                    enable_asr_fallback=enable_asr_fallback,
+                    whisper_model=whisper_model,
+                    cookies_from_browser=effective_browser,
+                    cookie_file=effective_cookie_file,
+                )
             # Never clobber good cached transcript with empty data if live refresh hit a rate/bot gate
             if transcript_data["cue_count"] == 0 and existing_cached and existing_cached.get("cues"):
                 transcript_data = {
@@ -1058,6 +1117,9 @@ def prepare_full_video(
         visual_source = "disabled"
         visual_error = ""
         if include_visuals:
+            vis_kwargs: dict[str, Any] = {}
+            if precomputed_vis_scan is not None and (extract_visuals_for_video is _ORIG_EXTRACT_VISUALS_FOR_VIDEO):
+                vis_kwargs["precomputed_scan"] = precomputed_vis_scan
             vis = extract_visuals_for_video(
                 target,
                 media_cache_dir=media_dir,
@@ -1068,6 +1130,7 @@ def prepare_full_video(
                 cookies_from_browser=effective_browser,
                 cookie_file=effective_cookie_file,
                 audio_anchors=audio_anchors,
+                **vis_kwargs,
             )
             keyframes = vis.get("keyframes") or []
             storyboards = vis.get("storyboards") or []

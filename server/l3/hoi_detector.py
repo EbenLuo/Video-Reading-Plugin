@@ -39,6 +39,9 @@ from .entity_tracker import (
     _cleanup_sam2_bundle,
     _cleanup_ultralytics_model,
     _load_sam2_image_bundle,
+    _park_sam2_bundle_to_cpu,
+    _park_ultralytics_model_to_cpu,
+    _unpark_ultralytics_model_for_gpu,
 )
 from .model_host import ModelHost, get_model_host
 
@@ -504,6 +507,8 @@ def detect_hands_and_poses(
                 on_gpu=on_gpu,
                 unload_after=unload_pose_after,
                 cleanup=_cleanup_ultralytics_model,
+                park_cpu=_park_ultralytics_model_to_cpu,
+                unpark_gpu=_unpark_ultralytics_model_for_gpu,
             ) as (p_model, rep):
                 preds = r0 = boxes = kpts = None
                 try:
@@ -1142,6 +1147,7 @@ def rescue_held_objects_sam2_batch(
             on_gpu=True,
             unload_after=unload_after,
             cleanup=_cleanup_sam2_bundle,
+            park_cpu=_park_sam2_bundle_to_cpu,
         ) as (bundle, rep):
             model = bundle["model"]
             proc = bundle["processor"]

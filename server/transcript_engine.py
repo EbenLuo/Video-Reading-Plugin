@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -856,6 +858,45 @@ def ensure_audio_file(
     return downloaded[0] if downloaded else None
 
 
+_WHISPER_CACHE_LOCK = threading.Lock()
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+_WHISPER_CACHE_MAX = 2
+
+
+def clear_whisper_model_cache() -> None:
+    """Clears the in-process CTranslate2 `WhisperModel` singleton cache (for tests or memory reclamation)."""
+    with _WHISPER_CACHE_LOCK:
+        _WHISPER_MODEL_CACHE.clear()
+
+
+def _get_cached_whisper_model(
+    whisper_cls: Any,
+    model_name: str,
+    device: str,
+    compute_type: str,
+    cpu_threads: int,
+) -> Any:
+    """Returns a cached `WhisperModel` instance (LRU-bounded to 2 models) to eliminate 1.5-3.0s disk reloads."""
+    key = (model_name, device, compute_type)
+    with _WHISPER_CACHE_LOCK:
+        cached = _WHISPER_MODEL_CACHE.get(key)
+        if cached is not None:
+            _WHISPER_MODEL_CACHE.pop(key, None)
+            _WHISPER_MODEL_CACHE[key] = cached
+            return cached
+        inst = whisper_cls(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=cpu_threads,
+        )
+        if len(_WHISPER_MODEL_CACHE) >= _WHISPER_CACHE_MAX:
+            oldest_key = next(iter(_WHISPER_MODEL_CACHE))
+            _WHISPER_MODEL_CACHE.pop(oldest_key, None)
+        _WHISPER_MODEL_CACHE[key] = inst
+        return inst
+
+
 def _transcribe_with_local_whisper(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -902,14 +943,13 @@ def _transcribe_with_local_whisper(
             logger.warning("Custom PyAV decode fallback to file path (%s)", dec_exc)
             audio_input = str(audio_path)
 
-    import os
-
     cpu_threads = min(16, max(4, os.cpu_count() or 4))
     whisper_device = os.environ.get("VIDEO_READER_WHISPER_DEVICE", "cpu").strip() or "cpu"
     compute_type = "float16" if whisper_device == "cuda" else "int8"
 
     try:
-        model = WhisperModel(
+        model = _get_cached_whisper_model(
+            WhisperModel,
             selected_model,
             device=whisper_device,
             compute_type=compute_type,
@@ -919,7 +959,13 @@ def _transcribe_with_local_whisper(
         if selected_model != "base":
             logger.warning("Failed to load Whisper model '%s' (%s), falling back to 'base'.", selected_model, load_exc)
             selected_model = "base"
-            model = WhisperModel("base", device=whisper_device, compute_type=compute_type, cpu_threads=cpu_threads)
+            model = _get_cached_whisper_model(
+                WhisperModel,
+                "base",
+                device=whisper_device,
+                compute_type=compute_type,
+                cpu_threads=cpu_threads,
+            )
         else:
             raise
 
@@ -939,8 +985,14 @@ def _transcribe_with_local_whisper(
     else:
         init_prompt = f"Technical educational lecture with accurate punctuation and terminology. {context_hint[:180]}"
 
+    raw_beam = os.environ.get("VIDEO_READER_WHISPER_BEAM_SIZE", "1").strip()
+    try:
+        beam_size = max(1, min(5, int(raw_beam)))
+    except ValueError:
+        beam_size = 1
+
     transcribe_kwargs: dict[str, Any] = {
-        "beam_size": 2,
+        "beam_size": beam_size,
         "condition_on_previous_text": False,
         "word_timestamps": True,
         "initial_prompt": init_prompt,

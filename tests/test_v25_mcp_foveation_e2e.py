@@ -1132,6 +1132,219 @@ def test_fuzz_packaging_upgrade_and_schema_regressions() -> None:
         video_reader_mcp.DATA_DIR = old_data_dir
 
 
+def test_v25_host_speed_optimizations() -> None:
+    """Verifies the 3 v2.5 Host pipeline speed optimizations (zero accuracy loss):
+    1. C-SIMD `VideoReformatter` `YUV420P -> 480x270 RGB24` downscale in `scan_visual_timeline` (preserving micro-UI & scene cuts).
+    2. Concurrent transcript + visual timeline prescan in `prepare_full_video`, `precomputed_scan` reuse in `extract_visuals_for_video`,
+       `siglip_batch_size=32` in `_ensure_l3_tier1`, and strict `l3_mode="on"`-only background L3 Worker warm-start.
+    3. Thread-safe LRU-bounded (`max=2`) `WhisperModel` singleton cache + default `beam_size=1` (override via `VIDEO_READER_WHISPER_BEAM_SIZE`).
+    """
+    import threading
+    import types
+    import transcript_engine
+    import visual_engine
+
+    old_data_dir = video_reader_mcp.DATA_DIR
+    try:
+        with tempfile.TemporaryDirectory(prefix="vr_v25_speed_opt_") as tmp:
+            tmp_root = Path(tmp)
+            video_reader_mcp.DATA_DIR = tmp_root
+
+            # --- 1. C-SIMD 480x270 PyAV `reformat` on 1280x720 HD video with scene cut + micro-UI toggle ---
+            hd_mp4 = tmp_root / "hd_720p_micro_ui.mp4"
+            w, h, fps = 1280, 720, 4.0
+            writer = cv2.VideoWriter(str(hd_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            try:
+                for fi in range(int(10.0 * fps)):
+                    t = fi / fps
+                    if t < 7.0:
+                        img = np.full((h, w, 3), (242, 244, 248), dtype=np.uint8)
+                        cv2.putText(img, "Static IDE Settings Panel", (80, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (35, 45, 60), 3)
+                        # Persistent micro-UI checkbox toggle (28x28 at 720p -> ~12x12=144 px at 480x270, m8 < 10.0)
+                        if t >= 3.0:
+                            cv2.rectangle(img, (200, 300), (228, 328), (20, 180, 240), -1)
+                        else:
+                            cv2.rectangle(img, (200, 300), (228, 328), (235, 238, 242), -1)
+                    else:
+                        img = np.full((h, w, 3), (25, 32, 48), dtype=np.uint8)
+                        cv2.putText(img, "Scene 2: Terminal Output", (80, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (230, 240, 250), 3)
+                    writer.write(img)
+            finally:
+                writer.release()
+
+            scan_res = visual_engine.scan_visual_timeline(hd_mp4, total_duration=10.0)
+            tl = scan_res["timeline"]
+            assert len(tl["t"]) >= 9
+            assert max(tl["g"]) > 20.0, "Scene cut at t=7s must be detected cleanly"
+            assert any(cnt > 0 for cnt in tl["micro_ui"]), f"Micro-UI toggle at 720p->480x270 must be preserved, got {tl['micro_ui']}"
+            small_frames = scan_res["_internal"]["small_frames"]
+            assert len(small_frames) == len(tl["t"]) and small_frames[0].shape == (72, 128)
+
+            # --- 2a. `extract_visuals_for_video(..., precomputed_scan=...)` skips redundant stream/scan calls ---
+            tgt_hd = resolve_video_target(str(hd_mp4))
+            vis_out_dir = tmp_root / "vis_precomputed"
+            with (
+                patch.object(visual_engine, "ensure_video_stream", side_effect=AssertionError("Should not re-call ensure_video_stream!")) as mock_evs,
+                patch.object(visual_engine, "scan_visual_timeline", side_effect=AssertionError("Should not re-call scan_visual_timeline!")) as mock_svt,
+            ):
+                vis_res = visual_engine.extract_visuals_for_video(
+                    tgt_hd,
+                    media_cache_dir=tmp_root / "media",
+                    visual_dir=vis_out_dir,
+                    total_duration=10.0,
+                    precomputed_scan=(hd_mp4, "", scan_res),
+                )
+                assert mock_evs.call_count == 0 and mock_svt.call_count == 0
+                assert len(vis_res["keyframes"]) >= 2
+
+            # --- 2b. `prepare_full_video` runs transcript extraction & `scan_visual_timeline` concurrently + strict warm-start gating ---
+            srt_hd = hd_mp4.with_suffix(".srt")
+            srt_hd.write_text("1\n00:00:01,000 --> 00:00:05,000\nCheck this checkbox toggle and scene cut.\n", encoding="utf-8")
+
+            barrier = threading.Barrier(2, timeout=4.0)
+            concurrency_proven = {"both_met": False}
+            orig_scan = video_reader_mcp.scan_visual_timeline
+            orig_tx = video_reader_mcp.extract_full_transcript
+
+            def _synced_scan(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                barrier.wait()
+                concurrency_proven["both_met"] = True
+                return orig_scan(*args, **kwargs)
+
+            def _synced_tx(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                barrier.wait()
+                return orig_tx(*args, **kwargs)
+
+            health_calls: list[str] = []
+            tier1_payloads: list[dict[str, Any]] = []
+            warm_done = threading.Event()
+
+            class _FakeL3Client:
+                def is_available(self) -> bool:
+                    return True
+
+                def health(self) -> dict[str, Any]:
+                    health_calls.append("health")
+                    warm_done.set()
+                    return {"ok": True}
+
+                def call(self, method: str, params: dict[str, Any], timeout_sec: float = 120.0) -> dict[str, Any]:
+                    if method == "tier1_index":
+                        tier1_payloads.append(dict(params))
+                        out_d = Path(params["out_dir"])
+                        out_d.mkdir(parents=True, exist_ok=True)
+                        t1_stub = {
+                            "camera_motion": {"dominant_mode": "static", "shot_count": 2, "shots": []},
+                            "semantic_summary": {"indexed_frames": 10},
+                            "audio_summary": {"event_count": 0, "events": []},
+                            "action_hotspots": [],
+                            "telemetry": {"total_elapsed_sec": 0.1, "effective_vram_peak_mb": 128.0},
+                        }
+                        (out_d / "l3_tier1.json").write_text(json.dumps(t1_stub), encoding="utf-8")
+                        return {"ok": True, "result": t1_stub}
+                    return {"ok": False, "error": f"unexpected {method}"}
+
+            fake_client = _FakeL3Client()
+            with (
+                patch.object(video_reader_mcp, "scan_visual_timeline", side_effect=_synced_scan),
+                patch.object(video_reader_mcp, "extract_full_transcript", side_effect=_synced_tx),
+                patch.object(video_reader_mcp, "get_l3_client", return_value=fake_client),
+            ):
+                # `l3_mode="off"` -> concurrent prescan works, 0 L3 warm-start calls!
+                prep_off = video_reader_mcp.prepare_full_video(str(hd_mp4), l3_mode="off", force_refresh=True)
+                assert "预处理完成" in prep_off
+                assert concurrency_proven["both_met"] is True, "Transcript and visual prescan must run concurrently!"
+                assert health_calls == [], f"l3_mode='off' must NEVER warm-start L3 Worker, got {health_calls}"
+
+                # `l3_mode="auto"` on a static screen video -> 0 warm-start calls!
+                barrier.reset()
+                prep_auto = video_reader_mcp.prepare_full_video(str(hd_mp4), l3_mode="auto", force_refresh=True)
+                assert "预处理完成" in prep_auto
+                assert health_calls == [], f"l3_mode='auto' must NEVER pre-spawn L3 Worker before routing, got {health_calls}"
+
+                # Explicit `l3_mode="on"` -> warm-starts `health()` in background daemon AND passes `siglip_batch_size=32`!
+                barrier.reset()
+                prep_on = video_reader_mcp.prepare_full_video(str(hd_mp4), l3_mode="on", force_refresh=True)
+                assert "预处理完成" in prep_on
+                assert warm_done.wait(timeout=2.0) and len(health_calls) == 1
+                assert len(tier1_payloads) == 1 and tier1_payloads[0].get("siglip_batch_size") == 32
+
+            # --- 3. In-process `WhisperModel` LRU cache (`max=2`) + greedy `beam_size=1` default ---
+            transcript_engine.clear_whisper_model_cache()
+            init_calls: list[tuple[str, str, str]] = []
+            transcribe_kwargs_seen: list[dict[str, Any]] = []
+
+            class _FakeWhisperModel:
+                def __init__(self, model_name: str, device: str = "cpu", compute_type: str = "int8", cpu_threads: int = 4) -> None:
+                    init_calls.append((model_name, device, compute_type))
+                    self.model_name = model_name
+
+                def transcribe(self, audio_input: Any, **kwargs: Any) -> tuple[list[Any], Any]:
+                    transcribe_kwargs_seen.append(dict(kwargs))
+                    seg = types.SimpleNamespace(start=0.0, end=2.5, text="Cached faster-whisper greedy decode.", words=[])
+                    info = types.SimpleNamespace(language="en")
+                    return [seg], info
+
+            m_tiny_1 = transcript_engine._get_cached_whisper_model(_FakeWhisperModel, "tiny", "cpu", "int8", 4)
+            m_tiny_2 = transcript_engine._get_cached_whisper_model(_FakeWhisperModel, "tiny", "cpu", "int8", 4)
+            assert m_tiny_1 is m_tiny_2 and len(init_calls) == 1
+
+            m_base = transcript_engine._get_cached_whisper_model(_FakeWhisperModel, "base", "cpu", "int8", 4)
+            assert len(transcript_engine._WHISPER_MODEL_CACHE) == 2 and len(init_calls) == 2
+            # Touch "tiny" so "base" becomes LRU, then insert "small" -> "base" evicted, "tiny" & "small" retained!
+            _ = transcript_engine._get_cached_whisper_model(_FakeWhisperModel, "tiny", "cpu", "int8", 4)
+            _ = transcript_engine._get_cached_whisper_model(_FakeWhisperModel, "small", "cpu", "int8", 4)
+            assert len(transcript_engine._WHISPER_MODEL_CACHE) == 2
+            assert ("tiny", "cpu", "int8") in transcript_engine._WHISPER_MODEL_CACHE
+            assert ("small", "cpu", "int8") in transcript_engine._WHISPER_MODEL_CACHE
+            assert ("base", "cpu", "int8") not in transcript_engine._WHISPER_MODEL_CACHE
+
+            transcript_engine.clear_whisper_model_cache()
+            init_calls.clear()
+            fake_fw_mod = types.ModuleType("faster_whisper")
+            fake_fw_mod.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
+            dummy_16k = np.zeros(16000, dtype=np.float32)
+
+            old_beam_env = os.environ.pop("VIDEO_READER_WHISPER_BEAM_SIZE", None)
+            try:
+                with patch.dict(sys.modules, {"faster_whisper": fake_fw_mod}):
+                    cues1, src1, lang1 = transcript_engine._transcribe_with_local_whisper(
+                        tgt_hd,
+                        tmp_root / "media",
+                        whisper_model="base.en",
+                        preferred_langs="en",
+                        predecoded_audio=dummy_16k,
+                    )
+                    cues2, _, _ = transcript_engine._transcribe_with_local_whisper(
+                        tgt_hd,
+                        tmp_root / "media",
+                        whisper_model="base.en",
+                        preferred_langs="en",
+                        predecoded_audio=dummy_16k,
+                    )
+                    assert len(cues1) == 1 and len(cues2) == 1 and "base.en" in src1 and lang1 == "en"
+                    assert len(init_calls) == 1, f"Consecutive videos must reuse cached WhisperModel, got {init_calls}"
+                    assert transcribe_kwargs_seen[-1]["beam_size"] == 1
+
+                    os.environ["VIDEO_READER_WHISPER_BEAM_SIZE"] = "3"
+                    transcript_engine._transcribe_with_local_whisper(
+                        tgt_hd,
+                        tmp_root / "media",
+                        whisper_model="base.en",
+                        preferred_langs="en",
+                        predecoded_audio=dummy_16k,
+                    )
+                    assert transcribe_kwargs_seen[-1]["beam_size"] == 3
+            finally:
+                transcript_engine.clear_whisper_model_cache()
+                if old_beam_env is not None:
+                    os.environ["VIDEO_READER_WHISPER_BEAM_SIZE"] = old_beam_env
+                else:
+                    os.environ.pop("VIDEO_READER_WHISPER_BEAM_SIZE", None)
+    finally:
+        video_reader_mcp.DATA_DIR = old_data_dir
+
+
 if __name__ == "__main__":
     test_local_video_resolution_and_zero_network_e2e()
     test_attention_hints_l3_foveation_and_route_a_preservation()
@@ -1139,4 +1352,5 @@ if __name__ == "__main__":
     test_redteam_p0_and_p1_p2_regressions()
     test_mcp_active_foveation_closed_loop_and_state_consistency()
     test_fuzz_packaging_upgrade_and_schema_regressions()
+    test_v25_host_speed_optimizations()
     print("ALL v2.5 MCP FOVEATION, LOCAL-VIDEO & RED-TEAM REGRESSION TESTS PASSED!")
