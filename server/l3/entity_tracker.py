@@ -136,25 +136,62 @@ def parse_entity_prompts(prompts: str | list[str] | None) -> list[str]:
 
 
 def _cleanup_ultralytics_model(model: Any) -> None:
-    """Releases Ultralytics YOLO/YOLOE/Pose GPU tensors cleanly (moves weights to CPU & drops predictor/PE)."""
+    """Parks Ultralytics YOLO/YOLOE/Pose weights, `pe`, and fused `predictor.model` on CPU without triggering re-fusion."""
     if model is None:
         return
     try:
+        try:
+            import torch
+        except Exception:
+            torch = None  # type: ignore[assignment]
+
         inner = getattr(model, "model", None)
-        if inner is not None and hasattr(inner, "pe"):
-            inner.pe = None
-        if hasattr(model, "predictor"):
-            model.predictor = None
-        if hasattr(model, "to"):
-            model.to("cpu")
-        elif inner is not None and hasattr(inner, "to"):
+        if inner is not None and hasattr(inner, "to"):
             inner.to("cpu")
+        if inner is not None and hasattr(inner, "pe"):
+            pe_val = getattr(inner, "pe", None)
+            if pe_val is not None and hasattr(pe_val, "to"):
+                try:
+                    inner.pe = pe_val.to("cpu")
+                except Exception:
+                    inner.pe = None
+        pred = getattr(model, "predictor", None)
+        if pred is not None:
+            pred_m = getattr(pred, "model", None)
+            if pred_m is not None and hasattr(pred_m, "to"):
+                try:
+                    pred_m.to("cpu")
+                except Exception:
+                    model.predictor = None
+            if getattr(model, "predictor", None) is not None:
+                if hasattr(pred, "device"):
+                    pred.device = torch.device("cpu") if torch is not None else "cpu"
+                for transient_attr in ("dataset", "results", "batch"):
+                    if hasattr(pred, transient_attr):
+                        setattr(pred, transient_attr, None)
     except Exception:
-        pass
+        try:
+            if hasattr(model, "predictor"):
+                model.predictor = None
+            if hasattr(model, "to"):
+                model.to("cpu")
+        except Exception:
+            pass
+
+
+def _park_ultralytics_model_to_cpu(model: Any) -> Any:
+    """Parks Ultralytics YOLO/YOLOE/Pose weights & fused predictor on CPU without triggering Conv+BN re-fusion."""
+    _cleanup_ultralytics_model(model)
+    return model
+
+
+def _unpark_ultralytics_model_for_gpu(model: Any, device: str) -> Any:
+    """Migrates parked Ultralytics wrapper & fused predictor back to `device` in-place."""
+    return get_model_host()._move_to_device(model, device, strict=True)
 
 
 def _find_yoloe_pf_weights() -> Path | None:
-    paths = apply_l3_cache_env()
+    paths = apply_l3_cache_env(create_dirs=False)
     for name in ("yoloe-26s-seg-pf.pt", "yoloe-11s-seg-pf.pt"):
         p = paths.weights_dir / name
         if p.is_file() and p.stat().st_size >= 10_000_000:
@@ -452,6 +489,16 @@ _PF_SCENE_HEAD_NOUNS = {
     "interior",
     "exterior",
     "facade",
+    "chamber",
+    "shaft",
+    "balustrade",
+    "colonnade",
+    "archway",
+    "obelisk",
+    "riverbed",
+    "crypt",
+    "cathedral",
+    "mausoleum",
     "studio",
     "arena",
     "stadium",
@@ -541,11 +588,11 @@ def detect_entities_yoloe_pf(
             names = getattr(model, "names", {}) or {}
             preds = r0 = boxes = masks_obj = None
             try:
+                # Run per-frame to keep 4,585-class `retina_masks=True` prototype VRAM <= 424 MB (< 950 MB budget)
                 for fi in anchor_idxs:
                     rgb = norm_frames[fi]
                     h, w = rgb.shape[:2]
                     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                    # `retina_masks=True` un-letterboxes segmentation masks directly to exact `(h, w)` pixel coordinates!
                     preds = model.predict(
                         bgr, device=dev_str, conf=float(conf_thresh), imgsz=640, retina_masks=True, verbose=False
                     )
@@ -793,21 +840,29 @@ def detect_entities_yoloe(
                     finally:
                         os.chdir(old_cwd)
 
-                for fi in anchor_idxs:
+                anchor_shapes_y = {norm_frames[fi].shape[:2] for fi in anchor_idxs}
+                if len(anchor_idxs) >= 2 and len(anchor_shapes_y) == 1:
+                    bgr_list_y = [cv2.cvtColor(norm_frames[fi], cv2.COLOR_RGB2BGR) for fi in anchor_idxs]
+                    batch_preds_y = model.predict(
+                        bgr_list_y, device=dev_str, conf=float(conf_thresh), retina_masks=bool(return_masks), verbose=False
+                    ) or []
+                    fi_pred_pairs_y = list(zip(anchor_idxs, batch_preds_y))
+                else:
+                    fi_pred_pairs_y = []
+                    for fi_y in anchor_idxs:
+                        bgr_y = cv2.cvtColor(norm_frames[fi_y], cv2.COLOR_RGB2BGR)
+                        pr_y = model.predict(
+                            bgr_y, device=dev_str, conf=float(conf_thresh), retina_masks=bool(return_masks), verbose=False
+                        )
+                        if pr_y:
+                            fi_pred_pairs_y.append((fi_y, pr_y[0]))
+
+                for fi, r0 in fi_pred_pairs_y:
                     rgb = norm_frames[fi]
                     h, w = rgb.shape[:2]
-                    # Ultralytics expects BGR numpy arrays; use retina_masks when pixel masks are requested
-                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                    preds = model.predict(
-                        bgr, device=dev_str, conf=float(conf_thresh), retina_masks=bool(return_masks), verbose=False
-                    )
-                    if not preds:
-                        continue
-                    r0 = preds[0]
                     boxes = getattr(r0, "boxes", None)
                     if boxes is None or len(boxes) == 0:
-                        del preds, r0, boxes
-                        preds = r0 = boxes = None
+                        boxes = None
                         continue
                     xyxy_all = boxes.xyxy.detach().float().cpu().numpy()
                     confs = boxes.conf.detach().float().cpu().numpy()
@@ -955,11 +1010,11 @@ def detect_entities_yoloe(
 
 
 def _load_sam2_video_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str = "cuda") -> dict[str, Any]:
+    paths = apply_l3_cache_env(create_dirs=False)
     import torch
     from transformers import Sam2VideoModel, Sam2VideoProcessor
 
-    paths = apply_l3_cache_env()
-    cache_dir = str(paths.hf_cache / "hub")
+    cache_dir = os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip() or str(paths.hf_cache / "hub")
     dtype = (
         torch.bfloat16
         if (device == "cuda" and torch.cuda.is_available() and torch.cuda.is_bf16_supported())
@@ -967,10 +1022,21 @@ def _load_sam2_video_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str =
     )
     try:
         proc = Sam2VideoProcessor.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
-        model = Sam2VideoModel.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True, dtype=dtype).to(device).eval()
+        model = Sam2VideoModel.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True, dtype=dtype)
     except Exception:
-        proc = Sam2VideoProcessor.from_pretrained(model_id, cache_dir=cache_dir)
-        model = Sam2VideoModel.from_pretrained(model_id, cache_dir=cache_dir, dtype=dtype).to(device).eval()
+        if os.environ.get("L3_ALLOW_RUNTIME_DOWNLOAD", "").strip() != "1":
+            raise
+        proc = Sam2VideoProcessor.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=False)
+        model = Sam2VideoModel.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=False, dtype=dtype)
+    try:
+        model = model.to(device).eval()
+    except BaseException:
+        try:
+            model.to("cpu")
+        except Exception:
+            pass
+        del model, proc
+        raise
     return {"model": model, "processor": proc, "dtype": dtype, "device": device}
 
 
@@ -996,17 +1062,8 @@ def _clear_method_lru_cache(fn: Any) -> None:
                 pass
 
 
-def _cleanup_sam2_bundle(bundle: Any) -> None:
-    """Releases SAM 2.1 GPU model weights AND clears HF transformers CUDA lru_cache position embeddings."""
-    if isinstance(bundle, dict):
-        mdl = bundle.get("model")
-        if mdl is not None and hasattr(mdl, "to"):
-            try:
-                mdl.to("cpu")
-            except Exception:
-                pass
-        bundle.clear()
-    # Clear HF SAM 2.1 module-level @compile_compatible_method_lru_cache CUDA sine position tables (~32.5 MB alloc / 50 MB reserved)
+def _clear_sam2_cuda_lru_caches() -> None:
+    """Clears HF SAM 2.1 module-level `@compile_compatible_method_lru_cache` CUDA sine & preprocess tables."""
     try:
         from transformers.models.sam2.modeling_sam2 import Sam2SinePositionEmbedding
 
@@ -1019,14 +1076,40 @@ def _cleanup_sam2_bundle(bundle: Any) -> None:
         _clear_method_lru_cache(getattr(Sam2VideoPositionEmbeddingSine, "build_sine_position_embedding", None))
     except Exception:
         pass
+    try:
+        from transformers.image_processing_backends import TorchvisionBackend
+
+        _clear_method_lru_cache(getattr(TorchvisionBackend, "_fuse_mean_std_and_rescale_factor", None))
+    except Exception:
+        pass
+
+
+def _park_sam2_bundle_to_cpu(bundle: Any) -> Any:
+    """Parks SAM 2.1 weights on CPU and clears HF CUDA `@lru_cache` sine tables (preserving `bundle` dict)."""
+    if isinstance(bundle, dict):
+        mdl = bundle.get("model")
+        if mdl is not None and hasattr(mdl, "to"):
+            try:
+                mdl.to("cpu")
+            except Exception:
+                pass
+    _clear_sam2_cuda_lru_caches()
+    return bundle
+
+
+def _cleanup_sam2_bundle(bundle: Any) -> None:
+    """Releases SAM 2.1 GPU model weights, clears HF CUDA `@lru_cache` tables, and clears `bundle`."""
+    _park_sam2_bundle_to_cpu(bundle)
+    if isinstance(bundle, dict):
+        bundle.clear()
 
 
 def _load_sam2_image_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str = "cuda") -> dict[str, Any]:
+    paths = apply_l3_cache_env(create_dirs=False)
     import torch
     from transformers import Sam2Model, Sam2Processor
 
-    paths = apply_l3_cache_env()
-    cache_dir = str(paths.hf_cache / "hub")
+    cache_dir = os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip() or str(paths.hf_cache / "hub")
     dtype = (
         torch.bfloat16
         if (device == "cuda" and torch.cuda.is_available() and torch.cuda.is_bf16_supported())
@@ -1034,10 +1117,21 @@ def _load_sam2_image_bundle(model_id: str = DEFAULT_SAM2_MODEL_ID, device: str =
     )
     try:
         proc = Sam2Processor.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
-        model = Sam2Model.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True, dtype=dtype).to(device).eval()
+        model = Sam2Model.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True, dtype=dtype)
     except Exception:
-        proc = Sam2Processor.from_pretrained(model_id, cache_dir=cache_dir)
-        model = Sam2Model.from_pretrained(model_id, cache_dir=cache_dir, dtype=dtype).to(device).eval()
+        if os.environ.get("L3_ALLOW_RUNTIME_DOWNLOAD", "").strip() != "1":
+            raise
+        proc = Sam2Processor.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=False)
+        model = Sam2Model.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=False, dtype=dtype)
+    try:
+        model = model.to(device).eval()
+    except BaseException:
+        try:
+            model.to("cpu")
+        except Exception:
+            pass
+        del model, proc
+        raise
     return {"model": model, "processor": proc, "dtype": dtype, "device": device}
 
 
@@ -1084,6 +1178,7 @@ def discover_sam2_grid_seeds(
             on_gpu=True,
             unload_after=unload_after,
             cleanup=_cleanup_sam2_bundle,
+            park_cpu=_park_sam2_bundle_to_cpu,
         ) as (bundle, rep):
             model = bundle["model"]
             proc = bundle["processor"]
@@ -1446,6 +1541,7 @@ def propagate_entities_sam2(
         return px_ok, nm_ok
 
     id_to_seed: dict[int, dict[str, Any]] = {}
+    orig_seed_ref: dict[int, dict[str, Any]] = {}
     id_to_label: dict[int, str] = {}
     used_ids: set[int] = set()
     by_fi: dict[int, list[tuple[int, list[float]]]] = {}
@@ -1473,6 +1569,7 @@ def propagate_entities_sam2(
         s_clean["bbox_px"] = px_ok
         s_clean["bbox_norm"] = nm_ok
         id_to_seed[oid] = s_clean
+        orig_seed_ref[oid] = s
         id_to_label[oid] = str(s_clean.get("label", f"obj_{oid}"))
         fi = max(0, min(t_len - 1, int(s_clean.get("seed_frame_idx", 0))))
         by_fi.setdefault(fi, []).append((oid, px_ok))
@@ -1499,6 +1596,7 @@ def propagate_entities_sam2(
     if use_gpu and by_fi:
         try:
             import torch
+            import torch.nn.functional as F
 
             if torch.cuda.is_available():
                 mh = host or get_model_host()
@@ -1510,86 +1608,240 @@ def propagate_entities_sam2(
                     on_gpu=True,
                     unload_after=unload_after,
                     cleanup=_cleanup_sam2_bundle,
+                    park_cpu=_park_sam2_bundle_to_cpu,
                 ) as (bundle, rep):
                     model = bundle["model"]
                     proc = bundle["processor"]
                     dtype = bundle["dtype"]
-                    session = out = pm = None
+                    session = out = None
                     try:
                         with torch.inference_mode():
+                            vis_cache_sz = min(max(2, t_len), 24) if t_len <= 24 else 12
                             session = proc.init_video_session(
                                 video=pil_frames,
                                 inference_device="cuda",
-                                processing_device="cpu",
+                                processing_device="cuda",
                                 video_storage_device="cpu",
                                 inference_state_device="cpu",
-                                max_vision_features_cache_size=1,
+                                max_vision_features_cache_size=vis_cache_sz,
                                 dtype=dtype,
                             )
 
-                            for fi, pairs in sorted(by_fi.items()):
-                                # Batch all objects seeded on the same frame_idx in a single call!
-                                # Calling add_inputs_to_inference_session repeatedly on the same frame
-                                # raises `maskmem_features in conditioning outputs cannot be empty` in HF SAM 2.1.
-                                batch_oids = [oid for oid, _ in pairs]
-                                batch_boxes = [[bx for _, bx in pairs]]
-                                proc.add_inputs_to_inference_session(
-                                    inference_session=session,
-                                    frame_idx=fi,
-                                    obj_ids=batch_oids,
-                                    input_boxes=batch_boxes,
-                                )
-                                model(inference_session=session, frame_idx=fi)
-
-                            # Forward propagation from earliest seed frame + reverse propagation from latest seed frame
-                            # so late-seeded objects (e.g. frame n//3 when obj #1 was at frame 0) also get full history!
-                            earliest_fi = min(by_fi.keys()) if by_fi else 0
-                            latest_fi = max(by_fi.keys()) if by_fi else 0
-                            ordered_oids = list(session.obj_ids)
-                            for out in model.propagate_in_video_iterator(session, start_frame_idx=earliest_fi):
-                                fi = int(out.frame_idx)
-                                pm = proc.post_process_masks(
-                                    [out.pred_masks],
-                                    original_sizes=[[h, w]],
-                                    binarize=True,
-                                )[0]  # (num_obj, 1, H, W)
-                                pm_np = pm.detach().cpu().numpy()
-                                for oi, oid in enumerate(ordered_oids):
-                                    if oi < pm_np.shape[0]:
-                                        m = pm_np[oi]
-                                        if m.ndim == 3:
-                                            m = m[0]
-                                        oid_i = int(oid)
-                                        if fi >= seed_fi_by_oid.get(oid_i, 0):
-                                            masks_by_frame[fi][oid_i] = m.astype(bool)
-
-                            if latest_fi > 0:
-                                for out in model.propagate_in_video_iterator(
-                                    session, start_frame_idx=latest_fi, reverse=True
+                            def _clear_session_objects_keep_vision_cache(sess_obj: Any) -> None:
+                                """Clears per-object tracking state while preserving `sess_obj.processed_frames`
+                                and `sess_obj.cache` (Hiera vision features!) so Wave 2 runs 0 vision backbone passes!"""
+                                for attr_n in (
+                                    "_obj_id_to_idx",
+                                    "_obj_idx_to_id",
+                                    "obj_ids",
+                                    "point_inputs_per_obj",
+                                    "mask_inputs_per_obj",
+                                    "output_dict_per_obj",
+                                    "frames_tracked_per_obj",
+                                    "obj_with_new_inputs",
                                 ):
-                                    fi = int(out.frame_idx)
-                                    pm = proc.post_process_masks(
-                                        [out.pred_masks],
-                                        original_sizes=[[h, w]],
-                                        binarize=True,
-                                    )[0]
-                                    pm_np = pm.detach().cpu().numpy()
-                                    for oi, oid in enumerate(ordered_oids):
-                                        if oi < pm_np.shape[0]:
-                                            oid_i = int(oid)
-                                            if fi < seed_fi_by_oid.get(oid_i, 0) or oid_i not in masks_by_frame[fi]:
-                                                m = pm_np[oi]
-                                                if m.ndim == 3:
-                                                    m = m[0]
-                                                masks_by_frame[fi][oid_i] = m.astype(bool)
+                                    container = getattr(sess_obj, attr_n, None)
+                                    if container is not None and hasattr(container, "clear"):
+                                        container.clear()
+
+                            def _run_wave_on_session(wave_by_fi: dict[int, list[tuple[int, list[float]]]]) -> None:
+                                nonlocal out
+                                for fi_w, pairs_w in sorted(wave_by_fi.items()):
+                                    b_oids = [oid_w for oid_w, _ in pairs_w]
+                                    b_boxes = [[bx_w for _, bx_w in pairs_w]]
+                                    proc.add_inputs_to_inference_session(
+                                        inference_session=session,
+                                        frame_idx=fi_w,
+                                        obj_ids=b_oids,
+                                        input_boxes=b_boxes,
+                                    )
+                                    model(inference_session=session, frame_idx=fi_w)
+
+                                w_earliest = min(wave_by_fi.keys())
+                                w_latest = max(wave_by_fi.keys())
+                                w_oids = [int(x) for x in session.obj_ids]
+                                n_w_oids = len(w_oids)
+                                chunk_buf: list[tuple[int, Any]] = []
+
+                                def _flush_wave_chunk(items: list[tuple[int, Any]], *, is_rev: bool) -> None:
+                                    if not items or n_w_oids == 0:
+                                        items.clear()
+                                        return
+                                    cat_raw = torch.cat([m for _, m in items], dim=0)
+                                    up_b = (
+                                        F.interpolate(
+                                            cat_raw.float(),
+                                            size=(h, w),
+                                            mode="bilinear",
+                                            align_corners=False,
+                                        )
+                                        > 0.0
+                                    )
+                                    pm_batch = up_b.reshape(len(items), n_w_oids, h, w).cpu().numpy()
+                                    del cat_raw, up_b
+                                    for bi_c, (fi_c, _) in enumerate(items):
+                                        fm_c = pm_batch[bi_c]
+                                        for oi, oid_i in enumerate(w_oids):
+                                            s_fi = seed_fi_by_oid.get(oid_i, 0)
+                                            if (not is_rev and fi_c >= s_fi) or (
+                                                is_rev and (fi_c < s_fi or oid_i not in masks_by_frame[fi_c])
+                                            ):
+                                                masks_by_frame[fi_c][oid_i] = fm_c[oi]
+                                    items.clear()
+
+                                for out in model.propagate_in_video_iterator(session, start_frame_idx=w_earliest):
+                                    chunk_buf.append((int(out.frame_idx), out.pred_masks.detach()))
+                                    if len(chunk_buf) >= 16:
+                                        _flush_wave_chunk(chunk_buf, is_rev=False)
+                                _flush_wave_chunk(chunk_buf, is_rev=False)
+
+                                if w_latest > 0:
+                                    for out in model.propagate_in_video_iterator(
+                                        session, start_frame_idx=w_latest, reverse=True
+                                    ):
+                                        chunk_buf.append((int(out.frame_idx), out.pred_masks.detach()))
+                                        if len(chunk_buf) >= 16:
+                                            _flush_wave_chunk(chunk_buf, is_rev=True)
+                                    _flush_wave_chunk(chunk_buf, is_rev=True)
+
+                            sorted_fis = sorted(by_fi.keys())
+                            if len(sorted_fis) <= 1:
+                                _run_wave_on_session(by_fi)
+                            else:
+                                # Progressive Forward-First Seeding on ONE shared vision-cached session:
+                                # Wave 1 encodes all frame Hiera features ONCE and tracks `earliest_fi` seeds forward;
+                                # duplicate late-anchor seeds are absorbed at 0 cost; Wave 2 reuses `session.cache`
+                                # (0 duplicate vision backbone passes!) strictly for genuinely new late objects!
+                                fi0 = sorted_fis[0]
+                                _run_wave_on_session({fi0: by_fi[fi0]})
+                                wave1_oids = [oid_w for oid_w, _ in by_fi[fi0]]
+                                late_wave_by_fi: dict[int, list[tuple[int, list[float]]]] = {}
+
+                                for fi_lt in sorted_fis[1:]:
+                                    f_masks_lt = masks_by_frame.get(fi_lt) or {}
+                                    w1_geom: list[tuple[int, np.ndarray, list[float], int]] = []
+                                    for w_oid in wave1_oids:
+                                        mw = f_masks_lt.get(w_oid)
+                                        if mw is not None and mw.any():
+                                            ys_w, xs_w = np.where(mw)
+                                            w_cnt = int(ys_w.size)
+                                            if w_cnt >= 16:
+                                                bn_w = [
+                                                    float(xs_w.min()) / w,
+                                                    float(ys_w.min()) / h,
+                                                    float(xs_w.max() + 1) / w,
+                                                    float(ys_w.max() + 1) / h,
+                                                ]
+                                                w1_geom.append((w_oid, mw, bn_w, w_cnt))
+
+                                    for lt_oid, lt_px in by_fi[fi_lt]:
+                                        s_lt = id_to_seed[lt_oid]
+                                        lbl_lt = str(s_lt.get("label") or "").strip().lower()
+                                        src_lt = str(s_lt.get("discovery_source") or "")
+                                        hc_lt = str(s_lt.get("hand_contact_source") or "")
+                                        is_protected_lt = (
+                                            src_lt in ("override", "hand_contact_sam2", "hand_contact_local")
+                                            or hc_lt == "caller_override"
+                                            or lbl_lt in ("hand_manipulated_object", "sam2_auto_object")
+                                        )
+                                        matched_w1: int | None = None
+                                        if (not is_protected_lt) and w1_geom:
+                                            lt_bn = s_lt["bbox_norm"]
+                                            lx0 = max(0, min(w - 1, int(round(lt_px[0]))))
+                                            ly0 = max(0, min(h - 1, int(round(lt_px[1]))))
+                                            lx1 = max(lx0 + 1, min(w, int(round(lt_px[2]))))
+                                            ly1 = max(ly0 + 1, min(h, int(round(lt_px[3]))))
+                                            lt_mask_seed = s_lt.get("_mask")
+                                            has_lt_m = (
+                                                lt_mask_seed is not None
+                                                and isinstance(lt_mask_seed, np.ndarray)
+                                                and lt_mask_seed.shape == (h, w)
+                                                and lt_mask_seed.any()
+                                            )
+                                            for w_oid, mw, bn_w, w_cnt in w1_geom:
+                                                s_w1 = id_to_seed[w_oid]
+                                                if bool(s_w1.get("is_person")) != bool(s_lt.get("is_person")):
+                                                    continue
+                                                lbl_w1 = str(s_w1.get("label") or "").strip().lower()
+                                                compat_lbl = (
+                                                    (bool(s_w1.get("open_vocab_pf")) and bool(s_lt.get("open_vocab_pf")))
+                                                    or lbl_w1 == lbl_lt
+                                                    or lbl_lt in ("moving_object", "depth_foreground_object")
+                                                )
+                                                if not compat_lbl:
+                                                    continue
+                                                if has_lt_m:
+                                                    inter_m = float(np.logical_and(mw, lt_mask_seed).sum())
+                                                    union_m = float(np.logical_or(mw, lt_mask_seed).sum())
+                                                    ov_ok = (inter_m / max(1.0, union_m)) >= 0.58
+                                                else:
+                                                    b_iou = _box_iou(lt_bn, bn_w)
+                                                    in_box = float(mw[ly0:ly1, lx0:lx1].sum()) / float(max(1, w_cnt))
+                                                    ov_ok = b_iou >= 0.60 and in_box >= 0.72
+                                                if ov_ok:
+                                                    matched_w1 = w_oid
+                                                    break
+
+                                        if matched_w1 is not None:
+                                            for dst_d in (id_to_seed[matched_w1], orig_seed_ref[matched_w1]):
+                                                if (
+                                                    s_lt.get("hand_touched")
+                                                    and not dst_d.get("is_person")
+                                                    and lbl_lt not in ("moving_object", "depth_foreground_object")
+                                                ):
+                                                    if not dst_d.get("hand_touched"):
+                                                        dst_d["hand_touched"] = True
+                                                        if s_lt.get("hand_contact_source"):
+                                                            dst_d["hand_contact_source"] = s_lt.get("hand_contact_source")
+                                                        if s_lt.get("hand_contact_frame_idx") is not None:
+                                                            dst_d["hand_contact_frame_idx"] = s_lt.get("hand_contact_frame_idx")
+                                                        src_cur = str(dst_d.get("discovery_source") or "yoloe_pf")
+                                                        if "hand" not in src_cur:
+                                                            dst_d["discovery_source"] = f"{src_cur}+hand_interaction"
+                                                    merged_hf = set(dst_d.get("hand_contact_frames") or []) | set(
+                                                        s_lt.get("hand_contact_frames") or []
+                                                    )
+                                                    if merged_hf:
+                                                        dst_d["hand_contact_frames"] = sorted(merged_hf)
+                                                    if s_lt.get("hand_contact_has_mp"):
+                                                        dst_d["hand_contact_has_mp"] = True
+                                                    if s_lt.get("hoi_score") is not None:
+                                                        dst_d["hoi_score"] = max(
+                                                            float(dst_d.get("hoi_score") or 0.0),
+                                                            float(s_lt.get("hoi_score") or 0.0),
+                                                        )
+                                                if "motion" in src_lt and "motion" not in str(dst_d.get("discovery_source") or ""):
+                                                    src_m = str(dst_d.get("discovery_source") or "")
+                                                    if src_m.startswith("yoloe_generic"):
+                                                        dst_d["discovery_source"] = src_m.replace("yoloe_generic", "motion+yoloe", 1)
+                                                    if float(s_lt.get("motion_px") or 0.0) > float(dst_d.get("motion_px") or 0.0):
+                                                        dst_d["motion_px"] = float(s_lt.get("motion_px") or 0.0)
+                                            id_to_seed.pop(lt_oid, None)
+                                            id_to_label.pop(lt_oid, None)
+                                            seed_fi_by_oid.pop(lt_oid, None)
+                                        else:
+                                            late_wave_by_fi.setdefault(fi_lt, []).append((lt_oid, lt_px))
+
+                                if late_wave_by_fi:
+                                    _clear_session_objects_keep_vision_cache(session)
+                                    _run_wave_on_session(late_wave_by_fi)
+
                         rep.extra.update({"frames": t_len, "entities": len(id_to_seed), "resolution": [w, h]})
                     finally:
-                        if session is not None and hasattr(session, "reset_inference_session"):
+                        if session is not None:
+                            if hasattr(session, "reset_inference_session"):
+                                try:
+                                    session.reset_inference_session()
+                                except Exception:
+                                    pass
+                            pf = getattr(session, "processed_frames", None)
+                            if isinstance(pf, dict):
+                                pf.clear()
                             try:
-                                session.reset_inference_session()
+                                session.processed_frames = None
                             except Exception:
                                 pass
-                        del session, out, pm, model, proc, bundle
+                        del session, out, model, proc, bundle
                 backend = "sam2.1_hiera_tiny_bf16"
                 vram_report = rep.to_dict()
         except Exception as exc:

@@ -24,8 +24,8 @@ from .camera_motion import analyze_camera_motion, compute_static_ui_mask
 from .clip_bundle import export_clip_bundle
 from .config import apply_l3_cache_env
 from .entity_tracker import has_explicit_prompts
-from .flow_tracker import compute_dense_residual_flow, track_points_cotracker3
-from .json_utils import dumps_strict_json
+from .flow_tracker import build_hybrid_cotracker_queries, compute_dense_residual_flow, track_points_cotracker3
+from .json_utils import dumps_strict_json, sanitize_json
 from .media_io import decode_video_rgb_pts
 from .model_host import ModelHost, get_model_host
 
@@ -58,6 +58,8 @@ def run_tier2_window_analysis(
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     mh = host or get_model_host()
+    hist_start = len(mh.history)
+    prior_hist_ids = {id(r) for r in mh.history}
     t_total = time.perf_counter()
 
     # Clamp analysis span safely so GPU memory & latency stay bounded
@@ -91,7 +93,7 @@ def run_tier2_window_analysis(
 
     # Stage 1: P1-Lite Camera Motion & Static UI Mask (CPU)
     cam_rep = analyze_camera_motion(frames_rgb, ts_list, work_width=512)
-    static_mask, _, _, has_ui = compute_static_ui_mask(frames_rgb)
+    static_mask, _, active_vp_bbox, has_ui = compute_static_ui_mask(frames_rgb)
 
     # Stage 2: P1 Tier-2 Dense Residual Optical Flow (RAFT-Small GPU -> unload)
     flow_res: dict[str, Any] = {}
@@ -110,7 +112,6 @@ def run_tier2_window_analysis(
 
     # Stage 3: P2 Tier-2 Prompt-Free Auto-Entity Discovery (or Open-Vocab) + Shot-Aware Cross-Cut Re-ID
     entity_res: dict[str, Any] = {}
-    entity_query_pts: list[tuple[int, float, float]] | None = None
     if run_entities:
         # Clean stale overlay from any prior run in this directory before writing new results
         (out_p / "entities_overlay.jpg").unlink(missing_ok=True)
@@ -129,55 +130,27 @@ def run_tier2_window_analysis(
             det_m = entity_res.setdefault("detection_meta", {})
             if isinstance(det_m, dict):
                 det_m["motion_discovery_disabled_by_run_flow_false"] = True
-        # Build targeted CoTracker3 seed points from tracked entities (explicit prompts OR top dynamic auto-discovered
-        # entities on single-shot clips; guard against seeding at the final 2 frames where forward tracking has 0 span!).
-        use_ent_pts = has_explicit_prompts(entity_prompts) or (
-            len(cam_rep.shots) <= 1
-            and any(
-                e.get("hand_touched") or "motion" in str(e.get("discovery_source", ""))
-                for e in (entity_res.get("entities") or [])
-            )
-        )
-        if use_ent_pts and entity_res.get("entities"):
-            pts: list[tuple[int, float, float]] = []
-            for ent in entity_res["entities"][:4]:
-                fi_first = int(ent.get("first_visible_frame_idx", ent.get("seed_frame_idx", 0)))
-                fi_seed = int(ent.get("seed_frame_idx", 0))
-                if ent.get("start_bbox_norm") and fi_first <= fi_seed:
-                    bx = ent["start_bbox_norm"]
-                    fi = fi_first
-                elif ent.get("seed_bbox_norm"):
-                    bx = ent["seed_bbox_norm"]
-                    fi = fi_seed
-                else:
-                    bx = ent.get("start_bbox_norm")
-                    fi = fi_first
-                if bx and fi < len(frames_rgb) - 2:
-                    cx = 0.5 * (bx[0] + bx[2])
-                    cy = 0.5 * (bx[1] + bx[3])
-                    dx = 0.22 * (bx[2] - bx[0])
-                    dy = 0.22 * (bx[3] - bx[1])
-                    pts.extend(
-                        [
-                            (fi, cx, cy),
-                            (fi, cx - dx, cy - dy),
-                            (fi, cx + dx, cy - dy),
-                            (fi, cx - dx, cy + dy),
-                            (fi, cx + dx, cy + dy),
-                        ]
-                    )
-            if pts:
-                entity_query_pts = pts
 
     # Stage 4: P1 Tier-2 CoTracker3 Online Long-Range Point Tracking (BF16 -> unload)
     tracks_res: dict[str, Any] = {}
     (out_p / "tracks_overlay.jpg").unlink(missing_ok=True)
     if run_cotracker and len(frames_rgb) >= 2:
+        hybrid_query_pts, hybrid_query_meta = build_hybrid_cotracker_queries(
+            frames_rgb,
+            ts_list,
+            static_mask=static_mask if has_ui else None,
+            active_viewport_bbox=active_vp_bbox if has_ui else None,
+            has_ui=has_ui,
+            cut_timestamps=cam_rep.cut_timestamps,
+            flow_frame_proposals=flow_res.get("frame_proposals") or [],
+            entities=entity_res.get("entities") or [],
+            explicit_prompts=has_explicit_prompts(entity_prompts),
+        )
         ct = track_points_cotracker3(
             frames_rgb,
             ts_list,
             grid_size=12,
-            query_points_norm=entity_query_pts,
+            query_points_norm=hybrid_query_pts or None,
             cut_timestamps=cam_rep.cut_timestamps,
             max_width=512,
             use_gpu=use_gpu,
@@ -185,6 +158,7 @@ def run_tier2_window_analysis(
             overlay_path=out_p / "tracks_overlay.jpg",
         )
         tracks_res = ct.to_dict()
+        tracks_res["query_meta"] = hybrid_query_meta
 
     # Stage 5: P5 Native VLM Clip Bundle (`clip.mp4` + optional `slowmo` + `contact_sheet.jpg` + `sidecar.json`)
     bundle_dict: dict[str, Any] | None = None
@@ -214,6 +188,7 @@ def run_tier2_window_analysis(
                 "discovery_mode": entity_res.get("discovery_mode"),
                 "detector_backend": entity_res.get("detector_backend"),
                 "hoi_backend": entity_res.get("hoi_backend"),
+                "depth_backend": entity_res.get("depth_backend"),
                 "reid_backend": entity_res.get("reid_backend"),
                 "hand_interacted_count": int(entity_res.get("hand_interacted_count") or 0),
                 "cross_cut_reid_count": int(entity_res.get("cross_cut_reid_count") or 0),
@@ -225,19 +200,49 @@ def run_tier2_window_analysis(
         )
         bundle_dict = bundle.to_dict()
 
-    # Collect peak VRAM across all GPU stages executed serially
+    # Collect process-owned peak VRAM across all GPU stages executed serially
+    # (preferring PyTorch allocator / per-process NVML over OS-wide WDDM device deltas,
+    # and reading per-stage `stage_vram_telemetry` rather than merged cross-stage deltas)
+    detection_meta = (entity_res.get("detection_meta") or {}) if isinstance(entity_res, dict) else {}
+    stage_vram_map = (detection_meta.get("stage_vram_telemetry") or {}) if isinstance(detection_meta, dict) else {}
+    stage_vram_subs = (
+        [v for v in stage_vram_map.values() if isinstance(v, dict)]
+        if isinstance(stage_vram_map, dict)
+        else []
+    )
+    recent_hist_subs = [
+        (r.to_dict() if hasattr(r, "to_dict") else r)
+        for idx_r, r in enumerate(mh.history)
+        if idx_r >= hist_start or id(r) not in prior_hist_ids
+    ]
     stage_peaks: list[float] = []
     for sub in (
+        *recent_hist_subs,
         flow_res.get("vram_telemetry") or {},
-        (entity_res.get("detection_meta") or {}).get("vram_telemetry") or {},
+        *stage_vram_subs,
         entity_res.get("vram_telemetry") or {},
         entity_res.get("reid_vram_telemetry") or {},
         tracks_res.get("vram_telemetry") or {},
     ):
-        for k in ("torch_peak_reserved_mb", "nvml_device_delta_mb"):
-            val = float(sub.get(k) or 0.0)
-            if val > 0:
-                stage_peaks.append(val)
+        if not isinstance(sub, dict):
+            continue
+        def _finite_pos(val_raw: Any) -> float:
+            if val_raw is None or isinstance(val_raw, bool):
+                return 0.0
+            try:
+                fv = float(val_raw)
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+            return fv if (fv > 0.0 and math.isfinite(fv)) else 0.0
+
+        t_res = max(
+            _finite_pos(sub.get("torch_peak_reserved_mb")),
+            _finite_pos(sub.get("torch_peak_alloc_mb")),
+        )
+        p_proc = _finite_pos(sub.get("nvml_proc_peak_mb"))
+        eff_val = max(t_res, p_proc) if (t_res > 0.0 or p_proc > 0.0) else _finite_pos(sub.get("nvml_device_delta_mb"))
+        if eff_val > 0.0:
+            stage_peaks.append(eff_val)
 
     result: dict[str, Any] = {
         "schema_version": "2.3-l3-tier2",
@@ -260,5 +265,6 @@ def run_tier2_window_analysis(
             "max_stage_vram_mb": round(max(stage_peaks, default=0.0), 1),
         },
     }
+    result = sanitize_json(result)
     (out_p / "l3_tier2.json").write_text(dumps_strict_json(result, indent=2), encoding="utf-8")
     return result

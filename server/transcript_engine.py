@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -170,9 +172,50 @@ def deduplicate_and_compact_cues(
     return compacted
 
 
+_TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text", "utf8"}
+
+
+def _read_subtitle_text_auto_encoding(path: Path) -> str:
+    """Decodes subtitle files across UTF-16 (with or without BOM), UTF-8/UTF-8-BOM, and Windows GB18030/GBK cleanly."""
+    raw_bytes = path.read_bytes()
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw_bytes.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+
+    # Detect BOM-less UTF-16LE / UTF-16BE via interleaved NUL-byte distribution in first 512 bytes
+    sample = raw_bytes[:512]
+    if len(sample) >= 8:
+        half = len(sample) // 2
+        if half > 0:
+            even_nuls = sum(1 for b in sample[0 : half * 2 : 2] if b == 0)
+            odd_nuls = sum(1 for b in sample[1 : half * 2 : 2] if b == 0)
+            if (even_nuls / half) >= 0.30 and (odd_nuls / half) <= 0.05:
+                try:
+                    return raw_bytes.decode("utf-16-be")
+                except UnicodeDecodeError:
+                    pass
+            if (odd_nuls / half) >= 0.30 and (even_nuls / half) <= 0.05:
+                try:
+                    return raw_bytes.decode("utf-16-le")
+                except UnicodeDecodeError:
+                    pass
+
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw_bytes.decode("gb18030")
+    except UnicodeDecodeError:
+        pass
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def parse_subtitle_file(path: Path) -> list[dict[str, Any]]:
     """Parses json3, Bilibili json, vtt, or srt subtitle files into [{start, end, text}]."""
-    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    raw_text = _read_subtitle_text_auto_encoding(path)
     suffix = path.suffix.lower()
 
     # JSON3 (YouTube) or Bilibili subtitle JSON
@@ -608,6 +651,153 @@ def choose_adaptive_whisper_model(
     return "base"
 
 
+def _try_local_subtitles(
+    video_path: Path,
+    lang_prefs: list[str],
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Extracts subtitles for a local video file: checks sibling `.srt`/`.vtt` first, then PyAV embedded text subtitles."""
+    parent = video_path.parent
+    stem = video_path.stem
+    stem_low = stem.lower()
+
+    candidates: list[tuple[int, int, str, Path]] = []
+    if parent.is_dir():
+        try:
+            entries = list(parent.iterdir())
+        except OSError:
+            entries = []
+        for cand in entries:
+            if not cand.is_file():
+                continue
+            ext = cand.suffix.lower()
+            if ext not in (".srt", ".vtt"):
+                continue
+            name_no_ext = cand.name[: -len(ext)]
+            lang_tag = ""
+            if name_no_ext.lower() == stem_low:
+                lang_rank = len(lang_prefs)  # Right after explicit preferred-language sibling tracks
+                lang_tag = "default"
+            elif (
+                len(name_no_ext) > len(stem) + 1
+                and name_no_ext[: len(stem)].lower() == stem_low
+                and name_no_ext[len(stem)] == "."
+            ):
+                lang_tag = name_no_ext[len(stem) + 1 :].strip()
+                lang_low = lang_tag.lower()
+                lang_rank = len(lang_prefs) + 1
+                for idx, pref in enumerate(lang_prefs):
+                    p_low = pref.lower()
+                    if lang_low == p_low or lang_low.startswith(p_low + "-") or p_low.startswith(lang_low + "-"):
+                        lang_rank = idx
+                        break
+            else:
+                continue
+            ext_rank = 0 if ext == ".vtt" else 1
+            candidates.append((lang_rank, ext_rank, lang_tag, cand))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[3].name.lower()))
+    for _, _, lang_tag, sub_path in candidates:
+        try:
+            cues = parse_subtitle_file(sub_path)
+            if cues:
+                det_lang = lang_tag
+                if det_lang in ("", "default", "und"):
+                    sample_txt = " ".join(c["text"] for c in cues[:15])
+                    det_lang = "zh" if re.search(r"[\u4e00-\u9fff]", sample_txt) else "en"
+                return cues, "local_subtitle_file", det_lang
+        except Exception as exc:
+            logger.debug("Failed to parse sibling subtitle %s: %s", sub_path, exc)
+
+    # Tier 1b: Embedded text subtitle stream inside MKV/MP4/MOV container via PyAV
+    # Strictly filter to text codecs (rejecting PGS/DVD/DVB/XSUB bitmap subtitle streams!)
+    try:
+        import av
+
+        with av.open(str(video_path), mode="r") as container:
+            text_sub_streams: list[tuple[Any, str]] = []
+            for s in container.streams.subtitles:
+                c_name = str(
+                    getattr(getattr(s, "codec_context", None), "name", "")
+                    or getattr(s, "name", "")
+                    or ""
+                ).strip().lower()
+                if c_name in _TEXT_SUBTITLE_CODECS:
+                    text_sub_streams.append((s, c_name))
+
+            if text_sub_streams:
+                chosen_s, chosen_codec = text_sub_streams[0]
+                best_rank = 999
+                for s, c_name in text_sub_streams:
+                    s_lang = str((s.metadata or {}).get("language") or "").lower()
+                    for idx, pref in enumerate(lang_prefs):
+                        if s_lang and (s_lang == pref.lower() or pref.lower().startswith(s_lang)):
+                            if idx < best_rank:
+                                best_rank = idx
+                                chosen_s = s
+                                chosen_codec = c_name
+                            break
+                tb = float(chosen_s.time_base) if chosen_s.time_base else 0.001
+                raw_cues: list[dict[str, Any]] = []
+                ass_dialogue_re = re.compile(r"^(?:[^,]*,){8}(.*)$")
+                ass_override_re = re.compile(r"\{\\[^}]*\}")
+                for pkt in container.demux(chosen_s):
+                    if pkt.pts is None:
+                        continue
+                    st = max(0.0, float(pkt.pts) * tb)
+                    dur = max(0.5, float(pkt.duration) * tb) if pkt.duration else 2.0
+                    txt_parts: list[str] = []
+                    decoded_ok = False
+                    try:
+                        for sub_set in pkt.decode():
+                            rects = getattr(sub_set, "rects", None) or sub_set
+                            for rect in rects:
+                                r_txt = getattr(rect, "text", None) or getattr(rect, "ass", None)
+                                if r_txt:
+                                    s_val = r_txt.decode("utf-8", errors="replace") if isinstance(r_txt, bytes) else str(r_txt)
+                                    m_ass = ass_dialogue_re.match(s_val.strip())
+                                    if m_ass:
+                                        s_val = m_ass.group(1)
+                                    s_val = ass_override_re.sub("", s_val).replace("\\N", " ").replace("\\n", " ")
+                                    txt_parts.append(s_val)
+                                    decoded_ok = True
+                    except Exception:
+                        decoded_ok = False
+                    if not decoded_ok:
+                        raw_bytes = bytes(pkt)
+                        if raw_bytes:
+                            if chosen_codec == "mov_text":
+                                # 3GPP TS 26.245 `tx3g` / `mov_text`: 2-byte big-endian uint16 text length
+                                # followed by UTF-8 bytes and optional trailing modifier boxes (`styl`, `hlit`, etc.)
+                                if len(raw_bytes) < 2:
+                                    continue
+                                txt_len = int.from_bytes(raw_bytes[:2], "big")
+                                if txt_len <= 0:
+                                    continue
+                                payload = raw_bytes[2 : 2 + txt_len] if txt_len <= len(raw_bytes) - 2 else raw_bytes[2:]
+                            else:
+                                payload = raw_bytes
+                            s_val = payload.decode("utf-8", errors="ignore").strip()
+                            s_val = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", s_val)
+                            m_ass = ass_dialogue_re.match(s_val.strip())
+                            if m_ass:
+                                s_val = m_ass.group(1)
+                            s_val = ass_override_re.sub("", s_val).replace("\\N", " ").replace("\\n", " ")
+                            if s_val.strip():
+                                txt_parts.append(s_val)
+                    joined = _clean_caption_text(" ".join(txt_parts))
+                    if joined:
+                        raw_cues.append({"start": st, "end": st + dur, "text": joined})
+                if raw_cues:
+                    compacted = deduplicate_and_compact_cues(raw_cues)
+                    if compacted:
+                        s_lang = str((chosen_s.metadata or {}).get("language") or "auto")
+                        return compacted, "local_embedded_subtitle", s_lang
+    except Exception as exc:
+        logger.debug("Embedded PyAV subtitle probe skipped for %s: %s", video_path, exc)
+
+    return [], "", ""
+
+
 def ensure_audio_file(
     target: ResolvedVideoTarget,
     media_cache_dir: Path,
@@ -616,6 +806,21 @@ def ensure_audio_file(
     cookie_file: str = "",
 ) -> Path | None:
     """Ensures a lightweight audio track (`audio.*`) is cached locally for ASR and L3 Pillar 4 audio events."""
+    if target.platform == "local":
+        local_p = Path(target.canonical_url)
+        if not local_p.is_file():
+            return None
+        try:
+            import av
+
+            with av.open(str(local_p), mode="r") as container:
+                if container.streams.audio:
+                    return local_p.resolve()
+                return None
+        except Exception as exc:
+            logger.debug("Local media audio stream check failed for %s: %s", local_p, exc)
+            return None
+
     media_cache_dir.mkdir(parents=True, exist_ok=True)
     existing_audio = [p for p in media_cache_dir.glob("audio.*") if not p.name.endswith(".part") and p.stat().st_size > 0]
     if existing_audio:
@@ -651,6 +856,56 @@ def ensure_audio_file(
         if bili_audio is not None:
             downloaded = [bili_audio]
     return downloaded[0] if downloaded else None
+
+
+_WHISPER_CACHE_LOCK = threading.Lock()
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+_WHISPER_CACHE_MAX = 2
+
+
+def clear_whisper_model_cache() -> None:
+    """Clears the in-process CTranslate2 `WhisperModel` singleton cache (for tests or memory reclamation)."""
+    with _WHISPER_CACHE_LOCK:
+        _WHISPER_MODEL_CACHE.clear()
+
+
+def _get_cached_whisper_model(
+    whisper_cls: Any,
+    model_name: str,
+    device: str,
+    compute_type: str,
+    cpu_threads: int,
+) -> Any:
+    """Returns a cached `WhisperModel` instance on CPU (LRU-bounded to 2 models) to eliminate 1.5-3.0s disk reloads.
+
+    Skips caching when `device != "cpu"` (e.g. `"cuda"`) so Host Python never permanently pins GPU VRAM away from L3 Worker.
+    """
+    dev_norm = (device or "cpu").strip().lower() or "cpu"
+    if dev_norm != "cpu":
+        return whisper_cls(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=cpu_threads,
+        )
+    key = (model_name, dev_norm, compute_type)
+    with _WHISPER_CACHE_LOCK:
+        cached = _WHISPER_MODEL_CACHE.get(key)
+        if cached is not None:
+            _WHISPER_MODEL_CACHE.pop(key, None)
+            _WHISPER_MODEL_CACHE[key] = cached
+            return cached
+        inst = whisper_cls(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=cpu_threads,
+        )
+        if len(_WHISPER_MODEL_CACHE) >= _WHISPER_CACHE_MAX:
+            oldest_key = next(iter(_WHISPER_MODEL_CACHE))
+            _WHISPER_MODEL_CACHE.pop(oldest_key, None)
+        _WHISPER_MODEL_CACHE[key] = inst
+        return inst
 
 
 def _transcribe_with_local_whisper(
@@ -693,18 +948,19 @@ def _transcribe_with_local_whisper(
         assert audio_path is not None
         try:
             audio_input = _decode_audio_to_16k_mono(audio_path)
+            if hasattr(audio_input, "size") and int(audio_input.size) == 0:
+                return [], "", ""
         except Exception as dec_exc:
             logger.warning("Custom PyAV decode fallback to file path (%s)", dec_exc)
             audio_input = str(audio_path)
-
-    import os
 
     cpu_threads = min(16, max(4, os.cpu_count() or 4))
     whisper_device = os.environ.get("VIDEO_READER_WHISPER_DEVICE", "cpu").strip() or "cpu"
     compute_type = "float16" if whisper_device == "cuda" else "int8"
 
     try:
-        model = WhisperModel(
+        model = _get_cached_whisper_model(
+            WhisperModel,
             selected_model,
             device=whisper_device,
             compute_type=compute_type,
@@ -714,7 +970,13 @@ def _transcribe_with_local_whisper(
         if selected_model != "base":
             logger.warning("Failed to load Whisper model '%s' (%s), falling back to 'base'.", selected_model, load_exc)
             selected_model = "base"
-            model = WhisperModel("base", device=whisper_device, compute_type=compute_type, cpu_threads=cpu_threads)
+            model = _get_cached_whisper_model(
+                WhisperModel,
+                "base",
+                device=whisper_device,
+                compute_type=compute_type,
+                cpu_threads=cpu_threads,
+            )
         else:
             raise
 
@@ -734,8 +996,14 @@ def _transcribe_with_local_whisper(
     else:
         init_prompt = f"Technical educational lecture with accurate punctuation and terminology. {context_hint[:180]}"
 
+    raw_beam = os.environ.get("VIDEO_READER_WHISPER_BEAM_SIZE", "1").strip()
+    try:
+        beam_size = max(1, min(5, int(raw_beam)))
+    except ValueError:
+        beam_size = 1
+
     transcribe_kwargs: dict[str, Any] = {
-        "beam_size": 2,
+        "beam_size": beam_size,
         "condition_on_previous_text": False,
         "word_timestamps": True,
         "initial_prompt": init_prompt,
@@ -753,20 +1021,25 @@ def _transcribe_with_local_whisper(
         segments_iter, info = model.transcribe(audio_input, vad_filter=False, **transcribe_kwargs)
 
     raw_cues: list[dict[str, Any]] = []
-    for seg in segments_iter:
-        txt = (seg.text or "").strip()
-        if not txt:
-            continue
-        sub_cues = split_long_asr_segment(
-            start=float(seg.start),
-            end=float(seg.end),
-            text=txt,
-            words=getattr(seg, "words", None),
-        )
-        raw_cues.extend(sub_cues)
+    try:
+        for seg in segments_iter:
+            txt = (seg.text or "").strip()
+            if not txt:
+                continue
+            sub_cues = split_long_asr_segment(
+                start=float(seg.start),
+                end=float(seg.end),
+                text=txt,
+                words=getattr(seg, "words", None),
+            )
+            raw_cues.extend(sub_cues)
+        lang = getattr(info, "language", "auto") or "auto"
+    finally:
+        if whisper_device.strip().lower() != "cpu":
+            del segments_iter
+            del model
 
     cues = deduplicate_and_compact_cues(raw_cues)
-    lang = getattr(info, "language", "auto") or "auto"
     return cues, f"faster_whisper_{selected_model}", lang
 
 
@@ -787,19 +1060,25 @@ def extract_full_transcript(
     source = ""
     lang = ""
 
-    # Tier 1: YouTube Transcript API
-    if target.platform == "youtube":
-        cues, source, lang = _try_youtube_transcript_api(target.video_id, lang_prefs)
+    # Tier 0: Local video file -> sibling `.srt`/`.vtt` first, then embedded PyAV text subtitle stream
+    if target.platform == "local":
+        local_p = Path(target.canonical_url)
+        if local_p.is_file():
+            cues, source, lang = _try_local_subtitles(local_p.resolve(), lang_prefs)
+    else:
+        # Tier 1: YouTube Transcript API
+        if target.platform == "youtube":
+            cues, source, lang = _try_youtube_transcript_api(target.video_id, lang_prefs)
 
-    # Tier 2: Bilibili CC / AI JSON API
-    if not cues and target.platform == "bilibili":
-        cues, source, lang = _try_bilibili_subtitles(metadata, lang_prefs)
+        # Tier 2: Bilibili CC / AI JSON API
+        if not cues and target.platform == "bilibili":
+            cues, source, lang = _try_bilibili_subtitles(metadata, lang_prefs)
 
-    # Tier 3: yt-dlp subtitle tracks
-    if not cues:
-        cues, source, lang = _try_ytdlp_subtitles(
-            target, lang_prefs, cookies_from_browser=cookies_from_browser, cookie_file=cookie_file
-        )
+        # Tier 3: yt-dlp subtitle tracks
+        if not cues:
+            cues, source, lang = _try_ytdlp_subtitles(
+                target, lang_prefs, cookies_from_browser=cookies_from_browser, cookie_file=cookie_file
+            )
 
     # Tier 4: Offline Whisper ASR fallback for videos with NO subtitles
     if not cues and enable_asr_fallback:

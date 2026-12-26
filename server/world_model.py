@@ -763,16 +763,17 @@ def build_hierarchical_chapter_index(
         for h in hints:
             ht = float(h.get("start", 0.0))
             if st <= ht < en or (ht >= en and seg is segments[-1]):
-                seg_hints.append(
-                    {
-                        "start": ht,
-                        "end": float(h.get("end", ht)),
-                        "kind": str(h.get("kind") or ""),
-                        "score": float(h.get("score") or 0.0),
-                        "why": str(h.get("why") or ""),
-                        "zoom": str(h.get("zoom") or ""),
-                    }
-                )
+                h_item: dict[str, Any] = {
+                    "start": ht,
+                    "end": float(h.get("end", ht)),
+                    "kind": str(h.get("kind") or ""),
+                    "score": float(h.get("score") or 0.0),
+                    "why": str(h.get("why") or ""),
+                    "zoom": str(h.get("zoom") or ""),
+                }
+                if h.get("zoom_mode"):
+                    h_item["zoom_mode"] = str(h["zoom_mode"])
+                seg_hints.append(h_item)
 
         hierarchy.append(
             {

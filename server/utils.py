@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import math
 import re
@@ -10,7 +11,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
@@ -34,6 +35,62 @@ DEFAULT_HEADERS = {
 _BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
 _AVID_RE = re.compile(r"(?:^|/)(av(\d+))(?:[/?#]|$)", re.IGNORECASE)
 _YT_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
+_LOCAL_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts"}
+_WIN_URI_DRIVE_RE = re.compile(r"^/([A-Za-z]:[/\\].*)$")
+_TRAILING_TIME_ANCHOR_RE = re.compile(r"#t=\d+(?:\.\d+)?s?$", re.IGNORECASE)
+
+
+def _probe_existing_video_path(candidate_str: str) -> Path | None:
+    if not candidate_str:
+        return None
+    try:
+        p = Path(candidate_str).expanduser()
+        if p.suffix.lower() in _LOCAL_VIDEO_EXTS and p.is_file():
+            return p.resolve()
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _try_resolve_local_video_path(raw: str) -> Path | None:
+    """Resolves `file:///...` URIs or direct Windows/POSIX file paths pointing to an existing video file.
+
+    Preserves literal `#` characters in filenames (e.g. `C# 教程.mp4`, `Clip #1.mp4`) by probing the raw path
+    first and only stripping trailing `#t=<sec>` deep-link fragments.
+    """
+    cleaned = (raw or "").strip().strip('"').strip("'")
+    if not cleaned or cleaned.lower().startswith(("http://", "https://")):
+        return None
+
+    if cleaned.lower().startswith("file://"):
+        uri_no_t = _TRAILING_TIME_ANCHOR_RE.sub("", cleaned).strip()
+        parsed = urlparse(uri_no_t)
+        raw_uri_path = parsed.path or ""
+        # Re-attach fragment if user passed an unencoded `#` inside a `file://` filename
+        if parsed.fragment:
+            raw_uri_path = f"{raw_uri_path}#{parsed.fragment}"
+        path_part = unquote(raw_uri_path)
+        netloc = unquote(parsed.netloc or "")
+        if netloc and netloc.lower() != "localhost":
+            if re.fullmatch(r"[A-Za-z]:", netloc):
+                candidate_str = f"{netloc}{path_part}"
+            else:
+                candidate_str = f"//{netloc}{path_part}"
+        else:
+            m_drv = _WIN_URI_DRIVE_RE.match(path_part)
+            candidate_str = m_drv.group(1) if m_drv else path_part
+        return _probe_existing_video_path(candidate_str)
+
+    # 1. Probe exact path BEFORE stripping any `#` so `C# 教程.mp4` and `Clip #1.mp4` resolve directly
+    direct = _probe_existing_video_path(cleaned)
+    if direct is not None:
+        return direct
+
+    # 2. Only strip a trailing `#t=<sec>` timestamp anchor
+    stripped = _TRAILING_TIME_ANCHOR_RE.sub("", cleaned).strip()
+    if stripped != cleaned:
+        return _probe_existing_video_path(stripped)
+    return None
 
 
 class StderrYtdlpLogger:
@@ -56,7 +113,7 @@ class StderrYtdlpLogger:
 
 @dataclass
 class ResolvedVideoTarget:
-    platform: str  # "youtube" | "bilibili" | "generic"
+    platform: str  # "youtube" | "bilibili" | "local" | "generic"
     canonical_url: str
     video_id: str
     part: int = 1
@@ -110,6 +167,8 @@ def build_timestamp_url(target: ResolvedVideoTarget, seconds: float | int) -> st
     """Builds a clickable deep-link URL jumping directly to `seconds`."""
     val = float(seconds)
     sec = 0 if (not math.isfinite(val) or val < 0) else int(val)
+    if target.platform == "local":
+        return f"{Path(target.canonical_url).resolve().as_uri()}#t={sec}"
     if target.platform == "youtube":
         return f"https://www.youtube.com/watch?v={target.video_id}&t={sec}s"
     if target.platform == "bilibili":
@@ -142,6 +201,19 @@ def resolve_video_target(url_or_id: str, part: int = 1) -> ResolvedVideoTarget:
             canonical_url=url,
             video_id=raw,
             part=requested_part,
+        )
+
+    # 1b. Existing local video file path or `file:///...` URI
+    local_p = _try_resolve_local_video_path(raw)
+    if local_p is not None:
+        abs_p = local_p.resolve()
+        digest = hashlib.sha1(str(abs_p).lower().encode("utf-8")).hexdigest()[:10]
+        stem_slug = re.sub(r"[^0-9A-Za-z_-]", "_", abs_p.stem)[:24].strip("_") or "video"
+        return ResolvedVideoTarget(
+            platform="local",
+            canonical_url=str(abs_p),
+            video_id=f"{stem_slug}_{digest}",
+            part=1,
         )
 
     # 2. Bare 11-char YouTube Video ID
@@ -245,10 +317,18 @@ def apply_cookie_opts(
     cookies_from_browser: str = "",
     cookie_file: str = "",
 ) -> dict[str, Any]:
-    """Attaches optional browser/file cookies to yt-dlp options."""
+    """Attaches optional browser/file cookies to yt-dlp options.
+
+    Loads `cookie_file` into a fresh per-call `io.StringIO` stream so concurrent
+    `yt_dlp.YoutubeDL` context exits (`save_cookies()`) never overwrite or truncate
+    the user's `cookies.txt` on disk.
+    """
     opts = dict(ydl_opts)
-    if cookie_file and Path(cookie_file).expanduser().exists():
-        opts["cookiefile"] = str(Path(cookie_file).expanduser())
-    elif cookies_from_browser:
+    if cookie_file:
+        cp = Path(cookie_file).expanduser()
+        if cp.is_file():
+            opts["cookiefile"] = io.StringIO(cp.read_text(encoding="utf-8", errors="ignore"))
+            return opts
+    if cookies_from_browser:
         opts["cookiesfrombrowser"] = (cookies_from_browser.strip().lower(),)
     return opts

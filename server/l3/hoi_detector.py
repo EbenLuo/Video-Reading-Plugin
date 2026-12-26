@@ -33,12 +33,14 @@ from PIL import Image
 
 from .camera_motion import _normalize_rgb_u8
 from .config import apply_l3_cache_env
+from .depth_estimator import evaluate_hoi_depth_consistency
 from .entity_tracker import (
     DEFAULT_SAM2_MODEL_ID,
     _box_iou,
     _cleanup_sam2_bundle,
     _cleanup_ultralytics_model,
     _load_sam2_image_bundle,
+    _park_sam2_bundle_to_cpu,
 )
 from .model_host import ModelHost, get_model_host
 
@@ -99,6 +101,26 @@ PERSON_ALIAS_LABELS = {
     "pilot",
     "referee",
     "coach",
+    "umpire",
+    "wrestler",
+    "gymnast",
+    "acrobat",
+    "bodybuilder",
+    "performer",
+    "biker",
+    "skier",
+    "snowboarder",
+    "skateboarder",
+    "goalkeeper",
+    "jockey",
+    "firefighter",
+    "craftsman",
+    "airman",
+    "dancers",
+    "players",
+    "athletes",
+    "pedestrians",
+    "spectators",
 }
 
 # Unambiguous body anatomy & worn garments — used strictly to prevent HOI false positives & suppress
@@ -165,6 +187,20 @@ BODY_WEAR_NON_HOI_LABELS = {
     "pants",
     "trousers",
     "jeans",
+    "khaki",
+    "khakis",
+    "chino",
+    "chinos",
+    "slacks",
+    "sweatpants",
+    "jogger",
+    "joggers",
+    "tracksuit",
+    "overalls",
+    "coveralls",
+    "jumpsuit",
+    "romper",
+    "pajamas",
     "shorts",
     "leggings",
     "tights",
@@ -256,6 +292,20 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
     "pants",
     "trousers",
     "jeans",
+    "khaki",
+    "khakis",
+    "chino",
+    "chinos",
+    "slacks",
+    "sweatpants",
+    "jogger",
+    "joggers",
+    "tracksuit",
+    "overalls",
+    "coveralls",
+    "jumpsuit",
+    "romper",
+    "pajamas",
     "shorts",
     "leggings",
     "uniform",
@@ -320,7 +370,7 @@ _WEAR_ANATOMY_HEAD_NOUNS = {
 
 
 def _find_pose_weights() -> Path | None:
-    paths = apply_l3_cache_env()
+    paths = apply_l3_cache_env(create_dirs=False)
     for name in ("yolo26n-pose.pt", "yolo11n-pose.pt", "yolo26s-pose.pt", "yolo11s-pose.pt"):
         p = paths.weights_dir / name
         if p.is_file() and p.stat().st_size >= 2_000_000:
@@ -329,7 +379,7 @@ def _find_pose_weights() -> Path | None:
 
 
 def _find_mediapipe_hand_task() -> Path | None:
-    paths = apply_l3_cache_env()
+    paths = apply_l3_cache_env(create_dirs=False)
     p = paths.weights_dir / "hand_landmarker.task"
     if p.is_file() and p.stat().st_size >= 2_000_000:
         return p
@@ -507,21 +557,27 @@ def detect_hands_and_poses(
             ) as (p_model, rep):
                 preds = r0 = boxes = kpts = None
                 try:
-                    for fi in anchors:
+                    valid_pose_fis = [fi for fi in anchors if norm_frames[fi].shape[0] >= 4 and norm_frames[fi].shape[1] >= 4]
+                    pose_shapes = {norm_frames[fi].shape[:2] for fi in valid_pose_fis}
+                    if len(valid_pose_fis) >= 2 and len(pose_shapes) == 1:
+                        bgr_batch_p = [cv2.cvtColor(norm_frames[fi], cv2.COLOR_RGB2BGR) for fi in valid_pose_fis]
+                        batch_preds_p = p_model.predict(bgr_batch_p, conf=0.42, imgsz=640, device=dev_str, verbose=False) or []
+                        fi_pose_pairs = list(zip(valid_pose_fis, batch_preds_p))
+                    else:
+                        fi_pose_pairs = []
+                        for fi_p in valid_pose_fis:
+                            bgr_p = cv2.cvtColor(norm_frames[fi_p], cv2.COLOR_RGB2BGR)
+                            pr_p = p_model.predict(bgr_p, conf=0.42, imgsz=640, device=dev_str, verbose=False)
+                            if pr_p:
+                                fi_pose_pairs.append((fi_p, pr_p[0]))
+
+                    for fi, r0 in fi_pose_pairs:
                         rgb = norm_frames[fi]
                         h, w = rgb.shape[:2]
-                        if h < 4 or w < 4:
-                            continue
-                        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                        preds = p_model.predict(bgr, conf=0.42, imgsz=640, device=dev_str, verbose=False)
-                        if not preds:
-                            continue
-                        r0 = preds[0]
                         boxes = getattr(r0, "boxes", None)
                         kpts = getattr(r0, "keypoints", None)
                         if boxes is None or kpts is None or len(boxes) == 0 or kpts.xy is None:
-                            del preds, r0, boxes, kpts
-                            preds = r0 = boxes = kpts = None
+                            boxes = kpts = None
                             continue
                         b_xyxy = boxes.xyxy.detach().float().cpu().numpy()
                         b_conf = boxes.conf.detach().float().cpu().numpy()
@@ -571,8 +627,8 @@ def detect_hands_and_poses(
                                     raw_arm_len = math.hypot(arm_dx, arm_dy)
                                     arm_len = max(16.0, min(180.0, raw_arm_len))
                                     ux, uy = (arm_dx / raw_arm_len, arm_dy / raw_arm_len) if raw_arm_len > 1e-3 else (0.0, 1.0)
-                                    hx = max(0.0, min(float(w - 1), wx + 0.34 * arm_len * ux))
-                                    hy = max(0.0, min(float(h - 1), wy + 0.34 * arm_len * uy))
+                                    hx = max(0.0, min(float(w - 1), wx + 0.24 * arm_len * ux))
+                                    hy = max(0.0, min(float(h - 1), wy + 0.24 * arm_len * uy))
                                 else:
                                     arm_len = max(24.0, 0.22 * math.hypot(px1 - px0, py1 - py0))
                                     ux, uy = 0.0, 1.0
@@ -806,6 +862,19 @@ _PERSON_ROLE_HEAD_NOUNS = {
     "officer",
     "referee",
     "coach",
+    "umpire",
+    "wrestler",
+    "gymnast",
+    "acrobat",
+    "bodybuilder",
+    "skier",
+    "snowboarder",
+    "skateboarder",
+    "goalkeeper",
+    "jockey",
+    "firefighter",
+    "craftsman",
+    "airman",
 }
 
 
@@ -894,9 +963,9 @@ def is_candidate_person(
                         (hits >= 4 and iou_p >= 0.45) or (hits >= 6 and iou_p >= 0.32)
                     ):
                         return True
-                    # For unlabeled optical-flow `moving_object` body-part blobs (e.g. a rider's upper torso/arms
+                    # For unlabeled optical-flow / depth-popout body-part blobs (e.g. a rider's upper torso/arms
                     # contained inside their pose box), >=4 keypoints inside the mask + >=70% box containment -> person!
-                    if lbl == "moving_object" and hits >= 4 and c_area <= 1.85 * p_area:
+                    if lbl in ("moving_object", "depth_foreground_object") and hits >= 4 and c_area <= 1.85 * p_area:
                         ix0_c = max(c_bn_f[0], p_bn_clean[0])
                         iy0_c = max(c_bn_f[1], p_bn_clean[1])
                         ix1_c = min(c_bn_f[2], p_bn_clean[2])
@@ -978,6 +1047,23 @@ def _build_hand_contact_mask(
             x1 = max(x0 + 1, min(w, int(round(bx_vals[2]))))
             y1 = max(y0 + 1, min(h, int(round(bx_vals[3]))))
             cv2.rectangle(mask, (x0, y0), (x1, y1), 255, -1)
+            cap_t = max(6, int(round(0.65 * min(max(4, x1 - x0), max(4, y1 - y0)))))
+        else:
+            cap_t = max(6, int(round(0.02 * diag)))
+        raw_w = hdet.get("wrist_px")
+        raw_p = hdet.get("palm_px")
+        if (
+            isinstance(raw_w, (list, tuple))
+            and len(raw_w) >= 2
+            and isinstance(raw_p, (list, tuple))
+            and len(raw_p) >= 2
+        ):
+            wx_f, wy_f = _safe_finite_float(raw_w[0]), _safe_finite_float(raw_w[1])
+            px_f, py_f = _safe_finite_float(raw_p[0]), _safe_finite_float(raw_p[1])
+            if wx_f is not None and wy_f is not None and px_f is not None and py_f is not None:
+                w_pt = (max(0, min(w - 1, int(round(wx_f)))), max(0, min(h - 1, int(round(wy_f)))))
+                p_pt = (max(0, min(w - 1, int(round(px_f)))), max(0, min(h - 1, int(round(py_f)))))
+                cv2.line(mask, w_pt, p_pt, 255, thickness=cap_t)
 
     if rad > 0 and mask.any():
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
@@ -1062,6 +1148,7 @@ def rescue_held_objects_sam2_batch(
     *,
     person_masks_by_frame: dict[int, np.ndarray],
     existing_masks_by_frame: dict[int, np.ndarray],
+    depth_maps_by_frame: dict[int, np.ndarray] | None = None,
     shot_ids_by_frame: list[int] | None = None,
     unload_after: bool = True,
     model_id: str = DEFAULT_SAM2_MODEL_ID,
@@ -1075,9 +1162,15 @@ def rescue_held_objects_sam2_batch(
     enforces strict anti-empty-hand quality gates (pred_iou >= 0.76, stability >= 0.72, wrist exclusion,
     person_overlap < 0.35, border_sides <= 1, Lab ring contrast >= 22.0).
     """
-    import torch
+    if not unmatched_hands or not shot_frames:
+        return [], {"backend": "none", "rescued": 0, "ready_hands": 0, "gpu_invoked": False}
 
-    if not unmatched_hands or not shot_frames or not torch.cuda.is_available():
+    try:
+        import torch
+    except Exception:
+        return [], {"backend": "torch_unavailable", "rescued": 0, "ready_hands": 0, "gpu_invoked": False}
+
+    if not torch.cuda.is_available():
         return [], {"backend": "none", "rescued": 0, "ready_hands": 0, "gpu_invoked": False}
 
     t0 = time.perf_counter()
@@ -1133,6 +1226,7 @@ def rescue_held_objects_sam2_batch(
     ready_count = sum(len(v) for v in ready_by_fi.values())
     rescued: list[dict[str, Any]] = []
     vram_rep: dict[str, Any] = {}
+    stage_rep: Any = None
     sam_err: str | None = None
     try:
         with mh.stage(
@@ -1142,7 +1236,9 @@ def rescue_held_objects_sam2_batch(
             on_gpu=True,
             unload_after=unload_after,
             cleanup=_cleanup_sam2_bundle,
+            park_cpu=_park_sam2_bundle_to_cpu,
         ) as (bundle, rep):
+            stage_rep = rep
             model = bundle["model"]
             proc = bundle["processor"]
             dtype = bundle["dtype"]
@@ -1154,6 +1250,7 @@ def rescue_held_objects_sam2_batch(
                         h, w = rgb.shape[:2]
                         p_mask = p_masks_norm[fi]
                         e_mask = e_masks_norm[fi]
+                        d_fi = (depth_maps_by_frame or {}).get(int(fi))
                         lab_cache: np.ndarray | None = None
                         pil_img = Image.fromarray(rgb)
                         enc_in = proc(images=pil_img, return_tensors="pt")
@@ -1167,6 +1264,13 @@ def rescue_held_objects_sam2_batch(
                             py_i = max(0, min(h - 1, int(round(pos_pt[1]))))
                             if e_mask is not None and bool(e_mask[py_i, px_i]):
                                 continue
+
+                            use_depth_guard = (d_fi is not None) and (str(hd.get("source") or "") != "caller_override")
+                            hm_core: np.ndarray | None = None
+                            cz_mask: np.ndarray | None = None
+                            if use_depth_guard:
+                                hm_core = _build_hand_contact_mask(hd, h, w, dilate_px=2)
+                                cz_mask = _build_hand_contact_mask(hd, h, w)
 
                             # Single positive offset point with `multimask_output=True`:
                             # Meta's SAM 2 multimask decoder (tokens 1-3) is trained for single-point object-hierarchy
@@ -1239,6 +1343,19 @@ def rescue_held_objects_sam2_batch(
                                 if contrast < 22.0:
                                     continue
                                 sc = pred_iou * stab * min(1.5, contrast / 40.0)
+                                if use_depth_guard and hm_core is not None:
+                                    ev_d = evaluate_hoi_depth_consistency(
+                                        d_fi,
+                                        hm_core,
+                                        m_hw,
+                                        contact_zone_mask=cz_mask,
+                                        person_mask=p_mask,
+                                        hand_is_coarse_box=not bool(hd.get("landmarks_px")),
+                                    )
+                                    if ev_d.get("available") and not ev_d.get("plausible"):
+                                        continue
+                                    if ev_d.get("is_coplanar"):
+                                        sc *= 1.08
                                 if sc > best_score:
                                     best_score = sc
                                     best_m = (m_hw, bn, [float(x0), float(y0), float(x1), float(y1)], area_pct, pred_iou)
@@ -1277,14 +1394,16 @@ def rescue_held_objects_sam2_batch(
                         enc_in = pv = img_embs = None
                 rep.extra.update({"frames": len(ready_by_fi), "rescued": len(rescued)})
             finally:
-                del enc_in, pv, img_embs, p_enc, out, model, proc, bundle
+                del enc_in, pv, img_embs, p_enc, out, model, proc, bundle, rep
         # Capture stage telemetry AFTER `with mh.stage(...)` exits so peak VRAM & elapsed_sec are populated!
-        vram_rep = rep.to_dict()
+        vram_rep = stage_rep.to_dict() if stage_rep is not None else {}
     except Exception as exc:
         sam_err = str(exc)
         logger.warning("SAM 2.1 HOI mask-offset rescue skipped (%s)", sam_err)
 
     if sam_err is not None:
+        err_vram = stage_rep.to_dict() if stage_rep is not None else {}
+        del stage_rep
         import gc
 
         gc.collect()
@@ -1293,7 +1412,13 @@ def rescue_held_objects_sam2_batch(
                 torch.cuda.empty_cache()
         except Exception:
             pass
-        return [], {"backend": "failed", "error": sam_err, "rescued": 0}
+        return [], {
+            "backend": "failed",
+            "error": sam_err,
+            "rescued": 0,
+            "vram_telemetry": err_vram,
+        }
+    del stage_rep
 
     return rescued, {
         "backend": "sam2_mask_offset_bf16",

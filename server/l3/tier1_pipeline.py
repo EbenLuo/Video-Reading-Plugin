@@ -8,13 +8,16 @@ Enforces strict serial GPU execution via ModelHost and saves:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from .active_foveation import discover_l3_action_hotspots
 from .audio_events import AudioAnalysisResult, analyze_audio_events, match_onset_visual_clicks
 from .camera_motion import CameraMotionReport, analyze_camera_motion
 from .config import apply_l3_cache_env
@@ -30,15 +33,94 @@ from .semantic_index import (
 _SIBLING_AUDIO_EXTS = (".m4a", ".m4s", ".mp3", ".wav", ".opus", ".webm", ".aac", ".ogg", ".flac")
 
 
+def _resolve_effective_tier1_duration(
+    *,
+    vmeta: dict[str, Any] | None,
+    cam_report: CameraMotionReport,
+    sem_idx: SigLIP2SemanticIndex | None,
+    audio_res: AudioAnalysisResult | None,
+    audio_summary: dict[str, Any] | None,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+) -> float:
+    """Computes robust media duration immune to under-reported/zero WebM or MPEG-TS container headers."""
+    raw_meta = (vmeta or {}).get("duration_sec")
+    try:
+        meta_dur = float(raw_meta) if raw_meta is not None else 0.0
+        if not math.isfinite(meta_dur) or meta_dur < 0.0:
+            meta_dur = 0.0
+    except (TypeError, ValueError):
+        meta_dur = 0.0
+
+    observed_peaks: list[float] = []
+    if cam_report.timestamps:
+        for t in cam_report.timestamps:
+            if math.isfinite(float(t)):
+                observed_peaks.append(float(t))
+    for sh in cam_report.shots:
+        if math.isfinite(float(sh.end_sec)):
+            observed_peaks.append(float(sh.end_sec))
+    if sem_idx is not None and len(sem_idx.timestamps) > 0:
+        sem_max = float(np.nanmax(sem_idx.timestamps))
+        if math.isfinite(sem_max):
+            observed_peaks.append(sem_max)
+    if audio_res is not None and math.isfinite(float(audio_res.duration_sec)) and audio_res.duration_sec > 0.0:
+        observed_peaks.append(max(0.0, float(start_sec)) + float(audio_res.duration_sec))
+    if isinstance(audio_summary, dict):
+        as_dur = audio_summary.get("duration_sec")
+        if as_dur is not None:
+            try:
+                fd = float(as_dur)
+                if math.isfinite(fd) and fd > 0.0:
+                    observed_peaks.append(max(0.0, float(start_sec)) + fd)
+            except (TypeError, ValueError):
+                pass
+        for ev in audio_summary.get("events") or []:
+            if isinstance(ev, dict):
+                for ek in ("end_sec", "peak_sec"):
+                    ev_t = ev.get(ek)
+                    if ev_t is not None:
+                        try:
+                            ft = float(ev_t)
+                            if math.isfinite(ft):
+                                observed_peaks.append(ft)
+                        except (TypeError, ValueError):
+                            pass
+        for clk in audio_summary.get("onset_visual_clicks") or []:
+            if isinstance(clk, dict):
+                for ck in ("visual_t", "t"):
+                    ct = clk.get(ck)
+                    if ct is not None:
+                        try:
+                            ft = float(ct)
+                            if math.isfinite(ft):
+                                observed_peaks.append(ft)
+                        except (TypeError, ValueError):
+                            pass
+
+    max_observed_ts = max(observed_peaks, default=0.0)
+    true_dur = max(meta_dur, max_observed_ts)
+    if end_sec is not None and end_sec > start_sec:
+        return min(float(end_sec), true_dur) if true_dur > 0.0 else float(end_sec)
+    return true_dur
+
+
 def _find_sibling_audio(video_path: Path) -> Path | None:
-    """Auto-detects Bilibili/YouTube sibling separate audio files (e.g. `audio.m4a`) when video is video-only."""
+    """Auto-detects Bilibili/YouTube sibling separate audio files (e.g. `media/audio.m4a`) when video is video-only.
+
+    Requires stem-matched `{stem}_audio{ext}` or `{stem}{ext}` in arbitrary user directories so a silent
+    local file (e.g. `D:\\Downloads\\silent.mp4`) never ingests an unrelated `audio.mp3`; generic `audio{ext}`
+    is permitted strictly inside `media/` session cache folders or `video*` split-stream filenames.
+    """
     parent = video_path.parent
     stem = video_path.stem
+    allow_generic_audio = parent.name.lower() == "media" or stem.lower().startswith("video")
     candidates: list[Path] = []
     for ext in _SIBLING_AUDIO_EXTS:
-        candidates.append(parent / f"audio{ext}")
         candidates.append(parent / f"{stem}_audio{ext}")
         candidates.append(parent / f"{stem}{ext}")
+        if allow_generic_audio:
+            candidates.append(parent / f"audio{ext}")
     for c in candidates:
         if c != video_path and c.exists() and c.stat().st_size > 0:
             return c
@@ -98,7 +180,7 @@ def run_tier1_index(
     camera_fps: float = 2.0,
     semantic_fps: float = 1.0,
     max_num_patches: int = 256,
-    siglip_batch_size: int = 16,
+    siglip_batch_size: int = 32,
     siglip_model_id: str = DEFAULT_SIGLIP2_MODEL_ID,
     run_siglip: bool = True,
     run_audio: bool = True,
@@ -148,76 +230,100 @@ def run_tier1_index(
         sem_shots = _assign_shot_ids(sem_ts, cam_report, frame_indices=sel_idx)
     frames_cam.clear()
 
-    # Stage 2: P4 Audio Events (CPU ONNX CED-Mini + Layer-2 transients/prosody, 0 VRAM)
+    # Stage 2 (CPU ONNX CED-Mini + transients/prosody, 0 VRAM) & Stage 3 (GPU SigLIP 2 BF16 via ModelHost):
+    # Overlap pure-CPU audio analysis with GPU SigLIP 2 visual indexing in a 1-worker ThreadPoolExecutor!
     audio_res: AudioAnalysisResult | None = None
     audio_npz_path: Path | None = None
     resolved_audio_path: Path | None = None
     onset_visual_clicks: list[dict[str, float]] = []
     t_audio = 0.0
-    if run_audio:
-        t0 = time.perf_counter()
+
+    def _run_audio_stage() -> tuple[AudioAnalysisResult | None, Path | None, Path | None, float]:
+        t_a0 = time.perf_counter()
+        a_res_loc: AudioAnalysisResult | None = None
+        a_npz_loc: Path | None = None
+        res_a_loc: Path | None = None
         if audio_path is not None and Path(audio_path).exists():
-            resolved_audio_path = Path(audio_path)
-            a_src: Path = resolved_audio_path
+            res_a_loc = Path(audio_path)
+            a_src: Path = res_a_loc
         elif not vmeta.get("has_audio"):
             sib = _find_sibling_audio(vpath)
-            resolved_audio_path = sib
+            res_a_loc = sib
             a_src = sib if sib is not None else vpath
         else:
             a_src = vpath
 
         wav, _ = decode_audio_to_16k_mono(a_src, start_sec=start_sec, end_sec=end_sec)
         if len(wav) > 0:
-            audio_res = analyze_audio_events(wav, speech_cues=speech_cues, run_neural_tagger=True)
-            audio_npz_path = audio_res.save_npz(out_p / "l3_audio.npz")
-            if cam_report.frame_motion_energy:
-                onset_visual_clicks = match_onset_visual_clicks(
-                    audio_res.onset_peaks,
-                    cam_report.timestamps,
-                    cam_report.frame_motion_energy,
-                )
-        t_audio = time.perf_counter() - t0
+            a_res_loc = analyze_audio_events(wav, speech_cues=speech_cues, run_neural_tagger=True)
+            a_npz_loc = a_res_loc.save_npz(out_p / "l3_audio.npz")
+        return a_res_loc, a_npz_loc, res_a_loc, (time.perf_counter() - t_a0)
 
-    # Stage 3: P3 Visual Semantic Index (SigLIP 2 Base-NaFlex BF16 via ModelHost)
     sem_idx: SigLIP2SemanticIndex | None = None
     sem_npz_path: Path | None = None
     sem_telemetry: dict[str, Any] = {}
     novelty_peaks: list[dict[str, Any]] = []
-    if run_siglip and sem_frames:
-        sem_idx, sem_telemetry = build_siglip2_index(
-            sem_frames,
-            sem_ts,
-            shot_ids=sem_shots,
-            model_id=siglip_model_id,
-            max_num_patches=max_num_patches,
-            batch_size=siglip_batch_size,
-            host=mh,
-            unload_after=True,
-        )
-        sem_frames.clear()
-        sem_npz_path = sem_idx.save_npz(out_p / "l3_semantic.npz")
 
-        nz = sem_idx.novelty["novelty_z"]
-        for idx in np.argsort(-nz)[:25]:
-            zi = float(nz[int(idx)])
-            if zi >= 1.5:
-                novelty_peaks.append(
-                    {
-                        "t": round(float(sem_idx.timestamps[int(idx)]), 3),
-                        "novelty_z": round(zi, 3),
-                        "shot_id": int(sem_idx.shot_ids[int(idx)]),
-                    }
-                )
-        novelty_peaks.sort(key=lambda x: x["t"])
+    need_siglip = bool(run_siglip and sem_frames)
+    audio_pool: ThreadPoolExecutor | None = None
+    audio_fut: Future[tuple[AudioAnalysisResult | None, Path | None, Path | None, float]] | None = None
+    try:
+        if run_audio and need_siglip:
+            audio_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="l3-tier1-audio")
+            audio_fut = audio_pool.submit(_run_audio_stage)
+
+        if need_siglip:
+            sem_idx, sem_telemetry = build_siglip2_index(
+                sem_frames,
+                sem_ts,
+                shot_ids=sem_shots,
+                model_id=siglip_model_id,
+                max_num_patches=max_num_patches,
+                batch_size=siglip_batch_size,
+                host=mh,
+                unload_after=True,
+            )
+            sem_frames.clear()
+            sem_npz_path = sem_idx.save_npz(out_p / "l3_semantic.npz")
+
+            nz = sem_idx.novelty["novelty_z"]
+            for idx in np.argsort(-nz)[:25]:
+                zi = float(nz[int(idx)])
+                if zi >= 1.5:
+                    novelty_peaks.append(
+                        {
+                            "t": round(float(sem_idx.timestamps[int(idx)]), 3),
+                            "novelty_z": round(zi, 3),
+                            "shot_id": int(sem_idx.shot_ids[int(idx)]),
+                        }
+                    )
+            novelty_peaks.sort(key=lambda x: x["t"])
+
+        if audio_fut is not None:
+            audio_res, audio_npz_path, resolved_audio_path, t_audio = audio_fut.result()
+        elif run_audio:
+            audio_res, audio_npz_path, resolved_audio_path, t_audio = _run_audio_stage()
+    finally:
+        if audio_pool is not None:
+            audio_pool.shutdown(wait=True)
+
+    if audio_res is not None and cam_report.frame_motion_energy:
+        onset_visual_clicks = match_onset_visual_clicks(
+            audio_res.onset_peaks,
+            cam_report.timestamps,
+            cam_report.frame_motion_energy,
+        )
 
     total_elapsed = time.perf_counter() - t_total
-    nvml_peak_mb = max(
-        [
-            float(sem_telemetry.get("nvml_proc_peak_mb") or 0.0),
-            float(sem_telemetry.get("nvml_device_delta_mb") or 0.0),
-            float(sem_telemetry.get("torch_peak_reserved_mb") or 0.0),
-        ],
-        default=0.0,
+    t_res_mb = max(
+        float(sem_telemetry.get("torch_peak_reserved_mb") or 0.0),
+        float(sem_telemetry.get("torch_peak_alloc_mb") or 0.0),
+    )
+    p_proc_mb = float(sem_telemetry.get("nvml_proc_peak_mb") or 0.0)
+    nvml_peak_mb = (
+        max(t_res_mb, p_proc_mb)
+        if (t_res_mb > 0.0 or p_proc_mb > 0.0)
+        else float(sem_telemetry.get("nvml_device_delta_mb") or 0.0)
     )
     nvml_device_peak_mb = float(sem_telemetry.get("nvml_device_peak_mb") or 0.0)
 
@@ -227,6 +333,32 @@ def run_tier1_index(
     if onset_visual_clicks:
         audio_summary["onset_visual_clicks"] = onset_visual_clicks[:60]
 
+    eff_duration_sec = _resolve_effective_tier1_duration(
+        vmeta=vmeta,
+        cam_report=cam_report,
+        sem_idx=sem_idx,
+        audio_res=audio_res,
+        audio_summary=audio_summary,
+        start_sec=start_sec,
+        end_sec=end_sec,
+    )
+
+    novelty_curve: dict[str, Any] | None = None
+    if sem_idx is not None and len(sem_idx.timestamps) > 0:
+        novelty_curve = {
+            "timestamps": sem_idx.timestamps,
+            "novelty_norm": sem_idx.novelty["novelty_norm"],
+        }
+
+    action_hotspots = discover_l3_action_hotspots(
+        cam_report=cam_report,
+        audio_summary=audio_summary,
+        novelty_peaks=novelty_peaks,
+        novelty_curve=novelty_curve,
+        speech_cues=speech_cues,
+        duration_sec=eff_duration_sec,
+    )
+
     manifest: dict[str, Any] = {
         "schema_version": "2.0-l3",
         "video_path": str(vpath.resolve()),
@@ -234,6 +366,8 @@ def run_tier1_index(
         "video_meta": vmeta,
         "camera_motion": cam_report.to_dict(),
         "audio_summary": audio_summary,
+        "action_hotspots": action_hotspots,
+        "action_hotspot_count": len(action_hotspots),
         "semantic_summary": {
             "model_id": siglip_model_id,
             "max_num_patches": max_num_patches,

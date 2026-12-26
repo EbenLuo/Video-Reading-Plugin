@@ -155,6 +155,9 @@ def resolve_direct_video_stream_urls(
     Used by `extract_precision_frames` and `extract_video_clip` for PyAV HTTP-Range seeking so zooming
     3 seconds of a 2-hour video transfers ~1-3 MB instead of downloading a multi-GB full 1080p file.
     """
+    if target.platform == "local":
+        return [], {}, "local_file_direct"
+
     browser_norm = cookies_from_browser.strip().lower()
     cookie_sig = _cookie_file_sig(cookie_file)
     min_h = max(0, int(min_height))
@@ -281,6 +284,12 @@ def ensure_video_stream(
 
     Returns (video_path_or_none, error_message_if_failed).
     """
+    if target.platform == "local":
+        local_p = Path(target.canonical_url)
+        if local_p.is_file():
+            return local_p.resolve(), ""
+        return None, f"Local video file not found: {target.canonical_url}"
+
     media_cache_dir.mkdir(parents=True, exist_ok=True)
     cached = _find_cached_video_stream(media_cache_dir, max_height=max_height)
     if cached is not None:
@@ -791,7 +800,11 @@ def scan_visual_timeline(
         mag = cv2.magnitude(cv2.Sobel(sig, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sig, cv2.CV_32F, 0, 1, ksize=3))
         sharp = float(np.mean(np.abs(cv2.Laplacian(sig, cv2.CV_32F))))
         small = cv2.resize(sig, (128, 72), interpolation=cv2.INTER_AREA).astype(np.uint8)
-        q_rgb = cv2.resize(rgb, (480, 270), interpolation=cv2.INTER_AREA).astype(np.int16)
+        q_rgb = (
+            rgb.astype(np.int16)
+            if (rgb.shape[0] == 270 and rgb.shape[1] == 480)
+            else cv2.resize(rgb, (480, 270), interpolation=cv2.INTER_AREA).astype(np.int16)
+        )
 
         t_list.append(round(float(t_sec), 2))
         bright_list.append(round(bright, 1))
@@ -850,10 +863,45 @@ def scan_visual_timeline(
         prev_sig = sig
         prev_mag = mag
 
-    # Primary fast path: single sequential PyAV decode pass (much faster than random seeks)
+    # Primary fast path: single sequential PyAV decode pass with C-SIMD libswscale YUV->480x270 RGB24 downscale
     decoded_ok = False
     try:
         import av
+
+        reformatter: Any = None
+        try:
+            from av.video.reformatter import VideoReformatter
+
+            reformatter = VideoReformatter()
+        except Exception:
+            reformatter = None
+
+        interp_mode: str | None = "AREA"
+
+        def _frame_to_small_rgb(vf: Any) -> np.ndarray:
+            nonlocal interp_mode
+            if int(getattr(vf, "width", 0) or 0) > 480 and int(getattr(vf, "height", 0) or 0) > 270:
+                if interp_mode is not None:
+                    for cand_interp in (interp_mode, "BILINEAR"):
+                        try:
+                            if reformatter is not None:
+                                rf = reformatter.reformat(
+                                    vf, width=480, height=270, format="rgb24", interpolation=cand_interp
+                                )
+                            else:
+                                rf = vf.reformat(width=480, height=270, format="rgb24", interpolation=cand_interp)
+                            interp_mode = cand_interp
+                            return rf.to_ndarray()
+                        except Exception:
+                            continue
+                    interp_mode = None
+                try:
+                    if reformatter is not None:
+                        return reformatter.reformat(vf, width=480, height=270, format="rgb24").to_ndarray()
+                    return vf.reformat(width=480, height=270, format="rgb24").to_ndarray()
+                except Exception:
+                    pass
+            return vf.to_ndarray(format="rgb24")
 
         with av.open(str(video_path)) as container:
             if not container.streams.video:
@@ -867,7 +915,7 @@ def scan_visual_timeline(
                 t_sec = float(frame.time) if frame.time is not None else next_t
                 if not use_nonkey and t_sec + 1e-6 < next_t:
                     continue
-                _process_rgb(t_sec, frame.to_ndarray(format="rgb24"))
+                _process_rgb(t_sec, _frame_to_small_rgb(frame))
                 if not use_nonkey:
                     next_t = (math.floor(t_sec / step) + 1.0) * step
         decoded_ok = len(t_list) > 0
@@ -1966,6 +2014,7 @@ def extract_smart_keyframes(
     use_anchors: bool = True,
     dedup_revisits: bool = True,
     refine_progressive: bool = True,
+    precomputed_scan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Scans the full video stream at 1fps, classifies dynamic events, picks surprise-ranked keyframes + deltas,
     applies path-monotonic progressive final-state deduplication, and builds the persistent Screen World Model.
@@ -1973,17 +2022,17 @@ def extract_smart_keyframes(
     from world_model import build_screen_world_model, detect_uncovered_screens, refine_progressive_keyframes
 
     if total_duration <= 0:
-        cap = cv2.VideoCapture(str(video_path))
-        if cap.isOpened():
-            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-            fcnt = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-            if fps > 0 and fcnt > 0:
-                total_duration = float(fcnt / fps)
-        cap.release()
+        _, probed_dur = _probe_local_video_info(video_path)
+        tl_max = 0.0
+        if precomputed_scan is not None:
+            tl_t = (precomputed_scan.get("timeline") or {}).get("t") or []
+            if tl_t:
+                tl_max = float(tl_t[-1])
+        total_duration = max(float(probed_dur), tl_max)
     if total_duration <= 0:
         total_duration = 300.0
 
-    scan = scan_visual_timeline(video_path, total_duration=total_duration)
+    scan = precomputed_scan if precomputed_scan is not None else scan_visual_timeline(video_path, total_duration=total_duration)
     visual_events = classify_visual_events(scan, audio_anchors=audio_anchors) if use_events else []
 
     picks = select_keyframes_by_surprise(
@@ -2189,15 +2238,20 @@ def extract_visuals_for_video(
     cookies_from_browser: str = "",
     cookie_file: str = "",
     audio_anchors: list[dict[str, Any]] | None = None,
+    precomputed_scan: tuple[Path | None, str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Two-tier visual pipeline: direct 720p HTTPS video stream -> YouTube native storyboard fallback."""
-    video_path, stream_err = ensure_video_stream(
-        target,
-        media_cache_dir=media_cache_dir,
-        max_height=720,
-        cookies_from_browser=cookies_from_browser,
-        cookie_file=cookie_file,
-    )
+    scan_cached: dict[str, Any] | None = None
+    if precomputed_scan is not None:
+        video_path, stream_err, scan_cached = precomputed_scan
+    else:
+        video_path, stream_err = ensure_video_stream(
+            target,
+            media_cache_dir=media_cache_dir,
+            max_height=720,
+            cookies_from_browser=cookies_from_browser,
+            cookie_file=cookie_file,
+        )
     if video_path is not None:
         vis = extract_smart_keyframes(
             target,
@@ -2207,6 +2261,7 @@ def extract_visuals_for_video(
             chapters=chapters,
             max_keyframes=max_keyframes,
             audio_anchors=audio_anchors,
+            precomputed_scan=scan_cached,
         )
         if vis.get("keyframes"):
             vis["visual_error"] = ""
@@ -2380,8 +2435,20 @@ def extract_precision_frames(
     source_tier = ""
     err = ""
 
+    # Tier 0 (Local file): Decode directly from local media path with zero copying or network
+    if target.platform == "local":
+        local_src = Path(target.canonical_url)
+        if local_src.is_file():
+            decoded = _decode_frames_at_timestamps(local_src.resolve(), clamped)
+            if decoded:
+                source_tier = "local_file"
+            else:
+                return [], f"Failed to decode requested timestamps from local file: {local_src}"
+        else:
+            return [], f"Local video file not found: {target.canonical_url}"
+
     # Tier 1: Already cached local 1080p stream
-    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080)
+    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080) if not decoded else None
     if local_1080 is not None:
         decoded = _decode_frames_at_timestamps(local_1080, clamped)
         if decoded:
@@ -2560,6 +2627,14 @@ def _cut_clip_pyav(
             # Seek cleanly to keyframe at or before start_sec (respecting non-zero start_time)
             in_c.seek(start_pts + int(max(0.0, start_sec) / tb), stream=in_v, any_frame=False, backward=True)
 
+            clip_reformatter: Any = None
+            try:
+                from av.video.reformatter import VideoReformatter
+
+                clip_reformatter = VideoReformatter()
+            except Exception:
+                clip_reformatter = None
+
             frames_timed: list[tuple[float, np.ndarray]] = []
             first_ts: float | None = None
             last_kept_ts: float = -1e9
@@ -2576,18 +2651,38 @@ def _cut_clip_pyav(
                     first_ts = f_sec
                 last_kept_ts = f_sec
                 last_ts = f_sec
-                arr = frame.to_ndarray(format="rgb24")
-                if crop_box is not None:
-                    fh, fw = arr.shape[:2]
-                    cx0, cy0 = int(round(crop_box[0] * fw)), int(round(crop_box[1] * fh))
-                    cx1, cy1 = int(round(crop_box[2] * fw)), int(round(crop_box[3] * fh))
-                    if cx1 - cx0 >= 32 and cy1 - cy0 >= 32:
-                        arr = arr[cy0:cy1, cx0:cx1]
-                # Cap width at 1280 for compact, fast VLM ingestion while keeping code/UI razor-sharp
-                if arr.shape[1] > 1280:
-                    nh = int(round(arr.shape[0] * (1280.0 / arr.shape[1])))
-                    nh = max(2, nh - (nh % 2))
-                    arr = cv2.resize(arr, (1280, nh), interpolation=cv2.INTER_AREA)
+                fw_raw = int(getattr(frame, "width", 0) or 0)
+                fh_raw = int(getattr(frame, "height", 0) or 0)
+                if crop_box is None and clip_reformatter is not None and fw_raw > 0 and fh_raw > 0:
+                    if fw_raw > 1280:
+                        out_w = 1280
+                        out_h = int(round(fh_raw * (1280.0 / fw_raw)))
+                        out_h = max(2, out_h - (out_h % 2))
+                    else:
+                        out_w = max(2, fw_raw - (fw_raw % 2))
+                        out_h = max(2, fh_raw - (fh_raw % 2))
+                    try:
+                        arr = clip_reformatter.reformat(
+                            frame, width=out_w, height=out_h, format="rgb24", interpolation="AREA"
+                        ).to_ndarray()
+                    except Exception:
+                        arr = clip_reformatter.reformat(frame, width=out_w, height=out_h, format="rgb24").to_ndarray()
+                else:
+                    if clip_reformatter is not None:
+                        arr = clip_reformatter.reformat(frame, format="rgb24").to_ndarray()
+                    else:
+                        arr = frame.to_ndarray(format="rgb24")
+                    if crop_box is not None:
+                        fh, fw = arr.shape[:2]
+                        cx0, cy0 = int(round(crop_box[0] * fw)), int(round(crop_box[1] * fh))
+                        cx1, cy1 = int(round(crop_box[2] * fw)), int(round(crop_box[3] * fh))
+                        if cx1 - cx0 >= 32 and cy1 - cy0 >= 32:
+                            arr = arr[cy0:cy1, cx0:cx1]
+                    # Cap width at 1280 for compact, fast VLM ingestion while keeping code/UI razor-sharp
+                    if arr.shape[1] > 1280:
+                        nh = int(round(arr.shape[0] * (1280.0 / arr.shape[1])))
+                        nh = max(2, nh - (nh % 2))
+                        arr = cv2.resize(arr, (1280, nh), interpolation=cv2.INTER_AREA)
                 frames_timed.append((f_sec, arr))
                 if len(frames_timed) >= int(math.ceil(max(1.0, target_fps) * 22.0)):
                     break
@@ -2718,8 +2813,20 @@ def extract_video_clip(
     source_tier = ""
     err = ""
 
+    # Tier 0 (Local file): Cut directly from local media file with zero copying or network
+    if target.platform == "local":
+        local_src = Path(target.canonical_url)
+        if local_src.is_file():
+            meta, err = _cut_clip_pyav(local_src.resolve(), out_path, st, en, crop_box=crop_box)
+            if meta:
+                source_tier = "local_file"
+            else:
+                return None, err or f"Failed to export MP4 clip from local file: {local_src}"
+        else:
+            return None, f"Local video file not found: {target.canonical_url}"
+
     # Tier 1: Local cached 1080p
-    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080)
+    local_1080 = _find_cached_video_stream(media_cache_dir, max_height=1080) if meta is None else None
     if local_1080 is not None:
         meta, err = _cut_clip_pyav(local_1080, out_path, st, en, crop_box=crop_box)
         if meta:

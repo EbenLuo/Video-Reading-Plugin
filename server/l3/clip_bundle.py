@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .json_utils import dumps_strict_json
+from .json_utils import dumps_strict_json, sanitize_json
 from .media_io import ClipResult, cut_clip_av, decode_video_rgb_pts, probe_clip_integrity
 
 VALID_HOST_PROFILES = {"auto", "native_video", "image_only"}
@@ -291,6 +291,7 @@ def export_clip_bundle(
         "tracks_summary": tracks_summary or {},
         "transcript_excerpt": transcript_excerpt or [],
     }
+    sidecar = sanitize_json(sidecar)
     sidecar_path = bdir / "sidecar.json"
     sidecar_path.write_text(dumps_strict_json(sidecar, indent=2), encoding="utf-8")
 

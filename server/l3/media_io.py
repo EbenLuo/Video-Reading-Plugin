@@ -15,6 +15,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -393,6 +394,206 @@ def decode_audio_to_16k_mono(
     return wav, float(len(wav)) / 16000.0
 
 
+def _try_parallel_gop_decode_rgb_pts(
+    local_path: Path,
+    *,
+    target_fps: float,
+    max_width: int | None,
+    max_height: int | None,
+    dim_align: int,
+    start_sec: float,
+    end_sec: float | None,
+    max_frames: int | None,
+    max_workers: int = 6,
+    min_span_sec: float = 30.0,
+) -> tuple[list[np.ndarray], list[float], dict[str, Any]] | None:
+    """Bit-exact (`max_px_diff == 0`) keyframe-aligned parallel GOP chunk decoder for local >=30s videos.
+
+    Guarantees:
+    - Closed-GOP IDR verification (`min_pts_from[idx] == pkt_pts`) prevents open-GOP missing-reference artifacts.
+    - Every worker opens and closes its own `av.open(...)` inside a `with` block before thread join,
+      eliminating Windows `WinError 32` file-handle leaks on `shutil.rmtree`.
+    - Returns `None` to fall back cleanly to sequential decode on short clips, missing/duplicate PTS, or <4 IDR GOPs.
+    """
+    if target_fps <= 0 or max_workers <= 1:
+        return None
+    min_dt = 1.0 / float(target_fps)
+
+    demux_pts: list[int] = []
+    demux_is_key: list[bool] = []
+    meta: dict[str, Any] = {}
+    out_w = out_h = 0
+    stream_tb: Fraction | None = None
+
+    try:
+        with av.open(str(local_path)) as container:
+            video_streams = [s for s in container.streams if s.type == "video"]
+            if not video_streams:
+                return [], [], {"error": "no_video_stream"}
+            stream = video_streams[0]
+            if stream.time_base is None:
+                return None
+            stream_tb = Fraction(stream.time_base)
+            src_w, src_h = int(stream.width or 0), int(stream.height or 0)
+            if src_w <= 0 or src_h <= 0:
+                return None
+            out_w, out_h = _scaled_dims(src_w, src_h, max_width, max_height, align=dim_align)
+            avg_fps = float(stream.average_rate) if stream.average_rate else 0.0
+            duration = (
+                float(container.duration / av.time_base)
+                if container.duration
+                else (
+                    float(stream.duration * stream.time_base)
+                    if (stream.duration and stream.time_base)
+                    else 0.0
+                )
+            )
+            eff_end = (
+                min(duration, float(end_sec))
+                if (end_sec is not None and duration > 0.0)
+                else (float(end_sec) if end_sec is not None else duration)
+            )
+            if (eff_end - float(start_sec)) < float(min_span_sec):
+                return None
+
+            meta = {
+                "src_width": src_w,
+                "src_height": src_h,
+                "out_width": out_w,
+                "out_height": out_h,
+                "avg_fps": round(avg_fps, 3),
+                "duration_sec": round(duration, 3),
+                "codec": stream.codec_context.name,
+                "has_audio": any(s.type == "audio" for s in container.streams),
+            }
+
+            for pkt in container.demux(stream):
+                if pkt.size == 0 and pkt.pts is None and pkt.dts is None:
+                    continue
+                if pkt.pts is None:
+                    return None
+                demux_pts.append(int(pkt.pts))
+                demux_is_key.append(bool(pkt.is_keyframe))
+    except Exception:
+        return None
+
+    n_pkts = len(demux_pts)
+    if n_pkts < 16 or stream_tb is None or len(set(demux_pts)) != n_pkts:
+        return None
+
+    # Identify strictly closed-GOP IDR seek boundaries (`min(demux_pts[i:]) == demux_pts[i]`)
+    closed_key_pts: list[int] = []
+    running_min = demux_pts[-1]
+    for idx in range(n_pkts - 1, -1, -1):
+        p_cur = demux_pts[idx]
+        if p_cur < running_min:
+            running_min = p_cur
+        if demux_is_key[idx] and p_cur == running_min:
+            closed_key_pts.append(p_cur)
+    closed_key_pts.reverse()
+    closed_key_pts = sorted(set(closed_key_pts))
+    if len(closed_key_pts) < 4:
+        return None
+
+    all_pts_sorted = sorted(demux_pts)
+    wanted_pts: list[int] = []
+    next_emit_t = float(start_sec)
+    for p_i in all_pts_sorted:
+        ft = float(p_i * stream_tb)
+        if ft < start_sec - 1e-3:
+            continue
+        if end_sec is not None and ft > end_sec + 1e-3:
+            break
+        if wanted_pts and ft + 1e-4 < next_emit_t:
+            continue
+        wanted_pts.append(p_i)
+        next_emit_t = ft + min_dt
+        if max_frames and len(wanted_pts) >= max_frames:
+            break
+
+    if not wanted_pts:
+        return [], [], meta
+    if len(wanted_pts) < 8:
+        return None
+
+    first_wanted = wanted_pts[0]
+    last_wanted = wanted_pts[-1]
+    # Keep only closed-GOP keyframes spanning `[key_at_or_before(first_wanted) .. last_wanted]`
+    start_ki = 0
+    for ki, kp in enumerate(closed_key_pts):
+        if kp <= first_wanted:
+            start_ki = ki
+        else:
+            break
+    relevant_keys = [kp for kp in closed_key_pts[start_ki:] if kp <= last_wanted]
+    if start_ki == 0 and closed_key_pts[0] > first_wanted:
+        relevant_keys = [all_pts_sorted[0]] + relevant_keys
+    if len(relevant_keys) < 2:
+        return None
+
+    k_eff = min(int(max_workers), len(relevant_keys))
+    if k_eff < 2:
+        return None
+    step_k = max(1, (len(relevant_keys) + k_eff - 1) // k_eff)
+    chunk_bounds: list[tuple[bool, int, int | None]] = []
+    for ci in range(0, len(relevant_keys), step_k):
+        p_lo = relevant_keys[ci]
+        p_hi = relevant_keys[ci + step_k] if (ci + step_k) < len(relevant_keys) else None
+        can_seek = p_lo > all_pts_sorted[0]
+        chunk_bounds.append((can_seek, p_lo, p_hi))
+
+    wanted_set = set(wanted_pts)
+    per_worker_threads = max(2, min(4, (os.cpu_count() or 8) // k_eff))
+
+    def _decode_gop_chunk(spec: tuple[bool, int, int | None]) -> dict[int, tuple[np.ndarray, float]]:
+        can_seek, p_lo, p_hi = spec
+        chunk_wanted = {
+            p for p in wanted_set if p >= p_lo and (p_hi is None or p < p_hi)
+        }
+        if not chunk_wanted:
+            return {}
+        max_wanted_p = max(chunk_wanted)
+        out_map: dict[int, tuple[np.ndarray, float]] = {}
+        reformatter = av.video.reformatter.VideoReformatter()
+        with av.open(str(local_path)) as c:
+            vs = [s for s in c.streams if s.type == "video"][0]
+            vs.codec_context.thread_type = "AUTO"
+            vs.codec_context.thread_count = per_worker_threads
+            if can_seek and p_lo > 0:
+                c.seek(p_lo, stream=vs, backward=True, any_frame=False)
+            for frame in c.decode(vs):
+                if frame.pts is None or frame.time is None:
+                    continue
+                fp = int(frame.pts)
+                if fp < p_lo:
+                    continue
+                if fp in chunk_wanted:
+                    rgb = reformatter.reformat(frame, width=out_w, height=out_h, format="rgb24").to_ndarray()
+                    if not rgb.flags["C_CONTIGUOUS"]:
+                        rgb = np.ascontiguousarray(rgb)
+                    out_map[fp] = (rgb, float(frame.time))
+                    if len(out_map) >= len(chunk_wanted):
+                        break
+                elif fp > max_wanted_p:
+                    break
+        return out_map
+
+    merged_map: dict[int, tuple[np.ndarray, float]] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=len(chunk_bounds), thread_name_prefix="pyav-gop") as pool:
+            for part in pool.map(_decode_gop_chunk, chunk_bounds):
+                merged_map.update(part)
+    except Exception:
+        return None
+
+    if len(merged_map) != len(wanted_pts):
+        return None
+
+    frames_out = [merged_map[p][0] for p in wanted_pts]
+    ts_out = [merged_map[p][1] for p in wanted_pts]
+    return frames_out, ts_out, meta
+
+
 def decode_video_rgb_pts(
     video_source: str | Path | io.IOBase,
     *,
@@ -412,6 +613,26 @@ def decode_video_rgb_pts(
     if end_sec is not None and end_sec <= start_sec:
         return [], [], {"warning": "empty_window", "start_sec": start_sec, "end_sec": end_sec}
 
+    if isinstance(video_source, (str, Path)) and target_fps > 0:
+        local_p = Path(video_source)
+        try:
+            is_local_file = local_p.is_file()
+        except OSError:
+            is_local_file = False
+        if is_local_file:
+            par_res = _try_parallel_gop_decode_rgb_pts(
+                local_p,
+                target_fps=target_fps,
+                max_width=max_width,
+                max_height=max_height,
+                dim_align=dim_align,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                max_frames=max_frames,
+            )
+            if par_res is not None:
+                return par_res
+
     frames: list[np.ndarray] = []
     timestamps: list[float] = []
     meta: dict[str, Any] = {}
@@ -419,6 +640,7 @@ def decode_video_rgb_pts(
     src = _rewind_if_stream(video_source)
     min_dt = (1.0 / float(target_fps)) if target_fps > 0 else 0.0
     next_emit_t = float(start_sec)
+    reformatter = av.video.reformatter.VideoReformatter()
 
     with av.open(src) as container:
         video_streams = [s for s in container.streams if s.type == "video"]
@@ -459,8 +681,10 @@ def decode_video_rgb_pts(
                 break
             if min_dt > 0 and frames and ft + 1e-4 < next_emit_t:
                 continue
-            rgb = frame.reformat(width=out_w, height=out_h, format="rgb24").to_ndarray()
-            frames.append(np.ascontiguousarray(rgb))
+            rgb = reformatter.reformat(frame, width=out_w, height=out_h, format="rgb24").to_ndarray()
+            if not rgb.flags["C_CONTIGUOUS"]:
+                rgb = np.ascontiguousarray(rgb)
+            frames.append(rgb)
             timestamps.append(ft)
             if min_dt > 0:
                 next_emit_t = ft + min_dt

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -12,8 +13,26 @@ from typing import Any
 from utils import parse_timestamp_str, slugify
 
 _TS_LINK_RE = re.compile(
-    r"\[`?(\d{1,2}:\d{2}(?::\d{2})?)(?:`?\s+[^\]\n]*)?`?\]\((https?://[^)\s]+?[?&]t=(\d+)s?(?:[&#][^)\s]*)?)\)"
+    r"\[`?(\d{1,2}:\d{2}(?::\d{2})?)(?:`?\s+[^\]\n]*)?`?\]\(((?:https?|file)://[^)\s]+?[?&#]t=(\d+)s?(?:[&#][^)\s]*)?)\)"
 )
+_RAW_WIN_DRIVE_LINK_RE = re.compile(r"\]\(([A-Za-z]:[/\\][^)\s\n]+)\)")
+_WIN_DRIVE_OR_UNC_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
+
+
+def _normalize_note_video_url(raw_url: str) -> str:
+    """Normalizes local Windows/UNC/file paths into canonical `file:///...` URIs."""
+    s = (raw_url or "").strip()
+    if not s or s.lower().startswith(("http://", "https://", "file://")):
+        return s
+    is_win_path = bool(_WIN_DRIVE_OR_UNC_RE.match(s))
+    try:
+        p = Path(s).expanduser()
+        if is_win_path or p.is_file():
+            resolved_p = p.resolve() if p.exists() else Path(os.path.abspath(str(p)))
+            return resolved_p.as_uri()
+    except (OSError, ValueError):
+        pass
+    return s
 
 
 def lint_study_note(markdown_content: str) -> list[str]:
@@ -30,6 +49,13 @@ def lint_study_note(markdown_content: str) -> list[str]:
             warnings.append(
                 f"时间戳秒数不一致：`[{label}]` 应对应 `t={expected_sec}`，当前写成了 `t={actual_sec}`（偏差 {actual_sec - expected_sec:+d} 秒）。"
             )
+
+    # 1b. Flag raw Windows drive-letter links (`](D:\video.mp4#t=12)`) that break clickable URI parsing
+    raw_win_links = _RAW_WIN_DRIVE_LINK_RE.findall(text)
+    if raw_win_links:
+        warnings.append(
+            f"检测到裸 Windows 本地磁盘路径链接（如 `{raw_win_links[0][:60]}`），请统一改用标准 `file:///...#t=SEC` URI 格式（如 `[05:24](file:///D:/path/video.mp4#t=324)`）。"
+        )
 
     # 2. Mermaid knowledge structure diagram
     if "```mermaid" not in text.lower():
@@ -53,7 +79,7 @@ def lint_study_note(markdown_content: str) -> list[str]:
         if ans_count < max(1, q_count):
             warnings.append(f"费曼自测题共 {q_count} 道，但仅检测到 {ans_count} 处「参考要点」，请确保每题均附参考要点。")
         if ts_count == 0:
-            warnings.append("费曼自测题未附原视频可点击回看时间戳链接（如 `[05:24](...&t=324)`）。")
+            warnings.append("费曼自测题未附原视频可点击回看时间戳链接（如 `[05:24](...&t=324)` 或 `[05:24](file:///...#t=324)`）。")
 
     # 4. Actionable Takeaways section
     if not re.search(r"(?:实践行动项|行动清单|Action Items)", text, flags=re.I):
@@ -95,7 +121,7 @@ def lint_study_note_advisories(markdown_content: str, *, verified_code_count: in
 
 _TECH_CLAIM_TOK_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]{3,}|[0-9]+(?:\.[0-9]+)?)\b")
 _CLAIM_STOP_EN = {
-    "http", "https", "www", "youtube", "bilibili", "watch", "video", "true", "false",
+    "http", "https", "file", "www", "youtube", "bilibili", "watch", "video", "true", "false",
     "none", "this", "that", "with", "from", "into", "when", "then", "than", "also",
     "note", "code", "step", "line", "frame", "time", "error", "pass", "fail", "test",
 }
@@ -131,7 +157,7 @@ def lint_study_note_evidence(
             continue
         # Strip URLs from the line before extracting technical claim tokens
         claim_text = _TS_LINK_RE.sub(" ", line)
-        claim_text = re.sub(r"https?://\S+", " ", claim_text)
+        claim_text = re.sub(r"(?:https?|file)://\S+", " ", claim_text)
         raw_toks = _TECH_CLAIM_TOK_RE.findall(claim_text)
         tech_toks = []
         for tk in raw_toks:
@@ -234,7 +260,8 @@ class KnowledgeVault:
         now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         ts_compact = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         date_prefix = dt.datetime.now().strftime("%Y%m%d")
-        key_seed = video_key or video_url or title
+        norm_video_url = _normalize_note_video_url(video_url)
+        key_seed = video_key or norm_video_url or title
         note_id = f"note_{hashlib.md5(key_seed.encode('utf-8')).hexdigest()[:10]}"
         tags = [t.strip() for t in (topic_tags or []) if t.strip()]
 
@@ -255,12 +282,12 @@ class KnowledgeVault:
 
         frontmatter_lines = [
             "---",
-            f'note_id: "{note_id}"',
-            f'title: "{title.replace(chr(34), chr(39))}"',
-            f'video_url: "{video_url}"',
-            f'video_key: "{video_key}"',
+            f"note_id: {json.dumps(note_id, ensure_ascii=False)}",
+            f"title: {json.dumps(title, ensure_ascii=False)}",
+            f"video_url: {json.dumps(norm_video_url, ensure_ascii=False)}",
+            f"video_key: {json.dumps(video_key, ensure_ascii=False)}",
             f"tags: {json.dumps(tags, ensure_ascii=False)}",
-            f'updated_at: "{now}"',
+            f"updated_at: {json.dumps(now, ensure_ascii=False)}",
             "---",
             "",
         ]
@@ -270,7 +297,7 @@ class KnowledgeVault:
         record = {
             "note_id": note_id,
             "title": title,
-            "video_url": video_url,
+            "video_url": norm_video_url,
             "video_key": video_key,
             "tags": tags,
             "summary": summary or markdown_content[:240].replace("\n", " "),
