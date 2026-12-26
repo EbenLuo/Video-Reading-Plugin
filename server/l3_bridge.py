@@ -298,79 +298,97 @@ class L3WorkerClient:
                 "error": f"L3 worker busy (lock wait exceeded {lock_wait:.0f}s) for `{method}`",
             }
         try:
-            ok, err = self._ensure_started()
-            proc = self._proc
-            if not ok or proc is None or proc.stdin is None or proc.stdout is None:
-                return {"ok": False, "available": False, "error": err}
-
-            req_id = uuid.uuid4().hex[:10]
-            payload = {"id": req_id, "method": method, "params": params or {}}
+            payload_params = params or {}
             try:
-                raw_req = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+                json.dumps(payload_params, ensure_ascii=False, allow_nan=False)
             except (TypeError, ValueError) as exc:
                 return {"ok": False, "available": True, "error": f"Invalid RPC payload for `{method}`: {exc}"}
-            try:
-                proc.stdin.write(raw_req)
-                proc.stdin.flush()
-            except Exception as exc:
-                self._kill_proc()
-                return {"ok": False, "available": False, "error": f"Worker write failed: {exc}"}
 
-            # Capture local stdout handle so a timed-out reader thread can NEVER read from a respawned worker
-            stdout_pipe = proc.stdout
-            res_holder: dict[str, Any] = {}
+            for attempt in range(2):
+                was_warm = self._proc is not None and self._proc.poll() is None
+                ok, err = self._ensure_started()
+                proc = self._proc
+                if not ok or proc is None or proc.stdin is None or proc.stdout is None:
+                    return {"ok": False, "available": False, "error": err}
 
-            def _read_resp() -> None:
+                req_id = uuid.uuid4().hex[:10]
+                payload = {"id": req_id, "method": method, "params": payload_params}
+                raw_req = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
                 try:
-                    while True:
-                        raw_line = stdout_pipe.readline()
-                        if not raw_line:
-                            res_holder["eof"] = True
-                            return
-                        line = raw_line.lstrip(b"\xef\xbb\xbf").decode("utf-8", errors="replace").strip()
-                        if not line:
-                            continue
-                        try:
-                            obj = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(obj, dict) and (obj.get("id") == req_id or obj.get("id") is None):
-                            res_holder["obj"] = obj
-                            return
+                    proc.stdin.write(raw_req)
+                    proc.stdin.flush()
                 except Exception as exc:
-                    res_holder["exc"] = str(exc)
+                    self._kill_proc()
+                    if attempt == 0 and was_warm:
+                        logger.debug("Warm L3 worker pipe closed on write (%s); restarting once", exc)
+                        continue
+                    return {"ok": False, "available": False, "error": f"Worker write failed: {exc}"}
 
-            remaining = max(0.5, float(timeout_sec) - (time.monotonic() - t_start))
-            reader = threading.Thread(target=_read_resp, daemon=True)
-            reader.start()
-            reader.join(timeout=remaining)
+                # Capture local stdout handle so a timed-out reader thread can NEVER read from a respawned worker
+                stdout_pipe = proc.stdout
+                res_holder: dict[str, Any] = {}
 
-            if reader.is_alive():
+                def _read_resp(
+                    pipe: Any = stdout_pipe,
+                    holder: dict[str, Any] = res_holder,
+                    expected_id: str = req_id,
+                ) -> None:
+                    try:
+                        while True:
+                            raw_line = pipe.readline()
+                            if not raw_line:
+                                holder["eof"] = True
+                                return
+                            line = raw_line.lstrip(b"\xef\xbb\xbf").decode("utf-8", errors="replace").strip()
+                            if not line:
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(obj, dict) and (obj.get("id") == expected_id or obj.get("id") is None):
+                                holder["obj"] = obj
+                                return
+                    except Exception as exc:
+                        holder["exc"] = str(exc)
+
+                remaining = max(0.5, float(timeout_sec) - (time.monotonic() - t_start))
+                reader = threading.Thread(target=_read_resp, daemon=True)
+                reader.start()
+                reader.join(timeout=remaining)
+
+                if reader.is_alive():
+                    self._kill_proc()
+                    tail = " | ".join(list(self._stderr_tail)[-4:])
+                    return {
+                        "ok": False,
+                        "available": True,
+                        "timed_out": True,
+                        "error": f"L3 worker timed out after {timeout_sec:.0f}s in `{method}` ({tail})",
+                    }
+
+                if "obj" in res_holder:
+                    resp = dict(res_holder["obj"])
+                    resp.setdefault("available", True)
+                    # Refresh cached health TTL on any successful warm RPC so active sessions avoid spurious health pings
+                    if resp.get("ok") and self._cached_health is not None and self._cached_health.get("ok"):
+                        self._cached_health_at = time.monotonic()
+                    return resp
+
+                if attempt == 0 and was_warm and res_holder.get("eof") and "exc" not in res_holder:
+                    logger.debug("Warm L3 worker returned immediate EOF on `%s`; restarting once", method)
+                    self._kill_proc()
+                    continue
+
+                rc = proc.poll()
+                tail = " | ".join(list(self._stderr_tail)[-5:])
                 self._kill_proc()
-                tail = " | ".join(list(self._stderr_tail)[-4:])
                 return {
                     "ok": False,
-                    "available": True,
-                    "timed_out": True,
-                    "error": f"L3 worker timed out after {timeout_sec:.0f}s in `{method}` ({tail})",
+                    "available": False,
+                    "error": f"L3 worker exited unexpectedly (rc={rc}): {res_holder.get('exc') or tail or 'EOF'}",
                 }
-
-            if "obj" in res_holder:
-                resp = dict(res_holder["obj"])
-                resp.setdefault("available", True)
-                # Refresh cached health TTL on any successful warm RPC so active sessions avoid spurious health pings
-                if resp.get("ok") and self._cached_health is not None and self._cached_health.get("ok"):
-                    self._cached_health_at = time.monotonic()
-                return resp
-
-            rc = proc.poll()
-            tail = " | ".join(list(self._stderr_tail)[-5:])
-            self._kill_proc()
-            return {
-                "ok": False,
-                "available": False,
-                "error": f"L3 worker exited unexpectedly (rc={rc}): {res_holder.get('exc') or tail or 'EOF'}",
-            }
+            return {"ok": False, "available": False, "error": f"L3 worker retry exhausted for `{method}`"}
         finally:
             self._lock.release()
 

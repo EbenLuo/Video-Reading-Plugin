@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -798,9 +799,18 @@ def _parse_explicit_track_entities(raw: str) -> list[str]:
 
 
 def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -> str:
+    def _safe_f(v: Any, default: float = 0.0) -> float:
+        if v is None or isinstance(v, bool):
+            return default
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return fv if math.isfinite(fv) else default
+
     win = t2.get("window") or {}
-    st = float(win.get("start_sec", 0.0))
-    en = float(win.get("end_sec", st))
+    st = _safe_f(win.get("start_sec"), 0.0)
+    en = _safe_f(win.get("end_sec"), st)
     cam = t2.get("camera_motion") or {}
     flow = t2.get("dense_flow") or {}
     ents = t2.get("entities_tracking") or {}
@@ -834,7 +844,7 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
         if bundle.get("sidecar_path"):
             lines.append(f"- **结构化 Sidecar JSON**: `{bundle['sidecar_path']}`")
     if flow and flow.get("pair_count"):
-        pk_t = float(flow.get("peak_residual_t", st))
+        pk_t = _safe_f(flow.get("peak_residual_t"), st)
         lines.append(
             f"- **相机解耦密集光流（`{flow.get('backend')}`）**: 相机位移均值 `{flow.get('mean_camera_flow_px')}px` → "
             f"前景残差均值 `{flow.get('mean_residual_flow_px')}px`（峰值 `{flow.get('peak_residual_flow_px')}px` @ [{format_timestamp(pk_t)}]({build_timestamp_url(target, pk_t)})）"
@@ -848,20 +858,23 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
             if d_mode == "prompt_free_auto"
             else ("混合自动+词表追踪" if d_mode == "hybrid_auto" else "开放词表指定追踪")
         )
-        all_ents = ents.get("entities") or []
+        all_ents = [e for e in (ents.get("entities") or []) if isinstance(e, dict)]
         if not all_ents:
             lines.append(f"- **{d_mode_zh}（`{ents.get('backend', 'none')}`）**: 本窗口未发现可稳定追踪的目标实体（0 个）。")
         else:
-            reid_cnt = int(ents.get("cross_cut_reid_count") or 0)
-            hand_cnt = int(ents.get("hand_interacted_count") or 0)
-            shot_cnt = int(ents.get("shot_count") or 1)
+            reid_cnt = int(_safe_f(ents.get("cross_cut_reid_count"), 0.0))
+            hand_cnt = int(_safe_f(ents.get("hand_interacted_count"), 0.0))
+            shot_cnt = int(_safe_f(ents.get("shot_count"), 1.0)) or 1
             det_be = str(ents.get("detector_backend") or "")
             hoi_be = str(ents.get("hoi_backend") or "")
+            depth_be = str(ents.get("depth_backend") or "")
             extra_bits = [f"共 {ents.get('entity_count', len(all_ents))} 个实体", f"跨遮挡重现 `{ents.get('total_occlusion_reentries', 0)}` 次"]
             if det_be and det_be != "none":
                 extra_bits.append(f"检测 `{det_be}`")
             if hoi_be and hoi_be != "none":
                 extra_bits.append(f"HOI `{hoi_be}`")
+            if depth_be and depth_be not in ("none", "skipped_cpu"):
+                extra_bits.append(f"2.5D深度 `{depth_be}`")
             if shot_cnt >= 2 or reid_cnt > 0:
                 extra_bits.append(f"跨切镜 Re-ID 保号 `{reid_cnt}` 次（`{shot_cnt}` 镜头，`{ents.get('reid_backend', 'n/a')}`）")
             if hand_cnt > 0:
@@ -874,7 +887,7 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
                     1 if e.get("hand_touched") else 0,
                     len(e.get("cross_cut_reid_events") or []),
                     len(e.get("occlusion_events") or []),
-                    float(e.get("visible_ratio") or 0.0),
+                    _safe_f(e.get("visible_ratio"), 0.0),
                 ),
                 reverse=True,
             )
@@ -888,21 +901,50 @@ def _format_l3_tier2_markdown(t2: dict[str, Any], target: ResolvedVideoTarget) -
                 shot_tag = f" | 出现镜头 `{'→'.join(f'S{s}' for s in shots_p)}`" if len(shots_p) >= 2 else ""
                 occ_note = ""
                 if occ:
-                    o0 = occ[0]
+                    o0 = occ[0] if isinstance(occ[0], dict) else {}
+                    dis_t = _safe_f(o0.get("disappeared_t"), st)
+                    reap_t = _safe_f(o0.get("reappeared_t"), dis_t)
                     occ_note = (
-                        f" | **跨遮挡重现 {len(occ)} 次**（[{format_timestamp(float(o0['disappeared_t']))}]({build_timestamp_url(target, float(o0['disappeared_t']))})"
-                        f"→[{format_timestamp(float(o0['reappeared_t']))}]({build_timestamp_url(target, float(o0['reappeared_t']))})）"
+                        f" | **跨遮挡重现 {len(occ)} 次**（[{format_timestamp(dis_t)}]({build_timestamp_url(target, dis_t)})"
+                        f"→[{format_timestamp(reap_t)}]({build_timestamp_url(target, reap_t)})）"
                     )
                 reid_note = ""
                 if reid_evs:
-                    ev_bits = [
-                        f"`S{ev['from_shot']}→S{ev['to_shot']}` @ [{format_timestamp(float(ev['cut_t']))}]({build_timestamp_url(target, float(ev['cut_t']))}) `sim={ev['similarity']}`"
-                        for ev in reid_evs[:3]
-                    ]
-                    reid_note = f" | **跨切镜保号 {len(reid_evs)} 次**（{'；'.join(ev_bits)}）"
+                    ev_bits = []
+                    for ev in reid_evs[:3]:
+                        if not isinstance(ev, dict):
+                            continue
+                        cut_t = _safe_f(ev.get("cut_t"), st)
+                        ev_bits.append(
+                            f"`S{ev.get('from_shot', '?')}→S{ev.get('to_shot', '?')}` @ "
+                            f"[{format_timestamp(cut_t)}]({build_timestamp_url(target, cut_t)}) `sim={ev.get('similarity')}`"
+                        )
+                    if ev_bits:
+                        reid_note = f" | **跨切镜保号 {len(reid_evs)} 次**（{'；'.join(ev_bits)}）"
+                dir3d = str(e.get("direction_3d") or "").strip()
+                raw_z = e.get("z_disp_norm")
+                z_dz: float | None = None
+                if raw_z is not None and not isinstance(raw_z, bool):
+                    try:
+                        z_val = float(raw_z)
+                        if math.isfinite(z_val):
+                            z_dz = z_val
+                    except (TypeError, ValueError, OverflowError):
+                        z_dz = None
+                z_suffix = f" (`ΔZ={z_dz:+.2f}`)" if z_dz is not None else ""
+                if dir3d == "approaching":
+                    depth_tag = f" | 3D纵深 **逼近镜头**{z_suffix}"
+                elif dir3d == "receding":
+                    depth_tag = f" | 3D纵深 **远离镜头**{z_suffix}"
+                elif dir3d == "camera_zoom_only":
+                    depth_tag = " | 3D纵深 `仅镜头变焦（非真实逼近/远离）`"
+                else:
+                    depth_tag = ""
+                vis_pct = int(round(_safe_f(e.get("visible_ratio"), 0.0) * 100))
+                area_pct = round(_safe_f(e.get("mean_area_pct"), 0.0), 2)
                 lines.append(
-                    f"  - **#{e['obj_id']} `{e['label']}`**: 可见率 `{int(round(float(e['visible_ratio']) * 100))}%` | "
-                    f"方向 `{e['direction']}` | 平均面积 `{e['mean_area_pct']}%`{src_tag}{hand_tag}{shot_tag}{occ_note}{reid_note}"
+                    f"  - **#{e.get('obj_id', '?')} `{e.get('label', 'object')}`**: 可见率 `{vis_pct}%` | "
+                    f"方向 `{e.get('direction', 'stationary')}`{depth_tag} | 平均面积 `{area_pct}%`{src_tag}{hand_tag}{shot_tag}{occ_note}{reid_note}"
                 )
             if len(all_ents) > 6:
                 lines.append(f"  - *（其余 {len(all_ents) - 6} 个较低显著度实体已省略，完整列表见 `sidecar.json` / `l3_tier2.json`）*")

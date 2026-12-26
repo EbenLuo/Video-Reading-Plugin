@@ -1460,7 +1460,7 @@ def test_v25_speed_optimizations_lru_cache_microcut_camera_and_tier1_concurrency
     reset_model_host(unload=True)
     try:
         singleton_mh = get_model_host()
-        assert singleton_mh.keep_cpu_cache is True and singleton_mh.max_cpu_cache_models == 6
+        assert singleton_mh.keep_cpu_cache is True and singleton_mh.max_cpu_cache_models == 8
     finally:
         reset_model_host(unload=True)
 

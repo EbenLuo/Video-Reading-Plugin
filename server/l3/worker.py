@@ -110,6 +110,30 @@ def _cmd_health(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
     except Exception:
         pass
 
+    try:
+        from l3.config import DEFAULT_DEPTH_MODEL_ID, is_depth_model_cached, resolve_hf_hub_dir  # noqa: F401
+    except ImportError:
+        from l3.depth_estimator import DEFAULT_DEPTH_MODEL_ID, is_depth_model_cached  # noqa: F401
+
+        def resolve_hf_hub_dir(
+            hf_home: str | Path | None = None,
+            *,
+            create_dirs: bool = False,
+        ) -> Path:
+            p_cfg = apply_l3_cache_env(create_dirs=create_dirs)
+            if hf_home is not None:
+                hub = Path(hf_home).expanduser() / "hub"
+            else:
+                env_hub = os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip()
+                if env_hub:
+                    hub = Path(env_hub).expanduser()
+                else:
+                    env_home = os.environ.get("HF_HOME", "").strip()
+                    hub = (Path(env_home).expanduser() if env_home else p_cfg.hf_cache) / "hub"
+            if create_dirs:
+                hub.mkdir(parents=True, exist_ok=True)
+            return hub
+
     from l3.weights_fetch import V24_WEIGHT_MIN_BYTES
 
     def _weight_ok(fname: str, min_b: int) -> bool:
@@ -120,8 +144,7 @@ def _cmd_health(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
             return False
 
     snap = host.snapshot_memory()
-    hf_home_eff = Path(os.environ.get("HF_HOME") or str(paths.hf_cache))
-    hf_hub = hf_home_eff / "hub"
+    hf_hub = resolve_hf_hub_dir(create_dirs=False)
     torch_home_eff = Path(os.environ.get("TORCH_HOME") or str(paths.torch_cache))
     torch_ckpts = torch_home_eff / "hub" / "checkpoints"
     cached_models = {
@@ -129,6 +152,7 @@ def _cmd_health(params: dict[str, Any], host: ModelHost) -> dict[str, Any]:
         "ced_mini_onnx": any(hf_hub.glob("models--mispeech--ced-mini*")) if hf_hub.exists() else False,
         "sam2_1_tiny": any(hf_hub.glob("models--facebook--sam2.1-hiera-tiny*")) if hf_hub.exists() else False,
         "cotracker3_online": any(hf_hub.glob("models--facebook--cotracker3*")) if hf_hub.exists() else False,
+        "depth_anything_v2_small": is_depth_model_cached(hf_home=None),
         "yoloe_11s_seg": _weight_ok("yoloe-11s-seg.pt", 1_000_000),
         "yoloe_26s_seg_pf": _weight_ok("yoloe-26s-seg-pf.pt", V24_WEIGHT_MIN_BYTES["yoloe-26s-seg-pf.pt"]),
         "yolo26n_pose": _weight_ok("yolo26n-pose.pt", V24_WEIGHT_MIN_BYTES["yolo26n-pose.pt"]),
@@ -555,10 +579,21 @@ def main() -> int:
         else:
             params = json.loads(raw_p or "{}")
         host = get_model_host()
-        resp, _ = dispatch_request({"id": "oneshot", "method": args.oneshot, "params": params}, host)
-        _write_proto(resp)
-        host.unload(drop_cpu_cache=True)
-        return 0 if resp.get("ok") else 1
+        try:
+            resp, _ = dispatch_request({"id": "oneshot", "method": args.oneshot, "params": params}, host)
+            _write_proto(resp)
+            return 0 if resp.get("ok") else 1
+        finally:
+            try:
+                from l3.hoi_detector import close_mediapipe_landmarkers
+
+                close_mediapipe_landmarkers()
+            except Exception:
+                pass
+            try:
+                host.unload(drop_cpu_cache=True)
+            except Exception:
+                pass
 
     ap.print_help(sys.stderr)
     return 2

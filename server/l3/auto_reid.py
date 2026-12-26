@@ -28,6 +28,12 @@ import cv2
 import numpy as np
 
 from .camera_motion import _normalize_rgb_u8
+from .depth_estimator import (
+    compute_entity_3d_kinematics,
+    discover_depth_popout_seeds,
+    estimate_anchor_depths,
+    evaluate_hoi_depth_consistency,
+)
 from .entity_tracker import (
     _box_iou,
     _direction_label,
@@ -85,6 +91,7 @@ GENERIC_ENTITY_LABELS = {
     "moving_object",
     "hand_manipulated_object",
     "sam2_auto_object",
+    "depth_foreground_object",
     "unknown_object",
     "object",
 }
@@ -194,10 +201,14 @@ def _merge_peak_vram(reports: list[dict[str, Any]]) -> dict[str, Any]:
     peak_dev = max(float(r.get("nvml_device_peak_mb") or 0.0) for r in valid)
     bef_proc = min(float(r.get("nvml_proc_before_mb") or 0.0) for r in valid)
     bef_dev = min(float(r.get("nvml_device_before_mb") or 0.0) for r in valid)
-    peak_delta = max(
-        max(float(r.get("nvml_device_delta_mb") or 0.0) for r in valid),
-        max(0.0, peak_dev - bef_dev),
-    )
+    non_empty_models = {
+        m for m in (str(r.get("model_name") or "").strip() for r in valid) if m
+    }
+    max_stage_delta = max(float(r.get("nvml_device_delta_mb") or 0.0) for r in valid)
+    if len(non_empty_models) <= 1:
+        peak_delta = max(max_stage_delta, max(0.0, peak_dev - bef_dev))
+    else:
+        peak_delta = max_stage_delta
     tot_elapsed = sum(float(r.get("elapsed_sec") or 0.0) for r in valid)
     tot_frames = sum(int(r.get("frames") or 0) for r in valid)
     tot_ents = sum(int(r.get("entities") or 0) for r in valid)
@@ -345,6 +356,13 @@ def discover_motion_salient_seeds(
         border_mult = 0.35 if rep_borders >= 2 else (0.72 if rep_borders == 1 else 1.0)
         salience = clamped_mag * math.sqrt(max(0.25, rep["area_pct"])) * (1.0 + 1.2 * persist_ratio) * border_mult
         conf = min(0.95, 0.42 + 0.045 * clamped_mag + 0.15 * min(1.0, persist_ratio))
+        by_fi_box: dict[int, tuple[float, list[float]]] = {}
+        for e_cl in cl:
+            e_fi_i = int(e_cl["fi"])
+            e_rm = float(e_cl["rmag"])
+            prev_b = by_fi_box.get(e_fi_i)
+            if prev_b is None or e_rm > prev_b[0]:
+                by_fi_box[e_fi_i] = (e_rm, _expand_box_norm(e_cl["bbox_norm"], frac=0.06, min_pad=0.01))
         seeds.append(
             {
                 "seed_frame_idx": int(rep["fi"]),
@@ -360,6 +378,7 @@ def discover_motion_salient_seeds(
                 "border_sides": rep_borders,
                 "hand_touched": False,
                 "_salience": float(salience),
+                "_boxes_by_fi": {k_fi: v_tup[1] for k_fi, v_tup in by_fi_box.items()},
             }
         )
 
@@ -506,6 +525,7 @@ def annotate_hand_object_interactions(
     hand_dets: list[dict[str, Any]],
     *,
     poses_by_frame: dict[int, list[dict[str, Any]]] | None = None,
+    depth_maps_by_frame: dict[int, np.ndarray] | None = None,
     use_gpu: bool = False,
     host: ModelHost | None = None,
     vram_out: list[dict[str, Any]] | None = None,
@@ -608,6 +628,7 @@ def annotate_hand_object_interactions(
         h_fi = hdet["seed_frame_idx"]
         h_bn = hdet["bbox_norm"]
         h_src = str(hdet.get("source") or "detector")
+        d_fi = (depth_maps_by_frame or {}).get(h_fi)
         is_pose_only = h_src == "pose_wrist"
         if is_pose_only:
             # Coarse pose wrist extrapolation (when MediaPipe saw no fingers): NaN-safe confidence check!
@@ -632,9 +653,9 @@ def annotate_hand_object_interactions(
         h_contact_mask = _build_hand_contact_mask(hdet, h, w, dilate_px=contact_dil)
         h_contact_area = max(1, int(h_contact_mask.sum()))
 
-        # Collect all valid hits for THIS single hand so 2D occlusion competition can prevent a hand
-        # gripping a dynamic foreground object from also tagging a static wall/cabinet behind it!
-        hand_hits: list[tuple[int, dict[str, Any], int, int, bool]] = []
+        # Collect all valid hits for THIS single hand so 2D/3D occlusion competition can prevent a hand
+        # gripping a dynamic or co-planar foreground object from also tagging a static wall/cabinet behind it!
+        hand_hits: list[tuple[int, dict[str, Any], int, int, bool, bool]] = []
         for cand_i, cand in enumerate(candidates):
             c_bn = _sanitize_box_norm(cand.get("bbox_norm"))
             if c_bn is None:
@@ -679,7 +700,9 @@ def annotate_hand_object_interactions(
                 # Bounded hand-self rejection: requires 0.30*h_core <= c_area <= 1.8*h_core so tiny gripped
                 # objects (key/coin/chess piece) inside a hand hull are NOT mistakenly relabeled as "hand"!
                 if (core_ov / float(c_area_px) >= 0.70 and (0.30 * h_core_area <= c_area_px <= 1.8 * h_core_area)) or (
-                    c_lbl == "moving_object" and overlap_px / float(c_area_px) >= 0.78 and c_area_px <= 1.8 * h_contact_area
+                    c_lbl in ("moving_object", "depth_foreground_object")
+                    and overlap_px / float(c_area_px) >= 0.78
+                    and c_area_px <= 1.8 * h_contact_area
                 ):
                     cand["label"] = "hand"
                     continue
@@ -693,6 +716,19 @@ def annotate_hand_object_interactions(
                         continue
                     if c_lbl not in GENERIC_ENTITY_LABELS and c_conf < 0.32:
                         continue
+                    is_coplanar = False
+                    if h_src != "caller_override" and d_fi is not None:
+                        ev_d = evaluate_hoi_depth_consistency(
+                            d_fi,
+                            h_core_mask,
+                            c_mask,
+                            contact_zone_mask=h_contact_mask,
+                            person_mask=person_masks_by_frame.get(h_fi),
+                            hand_is_coarse_box=not bool(hdet.get("landmarks_px")),
+                        )
+                        if ev_d["available"] and not ev_d["plausible"]:
+                            continue
+                        is_coplanar = bool(ev_d.get("is_coplanar"))
                     if is_pose_only:
                         if c_bs >= 2 or c_conf < 0.45 or (c_conf < 0.55 and c_mot < 1.5):
                             continue
@@ -714,7 +750,7 @@ def annotate_hand_object_interactions(
                             )
                             if len(recs) < 2 and not closeup_single_ok:
                                 continue
-                    hand_hits.append((cand_i, cand, core_ov, overlap_px, c_is_dyn))
+                    hand_hits.append((cand_i, cand, core_ov, overlap_px, c_is_dyn, is_coplanar))
                 continue
 
             # Box-only candidate (e.g. optical-flow `motion_salient` or CPU test candidate without pixel mask)
@@ -723,15 +759,15 @@ def annotate_hand_object_interactions(
                 continue
             if c_lbl not in GENERIC_ENTITY_LABELS and c_conf < 0.32:
                 continue
-            if c_lbl == "moving_object":
+            cx0, cy0, cx1, cy1 = [int(round(v)) for v in _norm_to_px(c_bn, h, w)]
+            cx0, cy0 = max(0, cx0), max(0, cy0)
+            cx1, cy1 = min(w, max(cx0 + 1, cx1)), min(h, max(cy0 + 1, cy1))
+            if c_lbl in ("moving_object", "depth_foreground_object"):
                 if _box_iou(c_bn, h_bn) >= 0.45 or _box_containment(h_bn, c_bn) >= 0.72:
                     cand["label"] = "hand"
                     continue
                 if is_pose_only and int(cand.get("motion_frames") or 0) < 2:
                     continue
-                cx0, cy0, cx1, cy1 = [int(round(v)) for v in _norm_to_px(c_bn, h, w)]
-                cx0, cy0 = max(0, cx0), max(0, cy0)
-                cx1, cy1 = min(w, max(cx0 + 1, cx1)), min(h, max(cy0 + 1, cy1))
                 # Guard against tagging a person's OWN moving arm/torso/legs (including inverted poses like breakdance!)
                 p_m_cur = person_masks_by_frame.get(h_fi)
                 if p_m_cur is not None and p_m_cur.any() and float(p_m_cur[cy0:cy1, cx0:cx1].mean()) >= 0.45:
@@ -757,30 +793,83 @@ def annotate_hand_object_interactions(
                     or (c_conf < 0.55 and c_mot < 2.0)
                 ):
                     continue
+                is_coplanar = False
+                if h_src != "caller_override" and d_fi is not None:
+                    box_m = np.zeros((h, w), dtype=bool)
+                    box_m[cy0:cy1, cx0:cx1] = True
+                    if int(box_m.sum()) > int(1.8 * h_core_area):
+                        box_m_no_hand = np.logical_and(box_m, ~h_core_mask)
+                        if int(box_m_no_hand.sum()) >= 24:
+                            box_m = box_m_no_hand
+                    ev_d = evaluate_hoi_depth_consistency(
+                        d_fi,
+                        h_core_mask,
+                        box_m,
+                        contact_zone_mask=h_contact_mask,
+                        person_mask=person_masks_by_frame.get(h_fi),
+                        hand_is_coarse_box=not bool(hdet.get("landmarks_px")),
+                        max_bg_z_gap=0.30,
+                    )
+                    if ev_d["available"] and not ev_d["plausible"]:
+                        continue
+                    is_coplanar = bool(ev_d.get("is_coplanar"))
                 box_ov = int(round(_box_iou(c_bn, h_bn) * 1000))
-                hand_hits.append((cand_i, cand, box_ov, max(10, box_ov), c_is_dyn))
+                hand_hits.append((cand_i, cand, box_ov, max(10, box_ov), c_is_dyn, is_coplanar))
 
-        # Per-hand 2D occlusion disambiguation: when a single non-override hand strongly grips a dynamic foreground
-        # object (`core_ov >= 12`) AND merely grazes a static background object behind it, suppress the static graze!
+        # Per-hand 2D/3D occlusion disambiguation: when a single non-override hand strongly grips a dynamic or
+        # co-planar foreground object (`core_ov >= 12`) AND merely grazes a background/enclosing static object,
+        # suppress the secondary static graze!
         if len(hand_hits) >= 2 and h_src != "caller_override":
-            hand_hits.sort(key=lambda x: (1 if (x[4] and x[2] >= 12) else 0, x[2], x[3]), reverse=True)
+            hand_hits.sort(
+                key=lambda x: (
+                    1 if (x[4] and x[2] >= 12) else 0,
+                    1 if (x[5] and x[2] >= 12) else 0,
+                    x[2],
+                    x[3],
+                ),
+                reverse=True,
+            )
             best_hit = hand_hits[0]
-            if best_hit[4] and best_hit[2] >= 12:
+            if (best_hit[4] or best_hit[5]) and best_hit[2] >= 12:
                 best_core = max(1, best_hit[2])
                 best_ov = max(1, best_hit[3])
-                hand_hits = [
-                    ht
-                    for ht in hand_hits
-                    if ht[4] or (ht[2] >= int(0.65 * best_core) and ht[3] >= int(0.65 * best_ov))
-                ]
+                best_is_dyn = bool(best_hit[4])
+                best_cand_d = best_hit[1]
+                best_m_arr = best_cand_d.get("_mask")
+                best_area_n = (
+                    float((best_m_arr > 0).mean())
+                    if (best_m_arr is not None and isinstance(best_m_arr, np.ndarray) and best_m_arr.any())
+                    else float(best_cand_d.get("area_norm") or _box_area(best_cand_d["bbox_norm"]))
+                )
+                filtered_hits: list[tuple[int, dict[str, Any], int, int, bool, bool]] = []
+                for ht in hand_hits:
+                    if ht is best_hit or ht[4]:
+                        filtered_hits.append(ht)
+                        continue
+                    ht_cand_d = ht[1]
+                    ht_m_arr = ht_cand_d.get("_mask")
+                    ht_area_n = (
+                        float((ht_m_arr > 0).mean())
+                        if (ht_m_arr is not None and isinstance(ht_m_arr, np.ndarray) and ht_m_arr.any())
+                        else float(ht_cand_d.get("area_norm") or _box_area(ht_cand_d["bbox_norm"]))
+                    )
+                    # Reject static enclosing container/van/shelf (`>= 2.2x` area) around a dynamic gripped object!
+                    if best_is_dyn and best_area_n > 0.0 and ht_area_n >= 2.2 * best_area_n:
+                        continue
+                    if (not best_is_dyn and ht[5]) or (
+                        ht[2] >= int(0.65 * best_core) and ht[3] >= int(0.65 * best_ov)
+                    ):
+                        filtered_hits.append(ht)
+                hand_hits = filtered_hits
 
         matched_any = bool(hand_hits)
         h_det_score = float(hdet.get("conf") or hdet.get("score") or 0.75)
         h_det_score = min(1.0, max(0.05, h_det_score if math.isfinite(h_det_score) else 0.75))
-        for _, cand, _, _, _ in hand_hits:
+        for _, cand, _, _, _, _ in hand_hits:
             cand["hand_touched"] = True
-            cand["hand_contact_frame_idx"] = h_fi
-            cand["hand_contact_source"] = h_src
+            if cand.get("hand_contact_source") != "caller_override" or h_src == "caller_override":
+                cand["hand_contact_frame_idx"] = h_fi
+                cand["hand_contact_source"] = h_src
             h_fset = set(cand.get("hand_contact_frames") or [])
             h_fset.add(int(h_fi))
             cand["hand_contact_frames"] = sorted(h_fset)
@@ -819,12 +908,14 @@ def annotate_hand_object_interactions(
             defer_sam2_out["unmatched_hands"] = unmatched_gpu_hands
             defer_sam2_out["person_masks_by_frame"] = person_masks_by_frame
             defer_sam2_out["existing_masks_by_frame"] = existing_masks_by_frame
+            defer_sam2_out["depth_maps_by_frame"] = dict(depth_maps_by_frame or {})
         else:
             sam_rescued, sam_res_meta = rescue_held_objects_sam2_batch(
                 shot_frames,
                 unmatched_gpu_hands,
                 person_masks_by_frame=person_masks_by_frame,
                 existing_masks_by_frame=existing_masks_by_frame,
+                depth_maps_by_frame=depth_maps_by_frame,
                 host=host,
             )
             if vram_out is not None and isinstance(sam_res_meta, dict) and sam_res_meta.get("vram_telemetry"):
@@ -848,8 +939,10 @@ def discover_shot_entities(
     host: ModelHost | None = None,
     unload_yoloe_after: bool = True,
     precomputed_hands_poses: tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, Any]] | None = None,
+    precomputed_depth_maps: tuple[dict[int, np.ndarray], dict[str, Any]] | None = None,
     hoi_out: dict[str, Any] | None = None,
     defer_sam2_out: dict[str, Any] | None = None,
+    multi_shot_clutter_guard: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Discovers entity seed boxes inside a single shot (explicit-prompt, hybrid, OR 4,585-class prompt-free auto)."""
     n_frames = len(shot_frames)
@@ -892,7 +985,7 @@ def discover_shot_entities(
             s.setdefault("discovery_source", "explicit_prompt")
             s.setdefault("hand_touched", False)
             s.setdefault("motion_px", 0.0)
-        return y_seeds[:max_ents], {
+        meta_exp: dict[str, Any] = {
             "mode": "explicit_prompt",
             "detector_backend": y_meta.get("backend"),
             "yoloe_meta": y_meta,
@@ -900,8 +993,25 @@ def discover_shot_entities(
             "hand_detections": 0,
             "selected": len(y_seeds[:max_ents]),
         }
+        if precomputed_depth_maps is not None:
+            meta_exp["depth_meta"] = precomputed_depth_maps[1]
+        return y_seeds[:max_ents], meta_exp
 
-    # --- Prompt-Free Auto-Discovery (4,585-class YOLOE-PF + Motion + Real-Video HOI) or Hybrid Mode ---
+    # --- Prompt-Free Auto-Discovery (2.5D Depth + 4,585-class YOLOE-PF + Motion + Real-Video HOI) or Hybrid Mode ---
+    s_depth_maps: dict[int, np.ndarray] = {}
+    depth_meta: dict[str, Any] = {"backend": "none", "anchors": anchor_list, "reliable_anchors": 0}
+    if precomputed_depth_maps is not None:
+        s_depth_maps, depth_meta = precomputed_depth_maps
+    elif use_gpu and (not explicit or want_auto_hybrid):
+        # Run Depth-Anything-V2 BEFORE loading YOLOE-PF so warm YOLOE-PF is never evicted mid-loop!
+        s_depth_maps, depth_meta = estimate_anchor_depths(
+            shot_frames,
+            anchor_list,
+            use_gpu=use_gpu,
+            unload_after=True,
+            host=host,
+        )
+
     motion_seeds = discover_motion_salient_seeds(
         shot_frames,
         shot_flow_proposals or [],
@@ -917,10 +1027,11 @@ def discover_shot_entities(
     if use_gpu:
         if not explicit:
             # Prefer native 4,585-class Prompt-Free `yoloe-26s-seg-pf.pt` (zero MobileCLIP, outputs pixel masks!)
+            pf_query_floor = min(0.20 if multi_shot_clutter_guard else 0.18, static_conf_floor)
             pf_dets, pf_meta = detect_entities_yoloe_pf(
                 shot_frames,
                 anchor_indices=anchor_list,
-                conf_thresh=min(0.20, static_conf_floor),
+                conf_thresh=pf_query_floor,
                 max_entities=max(16, max_ents * 3),
                 use_gpu=use_gpu,
                 host=host,
@@ -1019,6 +1130,88 @@ def discover_shot_entities(
             continue
         y_objs.append(d)
 
+    # Pre-SAM2 open-vocab composite union de-bloating (`U ≈ B ∪ C` on the same anchor frame, e.g.
+    # bloated `tractor ∪ trailer load` enclosing both tight `tractor` and `load`, or `moped` enclosing
+    # `motorcycle` + `rider`): preserves atomic components while preventing bloated group boxes from
+    # hijacking `motion_seeds` fusion.
+    if len(y_objs) >= 3:
+        objs_by_fi: dict[int, list[int]] = {}
+        for idx_y, d_y in enumerate(y_objs):
+            objs_by_fi.setdefault(int(d_y.get("seed_frame_idx", 0)), []).append(idx_y)
+        drop_composite_y: set[int] = set()
+        for fi_grp, idxs_fi in objs_by_fi.items():
+            if len(idxs_fi) < 3:
+                continue
+            for ui in idxs_fi:
+                du = y_objs[ui]
+                if not du.get("open_vocab_pf") or du.get("is_person"):
+                    continue
+                bu = _sanitize_box_norm(du.get("bbox_norm"))
+                if bu is None:
+                    continue
+                mu = du.get("_mask")
+                has_mu = mu is not None and isinstance(mu, np.ndarray) and mu.any()
+                u_area = float((mu > 0).mean()) if has_mu else float(du.get("area_norm") or _box_area(bu))
+                if u_area < 0.025:
+                    continue
+                subs: list[tuple[int, float, bool]] = []
+                for si in idxs_fi:
+                    if si == ui:
+                        continue
+                    ds = y_objs[si]
+                    if ds.get("is_wear_or_anatomy") or float(ds.get("conf", 0.0)) < 0.24:
+                        continue
+                    bs = _sanitize_box_norm(ds.get("bbox_norm"))
+                    if bs is None:
+                        continue
+                    ms_m = ds.get("_mask")
+                    has_ms = ms_m is not None and isinstance(ms_m, np.ndarray) and ms_m.any()
+                    s_area = float((ms_m > 0).mean()) if has_ms else float(ds.get("area_norm") or _box_area(bs))
+                    if not (0.15 * u_area <= s_area < 0.85 * u_area):
+                        continue
+                    if has_mu and has_ms and mu.shape == ms_m.shape:
+                        cont_su = float(np.logical_and(mu > 0, ms_m > 0).sum()) / float(max(1, int((ms_m > 0).sum())))
+                    else:
+                        cont_su = _box_containment(bs, bu)
+                    if cont_su >= 0.75:
+                        subs.append((si, s_area, bool(ds.get("is_person"))))
+                if len(subs) >= 2:
+                    is_comp_u = False
+                    for i_a in range(len(subs)):
+                        si_a, area_a, isp_a = subs[i_a]
+                        da = y_objs[si_a]
+                        ma = da.get("_mask")
+                        has_ma = ma is not None and isinstance(ma, np.ndarray) and ma.any()
+                        for i_b in range(i_a + 1, len(subs)):
+                            si_b, area_b, isp_b = subs[i_b]
+                            if isp_a and isp_b:
+                                continue
+                            db = y_objs[si_b]
+                            mb = db.get("_mask")
+                            has_mb = mb is not None and isinstance(mb, np.ndarray) and mb.any()
+                            if has_ma and has_mb and ma.shape == mb.shape:
+                                inter_ab = float(np.logical_and(ma > 0, mb > 0).sum())
+                                union_ab = float(np.logical_or(ma > 0, mb > 0).sum())
+                                iou_ab = inter_ab / max(1.0, union_ab)
+                                if has_mu and mu.shape == ma.shape:
+                                    cov_u = float(
+                                        np.logical_and(mu > 0, np.logical_or(ma > 0, mb > 0)).sum()
+                                    ) / float(max(1, int((mu > 0).sum())))
+                                else:
+                                    cov_u = (area_a + area_b) / u_area
+                            else:
+                                iou_ab = _box_iou(da["bbox_norm"], db["bbox_norm"])
+                                cov_u = (area_a + area_b) / u_area
+                            if iou_ab < 0.20 and cov_u >= 0.55:
+                                is_comp_u = True
+                                break
+                        if is_comp_u:
+                            break
+                    if is_comp_u:
+                        drop_composite_y.add(ui)
+        if drop_composite_y:
+            y_objs = [d_y for idx_y, d_y in enumerate(y_objs) if idx_y not in drop_composite_y]
+
     # Helper: check if a low-confidence YOLOE candidate (0.15 <= conf < 0.24) is corroborated by raw per-frame residual flow
     def _flow_corroboration_px(yd: dict[str, Any]) -> float:
         if not shot_flow_proposals:
@@ -1027,6 +1220,7 @@ def discover_shot_entities(
         y_bn = _sanitize_box_norm(yd.get("bbox_norm"))
         if y_bn is None:
             return 0.0
+        y_b_area = max(1e-5, _box_area(y_bn))
         best_rmag = 0.0
         for fp in shot_flow_proposals:
             if abs(int(fp.get("frame_idx", -99)) - y_fi) > 2:
@@ -1036,38 +1230,55 @@ def discover_shot_entities(
                 if p_bn is None:
                     continue
                 rmag = float(p.get("mean_residual_px") or 0.0)
-                if rmag < 1.8:
+                if rmag < 2.1:
                     continue
-                if _box_iou(y_bn, p_bn) >= 0.20 or _box_containment(y_bn, p_bn) >= 0.45 or _box_containment(p_bn, y_bn) >= 0.55:
+                p_b_area = _box_area(p_bn)
+                if (
+                    _box_iou(y_bn, p_bn) >= 0.22
+                    or _box_containment(y_bn, p_bn) >= 0.50
+                    or (_box_containment(p_bn, y_bn) >= 0.60 and p_b_area >= 0.25 * y_b_area)
+                ):
                     best_rmag = max(best_rmag, rmag)
         return best_rmag
 
-    # 3. Cross-fuse motion-salient proposals with YOLOE detections (guarding against small ball swallowed by big person
-    # and requiring `conf >= 0.28` before 4,585-class RAM++ tags can hijack a motion_seed into "motion+yoloe"!)
-    pf_conf_guard = max(0.28, static_conf_floor) if used_pf_model else 0.0
-    eff_static_floor = max(0.28, static_conf_floor) if used_pf_model else static_conf_floor
+    # 3. Cross-fuse motion-salient proposals with YOLOE detections using SPACETIME-ALIGNED per-frame boxes
+    #    (`ms["_boxes_by_fi"][y_fi]`), preventing a static fence/wall at `fi=9` that panned into `fi=0`'s old
+    #    coordinates from stealing `motion+yoloe` away from the actual moving object at `fi=9`!
+    pf_conf_guard = max(0.28, static_conf_floor) if (used_pf_model and multi_shot_clutter_guard) else 0.0
+    eff_static_floor = max(0.28, static_conf_floor) if (used_pf_model and multi_shot_clutter_guard) else static_conf_floor
     fused: list[dict[str, Any]] = []
     used_y: set[int] = set()
     for ms in motion_seeds:
         best_yi = -1
         best_ov = 0.0
-        ms_area = max(1e-5, _box_area(ms["bbox_norm"]))
-        ms_span = ms.get("motion_frame_span")
-        ms_s0 = int(ms_span[0]) if (isinstance(ms_span, (list, tuple)) and len(ms_span) == 2) else int(ms["seed_frame_idx"])
-        ms_s1 = int(ms_span[1]) if (isinstance(ms_span, (list, tuple)) and len(ms_span) == 2) else int(ms["seed_frame_idx"])
+        ms_boxes_bf = ms.get("_boxes_by_fi") if isinstance(ms.get("_boxes_by_fi"), dict) else {}
+        ms_rep_fi = int(ms["seed_frame_idx"])
         for yi, yd in enumerate(y_objs):
             if yi in used_y:
                 continue
-            if used_pf_model and float(yd.get("conf", 0.0)) < pf_conf_guard:
+            if pf_conf_guard > 0.0 and float(yd.get("conf", 0.0)) < pf_conf_guard:
                 continue
             y_fi = int(yd["seed_frame_idx"])
-            if not ((ms_s0 - 2) <= y_fi <= (ms_s1 + 2)) and abs(y_fi - int(ms["seed_frame_idx"])) > 3:
+            ms_b_at_y: list[float] | None = None
+            if ms_boxes_bf:
+                if y_fi in ms_boxes_bf:
+                    ms_b_at_y = ms_boxes_bf[y_fi]
+                else:
+                    near_ks = [k_fi for k_fi in ms_boxes_bf.keys() if abs(int(k_fi) - y_fi) <= 1]
+                    if near_ks:
+                        best_k = min(near_ks, key=lambda k_fi: abs(int(k_fi) - y_fi))
+                        ms_b_at_y = ms_boxes_bf[best_k]
+            elif abs(y_fi - ms_rep_fi) <= 2:
+                ms_b_at_y = ms["bbox_norm"]
+            if ms_b_at_y is None:
                 continue
-            iou = _box_iou(ms["bbox_norm"], yd["bbox_norm"])
+            ms_area = max(1e-5, _box_area(ms_b_at_y))
+            iou = _box_iou(ms_b_at_y, yd["bbox_norm"])
             yd_area = max(1e-5, _box_area(yd["bbox_norm"]))
             area_ratio = min(ms_area, yd_area) / max(ms_area, yd_area)
-            cont = _box_containment(ms["bbox_norm"], yd["bbox_norm"])
-            ov = iou if area_ratio < 0.25 else max(iou, 0.75 * cont)
+            cont = _box_containment(ms_b_at_y, yd["bbox_norm"])
+            cont_w = 0.52 if (yd_area > 1.85 * ms_area and not yd.get("is_person")) else 0.75
+            ov = iou if area_ratio < 0.25 else max(iou, cont_w * cont)
             ov_weighted = ov * (0.50 + 0.50 * float(yd.get("conf", 0.5)))
             if ov >= 0.30 and ov_weighted > best_ov:
                 best_ov = ov_weighted
@@ -1099,7 +1310,7 @@ def discover_shot_entities(
             cand["hand_touched"] = False
             fused.append(cand)
         elif not yd.get("is_person"):
-            flow_rmag = _flow_corroboration_px(yd) if (not used_pf_model or y_conf >= pf_conf_guard) else 0.0
+            flow_rmag = _flow_corroboration_px(yd) if (pf_conf_guard <= 0.0 or y_conf >= pf_conf_guard) else 0.0
             if flow_rmag >= 1.8:
                 cand = dict(yd)
                 cand["discovery_source"] = "motion+yoloe"
@@ -1107,7 +1318,7 @@ def discover_shot_entities(
                 cand["motion_frames"] = 1
                 cand["hand_touched"] = False
                 fused.append(cand)
-            elif not has_primary_cands and y_conf >= 0.20:
+            elif not has_primary_cands and (not multi_shot_clutter_guard or y_conf >= 0.20):
                 cand = dict(yd)
                 cand["discovery_source"] = "yoloe_generic"
                 cand["motion_px"] = 0.0
@@ -1131,13 +1342,66 @@ def discover_shot_entities(
                 prev = extra_e_masks_bf.get(int(raw_fi))
                 extra_e_masks_bf[int(raw_fi)] = im.copy() if prev is None else np.logical_or(prev, im)
 
-    # 4. Pixel-Mask Hand-Object Interaction tagging & SAM 2.1 / CPU held-object rescue
+    # 3b. 2.5D Depth-Popout Foreground Seed Rescue (prompt-free auto mode, corroborated by residual flow!)
+    depth_popout_count = 0
+    if (not explicit) and s_depth_maps and shot_flow_proposals:
+        ex_boxes_bf: dict[int, list[list[float]]] = {}
+        ex_masks_bf: dict[int, np.ndarray] = {}
+        for m_dict in (
+            extra_p_masks_bf,
+            extra_e_masks_bf,
+            pf_aux_masks.get("scene_masks_by_frame") or {},
+        ):
+            for fi_k, m_arr in m_dict.items():
+                if m_arr is not None and isinstance(m_arr, np.ndarray) and m_arr.any():
+                    m_hw = (
+                        cv2.resize(m_arr.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                        if m_arr.shape[:2] != (h, w)
+                        else (m_arr > 0)
+                    )
+                    prev_m = ex_masks_bf.get(int(fi_k))
+                    ex_masks_bf[int(fi_k)] = m_hw if prev_m is None else np.logical_or(prev_m, m_hw)
+        for fc in fused:
+            fc_fi = int(fc.get("seed_frame_idx", 0))
+            fc_bn = _sanitize_box_norm(fc.get("bbox_norm"))
+            if fc_bn is not None:
+                ex_boxes_bf.setdefault(fc_fi, []).append(fc_bn)
+            fc_m = fc.get("_mask")
+            if fc_m is not None and isinstance(fc_m, np.ndarray) and fc_m.any():
+                fc_hw = (
+                    cv2.resize(fc_m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                    if fc_m.shape[:2] != (h, w)
+                    else (fc_m > 0)
+                )
+                prev_m = ex_masks_bf.get(fc_fi)
+                ex_masks_bf[fc_fi] = fc_hw if prev_m is None else np.logical_or(prev_m, fc_hw)
+        anchor_set_pop = set(anchor_list)
+        pop_depth_maps = {fi_d: dm_d for fi_d, dm_d in s_depth_maps.items() if int(fi_d) in anchor_set_pop} or s_depth_maps
+        pop_seeds = discover_depth_popout_seeds(
+            shot_frames,
+            pop_depth_maps,
+            shot_flow_proposals,
+            existing_boxes_by_fi=ex_boxes_bf,
+            existing_masks_by_fi=ex_masks_bf,
+            max_seeds=2,
+        )
+        for ps in pop_seeds:
+            ps_fi = int(ps.get("seed_frame_idx", 0))
+            ps["is_person"] = is_candidate_person(ps, poses_by_frame.get(ps_fi), frame_hw=(h, w))
+            if ps["is_person"]:
+                continue
+            ps["is_wear_or_anatomy"] = False
+            fused.append(ps)
+            depth_popout_count += 1
+
+    # 4. Pixel-Mask & 3D Depth-Layer Hand-Object Interaction tagging & SAM 2.1 / CPU held-object rescue
     hoi_rescue_vrams: list[dict[str, Any]] = []
     fused = annotate_hand_object_interactions(
         shot_frames,
         fused,
         hand_dets,
         poses_by_frame=poses_by_frame,
+        depth_maps_by_frame=s_depth_maps,
         use_gpu=use_gpu,
         host=host,
         vram_out=hoi_rescue_vrams,
@@ -1229,8 +1493,15 @@ def discover_shot_entities(
             mot_b = 0.0
             sem_b = 0.45 * conf
         elif "motion+yoloe" in src:
-            mot_b = 1.9 * min(1.0, m_px / 6.0) + 0.55 * min(1.0, m_fr / 4.0)
+            raw_mot_b = 1.9 * min(1.0, m_px / 6.0) + 0.55 * min(1.0, m_fr / 4.0)
+            conf_cred = min(1.0, max(0.30, (conf - 0.15) / 0.30))
+            if m_fr <= 1 and conf < 0.28:
+                conf_cred *= 0.65
+            mot_b = raw_mot_b * conf_cred
             sem_b = 0.85 * conf
+        elif "depth_popout+motion" in src:
+            mot_b = 1.60 * min(1.0, m_px / 6.0) + 0.45 * min(1.0, float(c.get("depth_popout") or 0.0))
+            sem_b = 0.45 * conf
         elif src == "motion_salient":
             mot_b = 1.35 * min(1.0, m_px / 6.0) + 0.45 * min(1.0, m_fr / 4.0)
             sem_b = 0.15 * conf
@@ -1251,7 +1522,8 @@ def discover_shot_entities(
     fused.sort(key=lambda c: -_rank_score(c))
 
     has_semantic_cands = any(
-        str(c.get("discovery_source") or "") not in ("motion_salient", "hand_contact_local", "hand_contact_sam2")
+        str(c.get("discovery_source") or "")
+        not in ("motion_salient", "depth_popout+motion", "hand_contact_local", "hand_contact_sam2")
         for c in fused
     )
     max_pure_motion = max(1, max_ents - 3) if has_semantic_cands else max_ents
@@ -1292,6 +1564,7 @@ def discover_shot_entities(
         if is_dup:
             continue
         c.pop("_salience", None)
+        c.pop("_boxes_by_fi", None)
         c.pop("_mask", None)
         selected.append(c)
         if src == "motion_salient" and (not c.get("hand_touched")):
@@ -1319,7 +1592,9 @@ def discover_shot_entities(
         "detector_backend": y_meta.get("backend"),
         "yoloe_meta": y_meta,
         "hoi_meta": hoi_meta,
+        "depth_meta": depth_meta,
         "motion_candidates": len(motion_seeds),
+        "depth_popout_candidates": depth_popout_count,
         "hand_detections": len(hand_dets),
         "hand_interacted_seeds": sum(1 for s in selected if s.get("hand_touched")),
         "selected": len(selected),
@@ -1862,6 +2137,109 @@ def _deduplicate_shot_propagated_tracks(
     if len(ents) <= 1 or not s_masks:
         return
 
+    # Pass 0: Prune multi-entity composite union tracks (`U ≈ B ∪ C`, e.g. `moped = motorcycle ∪ rider`
+    # or `bloated tractor = tight tractor ∪ trailer load`) BEFORE pairwise track absorption so bloated
+    # composite unions neither outrank nor `logical_or`-corrupt their clean atomic entity tracks!
+    if len(ents) >= 3:
+        area_by_oid_fi: dict[int, dict[int, int]] = {}
+        for fi_k, f_dict in s_masks.items():
+            for oid_k, m_arr in f_dict.items():
+                if m_arr is not None and isinstance(m_arr, np.ndarray):
+                    cnt_k = int(m_arr.sum())
+                    if cnt_k > 0:
+                        area_by_oid_fi.setdefault(int(oid_k), {})[int(fi_k)] = cnt_k
+
+        composite_union_oids: set[int] = set()
+        for eu in ents:
+            oid_u = int(eu["obj_id"])
+            sd_u = seed_map.get(oid_u) or {}
+            if not sd_u.get("open_vocab_pf") or sd_u.get("is_person"):
+                continue
+            if str(sd_u.get("hand_contact_source") or "") == "caller_override":
+                continue
+            if str(sd_u.get("discovery_source") or "") in ("hand_contact_sam2", "hand_contact_local", "override"):
+                continue
+            u_frames = area_by_oid_fi.get(oid_u) or {}
+            if not u_frames:
+                continue
+            vis_u = len(u_frames)
+            comp_subs: list[tuple[int, set[int], bool]] = []
+            for es in ents:
+                oid_s = int(es["obj_id"])
+                if oid_s == oid_u or oid_s in composite_union_oids:
+                    continue
+                sd_s = seed_map.get(oid_s) or {}
+                lbl_s = str(es.get("label") or sd_s.get("label") or "").strip().lower()
+                if is_candidate_wear_or_anatomy({"label": lbl_s}) or sd_s.get("is_wear_or_anatomy"):
+                    continue
+                s_frames = area_by_oid_fi.get(oid_s) or {}
+                shared_su = set(u_frames.keys()) & set(s_frames.keys())
+                min_co_su = 1 if min(vis_u, len(s_frames)) <= 2 else 2
+                if len(shared_su) < min_co_su:
+                    continue
+                conts_s: list[float] = []
+                ratios_s: list[float] = []
+                for fi_c in shared_su:
+                    mu = s_masks[fi_c][oid_u]
+                    ms_m = s_masks[fi_c][oid_s]
+                    inter_su = float(np.logical_and(mu, ms_m).sum())
+                    conts_s.append(inter_su / float(max(1, s_frames[fi_c])))
+                    ratios_s.append(float(s_frames[fi_c]) / float(max(1, u_frames[fi_c])))
+                if float(np.mean(conts_s)) >= 0.75 and (0.15 <= float(np.mean(ratios_s)) <= 0.85):
+                    comp_subs.append((oid_s, shared_su, bool(sd_s.get("is_person"))))
+
+            if len(comp_subs) >= 2:
+                matched_pair: tuple[int, int] | None = None
+                for idx_a in range(len(comp_subs)):
+                    oid_ca, sh_a, isp_a = comp_subs[idx_a]
+                    for idx_b in range(idx_a + 1, len(comp_subs)):
+                        oid_cb, sh_b, isp_b = comp_subs[idx_b]
+                        if isp_a and isp_b:
+                            continue
+                        co_abc = sh_a & sh_b
+                        if not co_abc:
+                            continue
+                        ious_ab: list[float] = []
+                        covs_u: list[float] = []
+                        for fi_c in co_abc:
+                            mu = s_masks[fi_c][oid_u]
+                            ma = s_masks[fi_c][oid_ca]
+                            mb = s_masks[fi_c][oid_cb]
+                            inter_ab = float(np.logical_and(ma, mb).sum())
+                            union_ab_m = np.logical_or(ma, mb)
+                            union_ab_cnt = float(union_ab_m.sum())
+                            ious_ab.append(inter_ab / max(1.0, union_ab_cnt))
+                            covs_u.append(float(np.logical_and(mu, union_ab_m).sum()) / float(max(1, u_frames[fi_c])))
+                        if float(np.mean(ious_ab)) < 0.20 and float(np.mean(covs_u)) >= 0.55:
+                            matched_pair = (oid_ca, oid_cb)
+                            break
+                    if matched_pair is not None:
+                        break
+                if matched_pair is not None:
+                    composite_union_oids.add(oid_u)
+                    if "motion" in str(sd_u.get("discovery_source") or ""):
+                        u_mot_px = float(sd_u.get("motion_px") or 0.0)
+                        for comp_oid in matched_pair:
+                            sd_c = seed_map.get(comp_oid)
+                            if sd_c is not None and not sd_c.get("is_person"):
+                                src_c = str(sd_c.get("discovery_source") or "")
+                                if src_c.startswith("yoloe_generic"):
+                                    sd_c["discovery_source"] = src_c.replace("yoloe_generic", "motion+yoloe", 1)
+                                if u_mot_px > float(sd_c.get("motion_px") or 0.0):
+                                    sd_c["motion_px"] = u_mot_px
+
+        if composite_union_oids:
+            ents = [e for e in ents if int(e["obj_id"]) not in composite_union_oids]
+            for c_oid in composite_union_oids:
+                seed_map.pop(c_oid, None)
+            for f_dict in s_masks.values():
+                for c_oid in composite_union_oids:
+                    f_dict.pop(c_oid, None)
+            prop["entities"] = sorted(ents, key=lambda e: int(e["obj_id"]))
+            prop["entity_count"] = len(prop["entities"])
+            if len(ents) <= 1:
+                return
+
     def _track_priority(e: dict[str, Any]) -> tuple[int, int, float]:
         oid = int(e["obj_id"])
         sd = seed_map.get(oid) or {}
@@ -1930,7 +2308,7 @@ def _deduplicate_shot_propagated_tracks(
             b_caller_hand = bool(sd_b.get("hand_touched")) and b_hc_src == "caller_override"
             b_is_rescued = lbl_b in ("hand_manipulated_object", "sam2_auto_object")
             generic_subpart_dup = b_is_generic and (not b_is_rescued) and (
-                (lbl_b == "moving_object" and (not b_caller_hand) and mean_cont_b >= 0.78)
+                (lbl_b in ("moving_object", "depth_foreground_object") and (not b_caller_hand) and mean_cont_b >= 0.78)
                 or ((not sd_b.get("hand_touched")) and (mean_cont_b >= 0.65 or max_iou >= 0.52))
             )
             extreme_mask_dup = mean_iou >= 0.72
@@ -1938,7 +2316,10 @@ def _deduplicate_shot_propagated_tracks(
                 merged_into_a = oid_a
                 merge_union = (mean_iou >= 0.55) or (pf_synonym_dup and mean_iou >= 0.35)
                 absorbed_generic_subpart = bool(
-                    lbl_b == "moving_object" and (not b_caller_hand) and mean_cont_b >= 0.78 and mean_iou < 0.55
+                    lbl_b in ("moving_object", "depth_foreground_object")
+                    and (not b_caller_hand)
+                    and mean_cont_b >= 0.78
+                    and mean_iou < 0.55
                 )
                 break
 
@@ -1963,6 +2344,12 @@ def _deduplicate_shot_propagated_tracks(
                         src_a = str(sd_a.get("discovery_source") or "yoloe_pf")
                         if "hand" not in src_a:
                             sd_a["discovery_source"] = f"{src_a}+hand_interaction"
+                    elif (
+                        sd_b.get("hand_contact_source") == "caller_override"
+                        and sd_a.get("hand_contact_source") != "caller_override"
+                    ):
+                        sd_a["hand_contact_source"] = "caller_override"
+                        sd_a["hand_contact_frame_idx"] = sd_b.get("hand_contact_frame_idx")
                     merged_hf = set(sd_a.get("hand_contact_frames") or []) | set(sd_b.get("hand_contact_frames") or [])
                     if merged_hf:
                         sd_a["hand_contact_frames"] = sorted(merged_hf)
@@ -1998,6 +2385,7 @@ def track_entities_auto_reid(
     *,
     prompts: str | list[str] | None = None,
     shots: list[dict[str, Any]] | None = None,
+    camera_shots: list[dict[str, Any]] | None = None,
     cut_timestamps: list[float] | None = None,
     flow_frame_proposals: list[dict[str, Any]] | None = None,
     hand_boxes_by_frame: dict[int, list[list[float]]] | None = None,
@@ -2011,7 +2399,7 @@ def track_entities_auto_reid(
     overlay_path: str | Path | None = None,
     return_masks: bool = False,
 ) -> dict[str, Any]:
-    """Unified v2.4 Pillar-2 tracker: 4,585-class Prompt-Free Discovery, Dual-Regime HOI & Shot-Aware Cross-Cut Re-ID."""
+    """Unified v2.5 Pillar-2 tracker: 2.5D Depth, 4,585-class Prompt-Free Discovery, 3D HOI & Cross-Cut Re-ID."""
     if len(frames_rgb) != len(timestamps):
         raise ValueError(f"frames_rgb length ({len(frames_rgb)}) != timestamps length ({len(timestamps)})")
     t0 = time.perf_counter()
@@ -2021,6 +2409,7 @@ def track_entities_auto_reid(
             "backend": "none",
             "detector_backend": "none",
             "hoi_backend": "none",
+            "depth_backend": "none",
             "shot_backends": {},
             "discovery_mode": "none",
             "reid_backend": "none",
@@ -2036,6 +2425,7 @@ def track_entities_auto_reid(
                 "mode": "none",
                 "detector_backend": "none",
                 "hoi_backend": "none",
+                "depth_backend": "none",
                 "shots": [],
                 "vram_telemetry": {},
                 "stage_vram_telemetry": {},
@@ -2105,9 +2495,74 @@ def track_entities_auto_reid(
                 tmp_h[gfi_i - s0_i] = boxes
         return tmp_h or None
 
+    def _compute_shot_local_anchors(s0_i: int, s1_i: int) -> list[int]:
+        s_len = max(1, s1_i - s0_i + 1)
+        anc: list[int] = [0]
+        s_flow_tmp = [
+            fp
+            for fp in (flow_frame_proposals or [])
+            if s0_i <= int(fp.get("frame_idx", -1)) < s1_i
+        ]
+        if s_flow_tmp:
+            pk = max(s_flow_tmp, key=lambda x: float(x.get("p95_px") or 0.0))
+            p_fi = max(0, min(s_len - 1, int(pk.get("frame_idx", s0_i)) - s0_i))
+            if p_fi not in anc:
+                anc.append(p_fi)
+        for c_fi in (s_len // 2, (2 * s_len) // 3):
+            if len(anc) >= 3:
+                break
+            if 0 <= c_fi < s_len and c_fi not in anc:
+                anc.append(c_fi)
+        return sorted(anc[:3])
+
+    shot_anchors_by_sid: dict[int, list[int]] = {
+        int(sh["shot_id"]): _compute_shot_local_anchors(int(sh["start_idx"]), int(sh["end_idx"]))
+        for sh in shot_ranges
+    }
+    global_anchor_set: set[int] = set()
+    for sh in shot_ranges:
+        sid_a = int(sh["shot_id"])
+        s0_a = int(sh["start_idx"])
+        s1_a = int(sh["end_idx"])
+        s_len_a = max(1, s1_a - s0_a + 1)
+        for l_fi in shot_anchors_by_sid[sid_a]:
+            global_anchor_set.add(s0_a + int(l_fi))
+        global_anchor_set.add(s1_a)
+        ov_anc_list = _match_override_for_shot(sh)
+        if ov_anc_list:
+            for raw_ov in ov_anc_list:
+                if not isinstance(raw_ov, dict):
+                    continue
+                try:
+                    sf_ov = (
+                        int(float(raw_ov.get("seed_frame_idx", 0)))
+                        if raw_ov.get("seed_frame_idx") is not None
+                        else 0
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    sf_ov = 0
+                clamped_seed_fi = max(0, min(s_len_a - 1, sf_ov))
+                global_anchor_set.add(s0_a + clamped_seed_fi)
+    all_global_anchors = sorted(g_fi for g_fi in global_anchor_set if 0 <= g_fi < t_len)
+
+    # Step 1.0: Single batched GPU pass of Depth-Anything-V2 across all shot anchors (ZERO model thrashing!)
+    global_depth_maps: dict[int, np.ndarray] = {}
+    depth_meta_top: dict[str, Any] = {"backend": "none", "anchors": [], "reliable_anchors": 0, "vram_telemetry": {}}
+    if use_gpu and all_global_anchors:
+        global_depth_maps, depth_meta_top = estimate_anchor_depths(
+            norm_frames,
+            all_global_anchors,
+            batch_size=4,
+            use_gpu=use_gpu,
+            unload_after=True,
+            host=mh,
+        )
+        _record_det_vram("p2_depth_anything_v2", depth_meta_top.get("vram_telemetry"))
+    depth_backend_top = str(depth_meta_top.get("backend") or "none")
+
     # Step 1a: Pre-run dual-regime hand/pose detection across all shots that need it (keeps yolo26n-pose warm!)
     precomp_hoi_by_shot: dict[int, tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, Any]]] = {}
-    shot_hoi_by_sid: dict[int, tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[str, Any]]] = {}
+    shot_hoi_by_sid: dict[int, tuple[Any, ...]] = {}
     if use_gpu and (not explicit or want_hybrid):
         pose_shots: list[tuple[int, dict[str, Any]]] = []
         for sh in shot_ranges:
@@ -2121,27 +2576,10 @@ def track_entities_auto_reid(
                 for p_idx, (sid, sh) in enumerate(pose_shots):
                     s0, s1 = int(sh["start_idx"]), int(sh["end_idx"])
                     s_frames = norm_frames[s0 : s1 + 1]
-                    s_len = len(s_frames)
-                    s_flow_tmp = [
-                        {"frame_idx": int(fp.get("frame_idx", -1)) - s0, "p95_px": fp.get("p95_px", 0.0)}
-                        for fp in (flow_frame_proposals or [])
-                        if s0 <= int(fp.get("frame_idx", -1)) < s1
-                    ]
-                    anc: list[int] = [0]
-                    if s_flow_tmp:
-                        pk = max(s_flow_tmp, key=lambda x: float(x.get("p95_px") or 0.0))
-                        p_fi = max(0, min(s_len - 1, int(pk["frame_idx"])))
-                        if p_fi not in anc:
-                            anc.append(p_fi)
-                    for c_fi in (s_len // 2, (2 * s_len) // 3):
-                        if len(anc) >= 3:
-                            break
-                        if 0 <= c_fi < s_len and c_fi not in anc:
-                            anc.append(c_fi)
                     is_last_h = p_idx == (len(pose_shots) - 1)
                     h_d, p_bf, h_m = detect_hands_and_poses(
                         s_frames,
-                        anchor_indices=sorted(anc[:3]),
+                        anchor_indices=shot_anchors_by_sid[sid],
                         use_gpu=use_gpu,
                         host=mh,
                         unload_pose_after=is_last_h,
@@ -2155,8 +2593,6 @@ def track_entities_auto_reid(
 
     deferred_sam2_by_shot: dict[int, dict[str, Any]] = {}
     defer_sam2_multi = bool(use_gpu and n_shots >= 2 and (not explicit or want_hybrid))
-    disc_sids = [int(sh["shot_id"]) for sh in shot_ranges if _match_override_for_shot(sh) is None]
-    last_disc_sid = disc_sids[-1] if disc_sids else -1
 
     try:
         for idx_sh, sh in enumerate(shot_ranges):
@@ -2248,7 +2684,8 @@ def track_entities_auto_reid(
                     s_flow.append(remapped)
 
             s_hands = _shot_caller_hands(s0, s1)
-            is_last_shot = sid == last_disc_sid
+            s_depth_maps = {gfi - s0: dm for gfi, dm in global_depth_maps.items() if s0 <= gfi <= s1}
+            is_last_shot = idx_sh == (n_shots - 1)
             hoi_capture: dict[str, Any] = {}
             defer_capture: dict[str, Any] | None = {} if defer_sam2_multi else None
             s_seeds, s_meta = discover_shot_entities(
@@ -2262,9 +2699,38 @@ def track_entities_auto_reid(
                 host=mh,
                 unload_yoloe_after=is_last_shot,
                 precomputed_hands_poses=precomp_hoi_by_shot.get(sid),
+                precomputed_depth_maps=(s_depth_maps, depth_meta_top),
                 hoi_out=hoi_capture,
                 defer_sam2_out=defer_capture,
+                multi_shot_clutter_guard=(n_shots >= 3),
             )
+            if s_hands and not hoi_capture.get("hands"):
+                ov_hd_list_exp: list[dict[str, Any]] = []
+                for h_fi_l, boxes in s_hands.items():
+                    if not (0 <= int(h_fi_l) < len(s_frames)):
+                        continue
+                    for raw_bn in boxes or []:
+                        bn_f = _sanitize_box_norm(raw_bn)
+                        if bn_f is not None:
+                            ov_hd_list_exp.append(
+                                {
+                                    "seed_frame_idx": int(h_fi_l),
+                                    "label": "hand",
+                                    "source": "caller_override",
+                                    "conf": 0.95,
+                                    "bbox_norm": bn_f,
+                                    "bbox_px": _norm_to_px(bn_f, h, w),
+                                    "area_norm": round(_box_area(bn_f), 4),
+                                }
+                            )
+                if ov_hd_list_exp:
+                    hoi_capture["hands"] = ov_hd_list_exp
+                    if not hoi_capture.get("hoi_meta"):
+                        hoi_capture["hoi_meta"] = {
+                            "backend": "caller_override",
+                            "hands": len(ov_hd_list_exp),
+                            "poses": len(hoi_capture.get("poses_by_frame") or {}),
+                        }
             if hoi_capture.get("hands") or hoi_capture.get("poses_by_frame"):
                 shot_hoi_by_sid[sid] = (
                     hoi_capture.get("hands") or [],
@@ -2277,6 +2743,8 @@ def track_entities_auto_reid(
             per_shot_seeds[sid] = s_seeds
             s_meta["shot_id"] = sid
             per_shot_det_meta.append(s_meta)
+            if not global_depth_maps:
+                _record_det_vram("p2_depth_anything_v2", (s_meta.get("depth_meta") or {}).get("vram_telemetry"))
             _record_det_vram("p2_yoloe_detect", (s_meta.get("yoloe_meta") or {}).get("vram_telemetry"))
             if sid not in precomp_hoi_by_shot:
                 _record_det_vram("p2_yolo_pose_hoi", (s_meta.get("hoi_meta") or {}).get("vram_telemetry"))
@@ -2311,7 +2779,8 @@ def track_entities_auto_reid(
                     for l_fi, em in (dcap.get("existing_masks_by_frame") or {}).items():
                         global_e_masks[s0 + int(l_fi)] = em
                 has_empty_shots_pre = need_grid_check and any(
-                    not per_shot_seeds.get(int(sh["shot_id"])) for sh in shot_ranges
+                    (not per_shot_seeds.get(int(sh["shot_id"]))) and (_match_override_for_shot(sh) is None)
+                    for sh in shot_ranges
                 )
                 sam2_img_kept_warm = has_empty_shots_pre
                 sam_rescued_all, sam_res_meta = rescue_held_objects_sam2_batch(
@@ -2319,6 +2788,7 @@ def track_entities_auto_reid(
                     global_unmatched,
                     person_masks_by_frame=global_p_masks,
                     existing_masks_by_frame=global_e_masks,
+                    depth_maps_by_frame=global_depth_maps,
                     shot_ids_by_frame=shot_ids_by_frame,
                     unload_after=(not has_empty_shots_pre),
                     host=mh,
@@ -2373,7 +2843,7 @@ def track_entities_auto_reid(
                     int(sh["shot_id"])
                     for sh in shot_ranges
                     if not per_shot_seeds.get(int(sh["shot_id"]))
-                    and not (seed_overrides_by_shot and int(sh["shot_id"]) in seed_overrides_by_shot)
+                    and _match_override_for_shot(sh) is None
                 ]
                 for ei, esid in enumerate(empty_sids):
                     sh_e = shot_by_id[esid]
@@ -2424,6 +2894,7 @@ def track_entities_auto_reid(
             "backend": "no_entities_discovered",
             "detector_backend": detector_backend_top,
             "hoi_backend": hoi_backend_top,
+            "depth_backend": depth_backend_top,
             "shot_backends": {},
             "discovery_mode": discovery_mode,
             "reid_backend": "none",
@@ -2439,6 +2910,7 @@ def track_entities_auto_reid(
                 "mode": discovery_mode,
                 "detector_backend": detector_backend_top,
                 "hoi_backend": hoi_backend_top,
+                "depth_backend": depth_backend_top,
                 "shots": per_shot_det_meta,
                 "vram_telemetry": merged_det_vram,
                 "stage_vram_telemetry": stage_vram_summary,
@@ -2569,6 +3041,7 @@ def track_entities_auto_reid(
             for local_oid, orig_seed in enumerate(raw_seeds, start=1):
                 s_copy = dict(orig_seed)
                 s_copy["obj_id"] = local_oid
+                s_copy["_orig_discovery_source"] = str(orig_seed.get("discovery_source") or "")
                 local_seeds.append(s_copy)
                 seed_map[local_oid] = s_copy
             shot_seed_maps[sid] = seed_map
@@ -2583,6 +3056,10 @@ def track_entities_auto_reid(
                 return_masks=True,
                 unload_after=is_last_active,
             )
+            active_prop_oids = {int(e["obj_id"]) for e in (prop.get("entities") or [])}
+            for k_oid in list(seed_map.keys()):
+                if k_oid not in active_prop_oids:
+                    seed_map.pop(k_oid, None)
             _deduplicate_shot_propagated_tracks(prop, seed_map)
 
             # Post-SAM2 multi-frame pixel-mask HOI, backdrop-slab & 3D kinematic verification (<2 ms CPU):
@@ -2730,7 +3207,7 @@ def track_entities_auto_reid(
                         # Runs on ALL auto tracks (including Pre-SAM2 `hand_touched` tracks whose SAM2 mask bled into a backdrop!)
                         vis_ratio_p = float(ent_p.get("visible_frames") or 0) / float(max(1, len(s_frames)))
                         is_scene_parallax_mo = False
-                        if lbl_p == "moving_object" and sh_scene_masks:
+                        if lbl_p in ("moving_object", "depth_foreground_object") and sh_scene_masks:
                             scene_ovs: list[float] = []
                             for sc_fi, sc_m in sh_scene_masks.items():
                                 pm_sc = (s_masks_prop.get(int(sc_fi)) or {}).get(l_oid)
@@ -2755,21 +3232,46 @@ def track_entities_auto_reid(
                             blocked_oids.add(l_oid)
                             if sd_p.get("hand_touched") and not is_protected_hoi:
                                 _clear_hoi_flags(sd_p)
-                        elif sd_p.get("hand_touched") and lbl_p == "moving_object" and hc_src_p == "pose_wrist" and vis_ratio_p < 0.30:
+                        elif (
+                            sd_p.get("hand_touched")
+                            and lbl_p in ("moving_object", "depth_foreground_object")
+                            and hc_src_p == "pose_wrist"
+                            and vis_ratio_p < 0.30
+                        ):
                             _clear_hoi_flags(sd_p)
 
-                    # Pass 2: Post-SAM2 per-hand pixel contact & 2D occlusion disambiguation across all anchor hands
+                    # Pass 2: Post-SAM2 per-hand pixel contact, 3D depth-layer & occlusion disambiguation across all anchor hands
                     if valid_h_masks:
+                        sh_person_masks_bf: dict[int, np.ndarray] = {}
+                        person_loids = [oid_k for oid_k, sd_k in seed_map.items() if sd_k.get("is_person")]
+                        if person_loids:
+                            for fi_pm, f_dict_pm in s_masks_prop.items():
+                                u_pm: np.ndarray | None = None
+                                for p_oid in person_loids:
+                                    m_p = f_dict_pm.get(p_oid)
+                                    if m_p is None or not isinstance(m_p, np.ndarray) or not m_p.any():
+                                        continue
+                                    m_p_hw = (
+                                        cv2.resize(m_p.astype(np.uint8), (sh_w, sh_h), interpolation=cv2.INTER_NEAREST) > 0
+                                        if m_p.shape != (sh_h, sh_w)
+                                        else (m_p > 0)
+                                    )
+                                    u_pm = m_p_hw.copy() if u_pm is None else np.logical_or(u_pm, m_p_hw)
+                                if u_pm is not None:
+                                    sh_person_masks_bf[int(fi_pm)] = u_pm
+
                         n_pw_frames_post = len({h_fi for h_fi, _, _, _, _, is_pw in valid_h_masks if is_pw})
                         pw_large_hits_by_oid: dict[int, list[tuple[int, str]]] = {}
                         touched_frames_by_oid: dict[int, set[int]] = {}
                         touched_mp_by_oid: dict[int, bool] = {}
                         touch_events_by_oid: dict[int, list[tuple[int, dict[str, Any]]]] = {}
                         competition_suppressed_oids: set[int] = set()
+                        depth_rejected_oids: set[int] = set()
 
                         for h_fi, hd, hc, hcon, hc_area, is_pw in valid_h_masks:
                             h_src_cur = str(hd.get("source") or "detector")
-                            per_hand_hits: list[tuple[int, int, int, bool, bool]] = []
+                            d_post = global_depth_maps.get(s0 + h_fi)
+                            per_hand_hits: list[tuple[int, int, int, bool, bool, bool]] = []
                             for l_oid, ent_p in ent_by_loid.items():
                                 if l_oid in blocked_oids:
                                     continue
@@ -2804,6 +3306,21 @@ def track_entities_auto_reid(
                                 if ov_px < max(6, int(0.00005 * sh_h * sh_w)):
                                     continue
 
+                                is_coplanar_p = False
+                                if h_src_cur != "caller_override" and d_post is not None:
+                                    ev_d_post = evaluate_hoi_depth_consistency(
+                                        d_post,
+                                        hc,
+                                        pm_fi,
+                                        contact_zone_mask=hcon,
+                                        person_mask=sh_person_masks_bf.get(h_fi),
+                                        hand_is_coarse_box=not bool(hd.get("landmarks_px")),
+                                    )
+                                    if ev_d_post["available"] and not ev_d_post["plausible"]:
+                                        depth_rejected_oids.add(l_oid)
+                                        continue
+                                    is_coplanar_p = bool(ev_d_post.get("is_coplanar"))
+
                                 vis_ratio_p = float(ent_p.get("visible_frames") or 0) / float(max(1, len(s_frames)))
                                 c_map_o = ent_centroids.get(l_oid) or {}
                                 disp_o = 0.0
@@ -2813,7 +3330,11 @@ def track_entities_auto_reid(
                                         c_map_o[f_keys[-1]][0] - c_map_o[f_keys[0]][0],
                                         c_map_o[f_keys[-1]][1] - c_map_o[f_keys[0]][1],
                                     )
-                                is_dyn_p = (c_mot_p >= 1.5) or ("motion" in str(sd_p.get("discovery_source") or "")) or (disp_o >= 0.08)
+                                is_dyn_p = (
+                                    (c_mot_p >= 1.5)
+                                    or ("motion" in str(sd_p.get("discovery_source") or ""))
+                                    or (disp_o >= 0.18)
+                                )
 
                                 pw_pending_large = False
                                 if is_pw:
@@ -2823,7 +3344,7 @@ def track_entities_auto_reid(
                                         bs_fi >= 2
                                         or c_conf_p < 0.45
                                         or (c_conf_p < 0.55 and c_mot_p < 1.5)
-                                        or (lbl_p == "moving_object" and vis_ratio_p < 0.30)
+                                        or (lbl_p in ("moving_object", "depth_foreground_object") and vis_ratio_p < 0.30)
                                     ):
                                         continue
                                     is_large_wide_p = m_area_n > 0.12 or bw_fi >= 0.50 or bh_fi >= 0.50
@@ -2841,54 +3362,82 @@ def track_entities_auto_reid(
                                             pw_large_hits_by_oid.setdefault(l_oid, []).append((h_fi, h_src_cur))
                                             if len(pw_large_hits_by_oid[l_oid]) < 2:
                                                 pw_pending_large = True
-                                per_hand_hits.append((l_oid, core_ov, ov_px, is_dyn_p, pw_pending_large))
+                                per_hand_hits.append((l_oid, core_ov, ov_px, is_dyn_p, pw_pending_large, is_coplanar_p, m_area_n))
 
-                            # Per-hand 2D occlusion disambiguation across propagated masks:
-                            # When a single hand strongly grips a dynamic foreground object (`core_ov >= 12`),
-                            # suppress secondary static background objects grazed behind it in 2D projection!
+                            # Per-hand 2D/3D occlusion disambiguation across propagated masks:
+                            # When a single hand strongly grips a dynamic or co-planar foreground object (`core_ov >= 12`),
+                            # suppress secondary background / larger static enclosing containers grazed behind it!
                             surviving_hits = per_hand_hits
                             if len(per_hand_hits) >= 2 and h_src_cur != "caller_override":
                                 ranked_h = sorted(
                                     per_hand_hits,
-                                    key=lambda x: (1 if (x[3] and x[1] >= 12) else 0, x[1], x[2]),
+                                    key=lambda x: (
+                                        1 if (x[3] and x[1] >= 12) else 0,
+                                        1 if (x[5] and x[1] >= 12) else 0,
+                                        x[1],
+                                        x[2],
+                                    ),
                                     reverse=True,
                                 )
                                 best_h = ranked_h[0]
-                                if best_h[3] and best_h[1] >= 12:
+                                if (best_h[3] or best_h[5]) and best_h[1] >= 12:
                                     best_c_ov = max(1, best_h[1])
                                     best_o_ov = max(1, best_h[2])
+                                    best_is_dyn_p = bool(best_h[3])
+                                    best_area_p = float(best_h[6])
                                     surviving_hits = []
                                     for ht in ranked_h:
-                                        if ht[3] or (ht[1] >= int(0.65 * best_c_ov) and ht[2] >= int(0.65 * best_o_ov)):
+                                        if ht is best_h or ht[3]:
+                                            surviving_hits.append(ht)
+                                            continue
+                                        # Reject static enclosing container/van/shelf (`>= 2.2x` area) around a dynamic gripped object!
+                                        if best_is_dyn_p and best_area_p > 0.0 and float(ht[6]) >= 2.2 * best_area_p:
+                                            competition_suppressed_oids.add(ht[0])
+                                            continue
+                                        if (not best_is_dyn_p and ht[5]) or (
+                                            ht[1] >= int(0.65 * best_c_ov) and ht[2] >= int(0.65 * best_o_ov)
+                                        ):
                                             surviving_hits.append(ht)
                                         else:
                                             competition_suppressed_oids.add(ht[0])
 
-                            for l_oid, _, _, _, pw_pending in surviving_hits:
+                            for l_oid, _, _, _, pw_pending, _, _ in surviving_hits:
                                 touched_frames_by_oid.setdefault(l_oid, set()).add(h_fi)
                                 if "mediapipe" in h_src_cur:
                                     touched_mp_by_oid[l_oid] = True
                                 touch_events_by_oid.setdefault(l_oid, []).append((h_fi, hd))
                                 sd_p = seed_map.get(l_oid)
-                                if sd_p is not None and (not pw_pending):
-                                    hd_sc = float(hd.get("conf") or hd.get("score") or 0.75)
-                                    hd_sc = min(1.0, max(0.05, hd_sc if math.isfinite(hd_sc) else 0.75))
-                                    sd_p["hoi_score"] = max(float(sd_p.get("hoi_score") or 0.0), hd_sc)
-                                    if not sd_p.get("hand_touched"):
+                                if sd_p is not None:
+                                    if not pw_pending:
+                                        hd_sc = float(hd.get("conf") or hd.get("score") or 0.75)
+                                        hd_sc = min(1.0, max(0.05, hd_sc if math.isfinite(hd_sc) else 0.75))
+                                        sd_p["hoi_score"] = max(float(sd_p.get("hoi_score") or 0.0), hd_sc)
+                                    if (not sd_p.get("hand_touched")) and (not pw_pending):
                                         sd_p["hand_touched"] = True
                                         sd_p["hand_contact_frame_idx"] = h_fi
                                         sd_p["hand_contact_source"] = h_src_cur
                                         src_p = str(sd_p.get("discovery_source") or "yoloe_pf")
                                         if "hand" not in src_p:
                                             sd_p["discovery_source"] = f"{src_p}+hand_interaction"
+                                    elif (
+                                        sd_p.get("hand_touched")
+                                        and h_src_cur == "caller_override"
+                                        and sd_p.get("hand_contact_source") != "caller_override"
+                                    ):
+                                        sd_p["hand_contact_source"] = "caller_override"
+                                        sd_p["hand_contact_frame_idx"] = h_fi
 
-                        # Clear Pre-SAM2 `hand_touched` if an auto track explicitly lost per-hand competition with 0 surviving touches!
-                        for l_oid in competition_suppressed_oids:
+                        # Clear Pre-SAM2 `hand_touched` if an auto track lost per-hand competition or failed 3D depth
+                        # consistency with 0 surviving touches (even `hand_contact_sam2` if depth-rejected as background wall!).
+                        for l_oid in (competition_suppressed_oids | depth_rejected_oids):
                             if l_oid not in touched_frames_by_oid:
                                 sd_p = seed_map.get(l_oid)
                                 if sd_p is not None and sd_p.get("hand_touched"):
                                     hc_s = str(sd_p.get("hand_contact_source") or "")
-                                    if hc_s != "caller_override" and str(sd_p.get("discovery_source") or "") != "hand_contact_sam2":
+                                    if hc_s == "caller_override":
+                                        continue
+                                    is_sam2_rescue = str(sd_p.get("discovery_source") or "") == "hand_contact_sam2"
+                                    if (l_oid in depth_rejected_oids) or (not is_sam2_rescue):
                                         _clear_hoi_flags(sd_p)
 
                         # Pass 3: 3D Kinematic Consistency Gate (rejects 2D depth-occlusion pass-bys!)
@@ -2918,33 +3467,45 @@ def track_entities_auto_reid(
                                 b_map_o = ent_bboxes.get(l_oid) or {}
                                 has_mot_src = "motion" in str(sd_p.get("discovery_source") or "")
 
-                                # 3a. Divergent person-object trajectory check (pure 3D kinematics!):
-                                # - Single-anchor pass-by: rel_drift >= 0.22
-                                # - Multi-anchor opposite-direction crossing (e.g. oncoming truck vs pedestrian):
-                                #   rel_drift >= 0.28 & dot(d_obj, d_person) < -0.005
-                                # - Multi-anchor panning static-backdrop pass-by (e.g. fountain behind jumping dancer):
-                                #   rel_drift >= 0.24 & static (`"motion"` not in discovery_source)
+                                # 3a. Divergent person-object trajectory check (pure 3D kinematics, multi-person handoff safe!):
+                                # Evaluates EVERY touching person across `evs_o` so a two-person handoff (Worker B hands box
+                                # to Worker A at t=0 and walks away while Worker A carries box forward!) is NEVER falsely
+                                # rejected when at least one touching person moves consistently with the object!
                                 rel_drift_exceeded = False
                                 evs_o = touch_events_by_oid.get(l_oid) or []
-                                p_bn_ref = None
-                                p_ref_fi = ref_fi
+                                person_refs: list[tuple[int, list[float]]] = []
+                                seen_p_refs: set[tuple[int, tuple[float, ...]]] = set()
                                 for e_fi, e_hd in evs_o:
-                                    if e_hd.get("person_bbox_norm"):
-                                        p_bn_ref = e_hd["person_bbox_norm"]
-                                        p_ref_fi = int(e_fi)
-                                        break
-                                if p_bn_ref is None and sh_poses_bf.get(p_ref_fi):
-                                    ref_hb = evs_o[0][1]["bbox_norm"] if evs_o else b_map_o.get(p_ref_fi)
+                                    e_fi_i = int(e_fi)
+                                    cand_pbn = e_hd.get("person_bbox_norm")
+                                    if cand_pbn is None and sh_poses_bf.get(e_fi_i):
+                                        ref_hb = e_hd.get("bbox_norm") or b_map_o.get(e_fi_i)
+                                        if ref_hb is not None:
+                                            best_pd = min(
+                                                sh_poses_bf[e_fi_i],
+                                                key=lambda pd: _box_edge_distance(ref_hb, pd["bbox_norm"]),
+                                            )
+                                            if _box_edge_distance(ref_hb, best_pd["bbox_norm"]) <= 0.12:
+                                                cand_pbn = best_pd["bbox_norm"]
+                                    if cand_pbn is not None:
+                                        rk = (e_fi_i, tuple(round(float(v), 3) for v in cand_pbn))
+                                        if rk not in seen_p_refs:
+                                            seen_p_refs.add(rk)
+                                            person_refs.append((e_fi_i, list(cand_pbn)))
+
+                                if not person_refs and sh_poses_bf.get(ref_fi):
+                                    ref_hb = b_map_o.get(ref_fi)
                                     if ref_hb is not None:
                                         best_pd = min(
-                                            sh_poses_bf[p_ref_fi],
+                                            sh_poses_bf[ref_fi],
                                             key=lambda pd: _box_edge_distance(ref_hb, pd["bbox_norm"]),
                                         )
                                         if _box_edge_distance(ref_hb, best_pd["bbox_norm"]) <= 0.12:
-                                            p_bn_ref = best_pd["bbox_norm"]
+                                            person_refs.append((ref_fi, list(best_pd["bbox_norm"])))
 
-                                p_traj: dict[int, tuple[float, float]] = {}
-                                if p_bn_ref is not None:
+                                cand_trajs: list[dict[int, tuple[float, float]]] = []
+                                matched_p_oids_seen: set[int] = set()
+                                for p_ref_fi, p_bn_ref in person_refs:
                                     best_p_oid = None
                                     best_p_iou = 0.0
                                     for p_oid in person_oids:
@@ -2955,17 +3516,20 @@ def track_entities_auto_reid(
                                                 best_p_iou = iv
                                                 best_p_oid = p_oid
                                     if best_p_oid is not None and best_p_iou >= 0.30:
-                                        p_traj = ent_centroids.get(best_p_oid) or {}
+                                        if best_p_oid not in matched_p_oids_seen:
+                                            matched_p_oids_seen.add(best_p_oid)
+                                            cand_trajs.append(ent_centroids.get(best_p_oid) or {})
                                     else:
+                                        p_traj_tmp: dict[int, tuple[float, float]] = {}
                                         ref_cx = 0.5 * (p_bn_ref[0] + p_bn_ref[2])
                                         ref_cy = 0.5 * (p_bn_ref[1] + p_bn_ref[3])
-                                        p_traj[p_ref_fi] = (ref_cx, ref_cy)
+                                        p_traj_tmp[p_ref_fi] = (ref_cx, ref_cy)
                                         for a_fi, p_list in sh_poses_bf.items():
                                             if a_fi == p_ref_fi or not p_list:
                                                 continue
                                             if len(p_list) == 1:
                                                 pb = p_list[0]["bbox_norm"]
-                                                p_traj[a_fi] = (0.5 * (pb[0] + pb[2]), 0.5 * (pb[1] + pb[3]))
+                                                p_traj_tmp[a_fi] = (0.5 * (pb[0] + pb[2]), 0.5 * (pb[1] + pb[3]))
                                             else:
                                                 near_p = min(
                                                     p_list,
@@ -2976,40 +3540,47 @@ def track_entities_auto_reid(
                                                 )
                                                 pb = near_p["bbox_norm"]
                                                 if math.hypot(0.5 * (pb[0] + pb[2]) - ref_cx, 0.5 * (pb[1] + pb[3]) - ref_cy) <= 0.35:
-                                                    p_traj[a_fi] = (0.5 * (pb[0] + pb[2]), 0.5 * (pb[1] + pb[3]))
+                                                    p_traj_tmp[a_fi] = (0.5 * (pb[0] + pb[2]), 0.5 * (pb[1] + pb[3]))
+                                        cand_trajs.append(p_traj_tmp)
 
-                                shared_fs = sorted(set(c_map_o.keys()) & set(p_traj.keys()))
-                                if len(shared_fs) >= 2 and (shared_fs[-1] - shared_fs[0]) >= 4:
-                                    f_lo, f_hi = shared_fs[0], shared_fs[-1]
-                                    dx_o = c_map_o[f_hi][0] - c_map_o[f_lo][0]
-                                    dy_o = c_map_o[f_hi][1] - c_map_o[f_lo][1]
-                                    dx_p = p_traj[f_hi][0] - p_traj[f_lo][0]
-                                    dy_p = p_traj[f_hi][1] - p_traj[f_lo][1]
-                                    rel_drift = math.hypot(dx_o - dx_p, dy_o - dy_p)
-                                    disp_o_mag = math.hypot(dx_o, dy_o)
-                                    disp_p_mag = math.hypot(dx_p, dy_p)
-                                    dot_op = dx_o * dx_p + dy_o * dy_p
-                                    med_bw_o = float(np.median([b[2] - b[0] for b in b_map_o.values()])) if b_map_o else 0.0
-                                    med_bh_o = float(np.median([b[3] - b[1] for b in b_map_o.values()])) if b_map_o else 0.0
-                                    cos_op = dot_op / max(1e-6, disp_o_mag * disp_p_mag)
-                                    if len(t_frames) == 1 and rel_drift >= 0.22:
-                                        rel_drift_exceeded = True
-                                    elif (
-                                        rel_drift >= 0.28
-                                        and disp_o_mag >= 0.12
-                                        and disp_p_mag >= 0.12
-                                        and cos_op <= -0.35
-                                    ):
-                                        rel_drift_exceeded = True
-                                    elif (
-                                        (not has_mot_src)
-                                        and rel_drift >= 0.24
-                                        and disp_o_mag >= 0.20
-                                        and disp_p_mag <= 0.10
-                                        and dot_op <= 0.01
-                                        and (med_bw_o >= 0.50 or med_bh_o >= 0.50)
-                                    ):
-                                        rel_drift_exceeded = True
+                                med_bw_o = float(np.median([b[2] - b[0] for b in b_map_o.values()])) if b_map_o else 0.0
+                                med_bh_o = float(np.median([b[3] - b[1] for b in b_map_o.values()])) if b_map_o else 0.0
+                                cand_diverged_flags: list[bool] = []
+                                for p_traj in cand_trajs:
+                                    shared_fs = sorted(set(c_map_o.keys()) & set(p_traj.keys()))
+                                    if len(shared_fs) >= 2 and (shared_fs[-1] - shared_fs[0]) >= 4:
+                                        f_lo, f_hi = shared_fs[0], shared_fs[-1]
+                                        dx_o = c_map_o[f_hi][0] - c_map_o[f_lo][0]
+                                        dy_o = c_map_o[f_hi][1] - c_map_o[f_lo][1]
+                                        dx_p = p_traj[f_hi][0] - p_traj[f_lo][0]
+                                        dy_p = p_traj[f_hi][1] - p_traj[f_lo][1]
+                                        rel_drift = math.hypot(dx_o - dx_p, dy_o - dy_p)
+                                        disp_o_mag = math.hypot(dx_o, dy_o)
+                                        disp_p_mag = math.hypot(dx_p, dy_p)
+                                        dot_op = dx_o * dx_p + dy_o * dy_p
+                                        cos_op = dot_op / max(1e-6, disp_o_mag * disp_p_mag)
+                                        div_this = False
+                                        if len(t_frames) == 1 and rel_drift >= 0.22:
+                                            div_this = True
+                                        elif (
+                                            rel_drift >= 0.28
+                                            and disp_o_mag >= 0.12
+                                            and disp_p_mag >= 0.12
+                                            and cos_op <= -0.35
+                                        ):
+                                            div_this = True
+                                        elif (
+                                            (not has_mot_src)
+                                            and rel_drift >= 0.24
+                                            and disp_o_mag >= 0.20
+                                            and disp_p_mag <= 0.10
+                                            and dot_op <= 0.01
+                                            and (med_bw_o >= 0.50 or med_bh_o >= 0.50)
+                                        ):
+                                            div_this = True
+                                        cand_diverged_flags.append(div_this)
+                                if cand_diverged_flags and all(cand_diverged_flags):
+                                    rel_drift_exceeded = True
 
                                 # 3b. Static background abandoned / single-anchor pass-by (e.g. hands briefly cross
                                 # static wall flowers/post while hands are >=18% (1-anchor) or >=32% (<=2-anchor) away elsewhere!)
@@ -3041,6 +3612,32 @@ def track_entities_auto_reid(
 
                                 if rel_drift_exceeded or static_passby:
                                     _clear_hoi_flags(sd_p)
+
+                    # Prune phantom rescue tracks whose `hand_touched` was rejected post-SAM2 (e.g. 3D depth wall
+                    # rejection, backdrop bleed, person overlap, or kinematic divergence) so self-contradictory
+                    # `"hand_manipulated_object"` (`hand_touched=False`) entities never leak out!
+                    phantom_rescue_oids = {
+                        int(l_oid_chk)
+                        for l_oid_chk, sd_chk in list(seed_map.items())
+                        if (not sd_chk.get("hand_touched"))
+                        and (
+                            str(sd_chk.get("label") or "") == "hand_manipulated_object"
+                            or str(sd_chk.get("_orig_discovery_source") or sd_chk.get("discovery_source") or "")
+                            in ("hand_contact_sam2", "hand_contact_local")
+                        )
+                    }
+                    if phantom_rescue_oids:
+                        prop["entities"] = [
+                            e_chk
+                            for e_chk in (prop.get("entities") or [])
+                            if int(e_chk["obj_id"]) not in phantom_rescue_oids
+                        ]
+                        prop["entity_count"] = len(prop["entities"])
+                        for r_oid in phantom_rescue_oids:
+                            seed_map.pop(r_oid, None)
+                        for f_dict_p in s_masks_prop.values():
+                            for r_oid in phantom_rescue_oids:
+                                f_dict_p.pop(r_oid, None)
 
             shot_prop_results[sid] = prop
             if prop.get("backend"):
@@ -3334,7 +3931,13 @@ def track_entities_auto_reid(
                     proto.is_person = bool(proto.is_person or app_cur.is_person)
                     gm["is_person"] = bool(gm.get("is_person") or app_cur.is_person)
                     gm["open_vocab_pf"] = bool(gm.get("open_vocab_pf") or app_cur.open_vocab_pf)
-                    if app_cur.hand_touched and gm.get("hand_contact_source") is None:
+                    if app_cur.hand_touched and (
+                        gm.get("hand_contact_source") is None
+                        or (
+                            seed_d.get("hand_contact_source") == "caller_override"
+                            and gm.get("hand_contact_source") != "caller_override"
+                        )
+                    ):
                         gm["hand_contact_source"] = seed_d.get("hand_contact_source")
                         if seed_d.get("hand_contact_frame_idx") is not None:
                             gm["hand_contact_frame_idx"] = s0 + int(seed_d["hand_contact_frame_idx"])
@@ -3393,7 +3996,18 @@ def track_entities_auto_reid(
                     if local_oid in f_dict:
                         global_masks_by_frame[s0 + int(fi_local)][gid] = f_dict[local_oid]
 
-    # Step 4: Summarize unified global entities with physically valid INTRA-SHOT kinematics!
+    # Step 4: Summarize unified global entities with physically valid INTRA-SHOT 2D & 3D Z-axis kinematics!
+    kin3d_by_gid = (
+        compute_entity_3d_kinematics(
+            global_depth_maps,
+            global_masks_by_frame,
+            shot_ranges,
+            camera_shots=(camera_shots if camera_shots is not None else shots),
+            frames_rgb=norm_frames,
+        )
+        if global_depth_maps
+        else {}
+    )
     min_vis_pixels = max(16, int(0.0005 * h * w))
     entities_out: list[dict[str, Any]] = []
     id_to_label: dict[int, str] = {}
@@ -3525,6 +4139,11 @@ def track_entities_auto_reid(
             "mean_area_pct": round(mean_area, 2),
             "trajectory_samples": traj_samples,
         }
+        if gid in kin3d_by_gid:
+            k3d = kin3d_by_gid[gid]
+            ent_rec["mean_rel_depth"] = k3d["mean_rel_depth"]
+            ent_rec["z_disp_norm"] = k3d["z_disp_norm"]
+            ent_rec["direction_3d"] = k3d["direction_3d"]
         if gm["hand_touched"]:
             ent_rec["hoi_frames"] = max(1, int(gm.get("_hand_contact_frame_count") or 1))
             ent_rec["hoi_peak_score"] = round(float(gm.get("_hoi_peak_score") or 0.75), 3)
@@ -3574,9 +4193,9 @@ def track_entities_auto_reid(
         and len(entities_out) >= 2
     ):
         # Multi-shot post-Re-ID clutter pruning & global top-K consolidation (100% NO-OP on single-shot clips!):
-        # Unconditionally preserves ALL verified HOI and Cross-Cut Re-ID entities + #1 protagonist per active shot,
-        # while pruning unmatched/untouched single-shot RAM++ low-conf hallucinations, 1-frame flashes, bleed slabs,
-        # and stationary background props.
+        # Unconditionally preserves ALL verified HOI, Cross-Cut Re-ID, 3D Z-moving/depth-rescued entities, and #1
+        # protagonist per active shot, while pruning unmatched/untouched single-shot RAM++ low-conf hallucinations,
+        # 1-frame flashes, bleed slabs, and stationary background props.
         shot_len_by_id = {
             int(sh["shot_id"]): max(1, int(sh["end_idx"]) - int(sh["start_idx"]) + 1)
             for sh in shot_ranges
@@ -3589,6 +4208,7 @@ def track_entities_auto_reid(
             reid_cnt_m = len(e_m.get("cross_cut_reid_events") or [])
             lbl_m = str(e_m.get("label") or "").strip().lower()
             src_m = str(e_m.get("discovery_source") or "")
+            dir3d_m = str(e_m.get("direction_3d") or "")
             conf_m = float(e_m.get("seed_conf") or 0.0)
             vis_f_m = int(e_m.get("visible_frames") or 0)
             area_pct_m = float(e_m.get("mean_area_pct") or 0.0)
@@ -3602,12 +4222,13 @@ def track_entities_auto_reid(
                 default=math.hypot(*[float(x) for x in (e_m.get("centroid_disp_norm") or [0.0, 0.0])]),
             )
             is_person_m = bool(gm_m.get("is_person")) or is_candidate_person({"label": lbl_m}, None)
+            has_3d_z_m = dir3d_m in ("approaching", "receding") or ("depth" in src_m)
 
             if reid_cnt_m == 0 and vis_f_m <= 1 and sh_len_m >= 2 and src_m != "hand_contact_sam2":
-                if (not is_ht_m) or (lbl_m == "moving_object" and max_sh_disp_m < 0.01):
+                if (not is_ht_m) or (lbl_m in ("moving_object", "depth_foreground_object") and max_sh_disp_m < 0.01):
                     continue
 
-            if is_ht_m or reid_cnt_m >= 1:
+            if is_ht_m or reid_cnt_m >= 1 or (has_3d_z_m and area_pct_m < 40.0 and sh_vis_r_m >= 0.45):
                 filtered_ms.append(e_m)
                 continue
 
@@ -3650,8 +4271,10 @@ def track_entities_auto_reid(
                 base_s += 1.2 + 0.3 * reid_cnt_s
             if is_p_s:
                 base_s *= 1.18
-            if "motion" in src_s:
+            if "motion" in src_s or "depth" in src_s:
                 base_s *= 1.12
+            if str(e_s.get("direction_3d") or "") in ("approaching", "receding"):
+                base_s *= 1.08
             if (not is_ht_s) and (not has_reid_s) and (not is_p_s) and b_sides_s >= 2:
                 base_s *= 0.68
             dur_w = min(1.15, 0.72 + 0.43 * (sh_len_sum / 6.0))
@@ -3738,6 +4361,7 @@ def track_entities_auto_reid(
         "backend": sam_backend,
         "detector_backend": detector_backend_top,
         "hoi_backend": hoi_backend_top,
+        "depth_backend": depth_backend_top,
         "shot_backends": shot_backends,
         "discovery_mode": discovery_mode,
         "reid_backend": reid_backend,
@@ -3753,12 +4377,14 @@ def track_entities_auto_reid(
             if e.get("hand_touched")
             or "motion" in str(e.get("discovery_source", ""))
             or "hand" in str(e.get("discovery_source", ""))
+            or "depth" in str(e.get("discovery_source", ""))
         ),
         "overlay_path": saved_overlay,
         "detection_meta": {
             "mode": discovery_mode,
             "detector_backend": detector_backend_top,
             "hoi_backend": hoi_backend_top,
+            "depth_backend": depth_backend_top,
             "shots": per_shot_det_meta,
             "vram_telemetry": merged_det_vram,
             "stage_vram_telemetry": stage_vram_summary,

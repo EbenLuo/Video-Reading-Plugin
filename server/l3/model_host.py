@@ -1,7 +1,7 @@
 """Serial GPU ModelHost with Windows WDDM VRAM cap, thread safety, and NVML peak polling.
 
 Enforces strict single-model GPU residency on 8 GB GPUs (RTX 5070 Laptop, sm_120)
-so heavy models (SigLIP 2, SEA-RAFT, CoTracker3, YOLOE, SAM 2.1) never collide
+so heavy models (SigLIP 2, SEA-RAFT, Depth-Anything-V2, CoTracker3, YOLOE, SAM 2.1) never collide
 in VRAM or trigger Windows WDDM shared-RAM thrashing.
 """
 
@@ -99,7 +99,8 @@ class ModelHost:
     - Enforces `torch.cuda.set_per_process_memory_fraction` (default 0.55 -> ~4.5 GB
       on 8151 MiB VRAM) on first CUDA touch to prevent WDDM sysmem fallback cliffs.
     - Supports `unload_after=False` warm reuse across consecutive `stage()` calls for
-      the same `model_name`, and polls NVML in-stage to capture transient VRAM peaks.
+      the same `model_name`, bounded LRU CPU RAM caching (`max_cpu_cache_models=8` for all
+      7-8 L3 models including Depth-Anything-V2), and polls NVML in-stage for transient peaks.
     """
 
     def __init__(
@@ -131,6 +132,8 @@ class ModelHost:
 
         self._lock = threading.RLock()
         self._cuda_initialized = False
+        self._nvml_attempted: bool = False
+        self._nvml_available: bool = False
         self._nvml_initialized = False
         self._nvml_handle: Any | None = None
 
@@ -152,19 +155,29 @@ class ModelHost:
     def active_name(self) -> str | None:
         return self._active_name
 
-    def _ensure_nvml(self) -> None:
+    def _ensure_nvml(self) -> bool:
+        if self._nvml_attempted:
+            return self._nvml_available
         if self._nvml_initialized:
-            return
+            self._nvml_attempted = True
+            self._nvml_available = self._nvml_handle is not None
+            return self._nvml_available
+        self._nvml_attempted = True
         pynvml = _try_import_pynvml()
         if pynvml is None:
-            return
+            self._nvml_available = False
+            return False
         try:
             pynvml.nvmlInit()
             self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(self.device_index)
             self._nvml_initialized = True
+            self._nvml_available = True
         except Exception as exc:
             logger.debug("NVML init skipped: %s", exc)
             self._nvml_handle = None
+            self._nvml_initialized = False
+            self._nvml_available = False
+        return self._nvml_available
 
     def ensure_cuda_guard(self) -> bool:
         """Applies per-process VRAM fraction cap once before heavy allocations."""
@@ -197,7 +210,7 @@ class ModelHost:
 
     def snapshot_memory(self) -> NvmlSnapshot:
         """Captures real NVML process/device VRAM + PyTorch allocator stats."""
-        self._ensure_nvml()
+        nvml_ok = self._ensure_nvml()
         torch = _try_import_torch()
         t_alloc = 0.0
         t_res = 0.0
@@ -208,8 +221,15 @@ class ModelHost:
             except Exception:
                 pass
 
+        if not nvml_ok or self._nvml_handle is None:
+            return NvmlSnapshot(
+                available=False,
+                torch_allocated_mb=t_alloc,
+                torch_reserved_mb=t_res,
+            )
+
         pynvml = _try_import_pynvml()
-        if pynvml is None or self._nvml_handle is None:
+        if pynvml is None:
             return NvmlSnapshot(
                 available=False,
                 torch_allocated_mb=t_alloc,
@@ -267,19 +287,49 @@ class ModelHost:
         if obj is None:
             return None
 
-        # Ultralytics YOLO/YOLOE keeps an extra GPU copy inside `obj.predictor.model`
-        predictor = getattr(obj, "predictor", None)
-        if predictor is not None and device == "cpu":
-            pred_model = getattr(predictor, "model", None)
-            if pred_model is not None and hasattr(pred_model, "to") and callable(pred_model.to):
+        # Ultralytics YOLO/YOLOE wrapper: calling `obj.to(device)` directly destroys `obj.predictor`
+        # and forces a ~500-700 ms Conv+BN re-fusion on the next `.predict()`! Instead, migrate `obj.model`,
+        # `obj.model.pe`, and `obj.predictor.model` in-place while preserving the fused `predictor`!
+        is_ultralytics_wrapper = (
+            hasattr(obj, "predictor")
+            and hasattr(obj, "overrides")
+            and getattr(obj, "model", None) is not None
+            and hasattr(getattr(obj, "model", None), "parameters")
+        )
+        if is_ultralytics_wrapper:
+            torch_u = _try_import_torch()
+            inner_m = getattr(obj, "model", None)
+            try:
+                if inner_m is not None and hasattr(inner_m, "to") and callable(inner_m.to):
+                    inner_m.to(device)
+                if inner_m is not None and hasattr(inner_m, "pe"):
+                    pe_v = getattr(inner_m, "pe", None)
+                    if pe_v is not None and hasattr(pe_v, "to") and callable(pe_v.to):
+                        inner_m.pe = pe_v.to(device)
+                if inner_m is not None and device == "cpu" and torch_u is not None:
+                    for k, v in list(vars(inner_m).items()):
+                        if isinstance(v, torch_u.Tensor) and v.is_cuda:
+                            setattr(inner_m, k, v.to("cpu"))
+                predictor = getattr(obj, "predictor", None)
+                if predictor is not None:
+                    pred_model = getattr(predictor, "model", None)
+                    if pred_model is not None and hasattr(pred_model, "to") and callable(pred_model.to):
+                        pred_model.to(device)
+                    if torch_u is not None and hasattr(predictor, "device"):
+                        predictor.device = torch_u.device(device)
+                    if device == "cpu":
+                        for transient_attr in ("dataset", "results", "batch"):
+                            if hasattr(predictor, transient_attr):
+                                setattr(predictor, transient_attr, None)
+                return obj
+            except Exception:
                 try:
-                    pred_model.to("cpu")
+                    setattr(obj, "predictor", None)
                 except Exception:
                     pass
-            try:
-                setattr(obj, "predictor", None)
-            except Exception:
-                pass
+                if strict:
+                    raise
+                return obj
 
         if hasattr(obj, "to") and callable(obj.to):
             try:
@@ -305,14 +355,25 @@ class ModelHost:
 
         return obj
 
-    def _flush_cuda_cache(self) -> None:
-        gc.collect()
+    def _flush_cuda_cache(self, *, full_gc: bool = True) -> None:
         torch = _try_import_torch()
+        if full_gc:
+            gc.collect()
+        else:
+            # Fast gen-0 sweep (<0.5 ms); escalate to full gc.collect() ONLY if a cyclic Python
+            # object (e.g. Sam2VideoInferenceSession) stranded CUDA tensors above the 32 MB cuBLAS base!
+            gc.collect(0)
+            if torch is not None and torch.cuda.is_available():
+                try:
+                    if torch.cuda.memory_allocated(self.device_index) > 34 * 1024 * 1024:
+                        gc.collect()
+                except Exception:
+                    pass
         if torch is not None and torch.cuda.is_available():
             try:
                 torch.cuda.synchronize(self.device_index)
                 torch.cuda.empty_cache()
-                if hasattr(torch.cuda, "ipc_collect"):
+                if full_gc and hasattr(torch.cuda, "ipc_collect"):
                     torch.cuda.ipc_collect()
             except Exception:
                 pass
@@ -329,8 +390,9 @@ class ModelHost:
                 ev_cleanup(ev_model)
             except Exception as exc:
                 logger.debug("ModelHost CPU-cache eviction cleanup for %s failed: %s", name, exc)
-        else:
-            self._move_to_device(ev_model, "cpu", strict=False)
+        self._move_to_device(ev_model, "cpu", strict=False)
+        if isinstance(ev_model, dict):
+            ev_model.clear()
         del ev_model
 
     def _enforce_cpu_cache_limit(self) -> None:
@@ -338,9 +400,21 @@ class ModelHost:
             oldest_name = next(iter(self._cpu_cache))
             self._evict_cpu_cache_entry(oldest_name)
 
-    def unload(self, *, drop_cpu_cache: bool = False, allow_cache: bool = True) -> None:
+    def unload(
+        self,
+        *,
+        drop_cpu_cache: bool = False,
+        allow_cache: bool = True,
+        _had_error: bool = False,
+    ) -> None:
         """Explicitly releases the currently active GPU model and flushes CUDA cache."""
         with self._lock:
+            can_cache = bool(
+                self.keep_cpu_cache
+                and (not drop_cpu_cache)
+                and allow_cache
+                and (not _had_error)
+            )
             if self._active_model is not None:
                 name = self._active_name or "<unnamed>"
                 model = self._active_model
@@ -353,50 +427,49 @@ class ModelHost:
                 self._active_park_cpu = None
                 self._active_unpark_gpu = None
 
-                can_park = (
-                    self.keep_cpu_cache
-                    and (not drop_cpu_cache)
-                    and allow_cache
-                    and (park_cpu is not None or cleanup is None)
-                )
-                if can_park:
+                moved: Any = None
+                park_ok = False
+                if can_cache and park_cpu is not None:
                     try:
-                        moved = park_cpu(model) if park_cpu is not None else self._move_to_device(model, "cpu", strict=False)
+                        moved = park_cpu(model)
+                        park_ok = True
                     except Exception as exc:
                         logger.debug("ModelHost park_cpu callback for %s failed (%s); falling back to cleanup", name, exc)
-                        if cleanup is not None:
-                            try:
-                                cleanup(model)
-                            except Exception:
-                                pass
-                        else:
-                            self._move_to_device(model, "cpu", strict=False)
+                        can_cache = False
+
+                if not park_ok:
+                    dict_backup = dict(model) if (can_cache and isinstance(model, dict)) else None
+                    if cleanup is not None:
+                        try:
+                            cleanup(model)
+                        except Exception as exc:
+                            logger.debug("ModelHost cleanup callback for %s failed: %s", name, exc)
+                            can_cache = False
+                    if can_cache and dict_backup and isinstance(model, dict) and len(model) == 0:
+                        model.update(dict_backup)
+                    moved = self._move_to_device(model, "cpu", strict=False)
+
+                if can_cache and moved is not None and (not isinstance(moved, dict) or len(moved) > 0):
+                    self._cpu_cache.pop(name, None)
+                    self._cpu_cache[name] = moved
+                    self._cpu_cache.move_to_end(name)
+                    if cleanup is not None:
+                        self._cpu_cache_cleanups[name] = cleanup
                     else:
-                        if name in self._cpu_cache:
-                            self._cpu_cache.pop(name, None)
-                        self._cpu_cache[name] = moved
-                        self._cpu_cache.move_to_end(name)
-                        if cleanup is not None:
-                            self._cpu_cache_cleanups[name] = cleanup
-                        else:
-                            self._cpu_cache_cleanups.pop(name, None)
-                        if park_cpu is not None:
-                            self._cpu_cache_parks[name] = park_cpu
-                        else:
-                            self._cpu_cache_parks.pop(name, None)
-                        if unpark_gpu is not None:
-                            self._cpu_cache_unparks[name] = unpark_gpu
-                        else:
-                            self._cpu_cache_unparks.pop(name, None)
-                        self._enforce_cpu_cache_limit()
-                elif cleanup is not None:
-                    try:
-                        cleanup(model)
-                    except Exception as exc:
-                        logger.debug("ModelHost cleanup callback for %s failed: %s", name, exc)
+                        self._cpu_cache_cleanups.pop(name, None)
+                    if park_cpu is not None:
+                        self._cpu_cache_parks[name] = park_cpu
+                    else:
+                        self._cpu_cache_parks.pop(name, None)
+                    if unpark_gpu is not None:
+                        self._cpu_cache_unparks[name] = unpark_gpu
+                    else:
+                        self._cpu_cache_unparks.pop(name, None)
+                    self._enforce_cpu_cache_limit()
                 else:
-                    self._move_to_device(model, "cpu", strict=False)
-                del model
+                    if isinstance(moved, dict):
+                        moved.clear()
+                del model, moved
 
             if drop_cpu_cache:
                 for cached_name in list(self._cpu_cache.keys()):
@@ -406,7 +479,7 @@ class ModelHost:
                 self._cpu_cache_parks.clear()
                 self._cpu_cache_unparks.clear()
 
-            self._flush_cuda_cache()
+            self._flush_cuda_cache(full_gc=(not can_cache))
 
     def acquire(
         self,
@@ -535,6 +608,13 @@ class ModelHost:
             torch = _try_import_torch()
             if on_gpu and not is_nested_same and torch is not None and torch.cuda.is_available():
                 try:
+                    # Release any fragmented unallocated segments (<0.3 ms) before resetting peak stats
+                    # so prior stages' free-pool fragmentation never inflates downstream max_memory_reserved!
+                    if self._active_model is None:
+                        if torch.cuda.memory_allocated(self.device_index) > 34 * 1024 * 1024:
+                            gc.collect()
+                        if torch.cuda.memory_reserved(self.device_index) > 40 * 1024 * 1024:
+                            torch.cuda.empty_cache()
                     torch.cuda.reset_peak_memory_stats(self.device_index)
                 except Exception:
                     pass
@@ -643,7 +723,7 @@ class ModelHost:
                         except Exception as exc:
                             logger.debug("CPU ModelHost cleanup for %s failed: %s", model_name, exc)
                 elif not is_nested_same and (unload_after or had_error):
-                    self.unload(allow_cache=not had_error)
+                    self.unload(allow_cache=not had_error, _had_error=had_error)
                     if had_error:
                         self._pending_cuda_flush = True
 
@@ -658,12 +738,12 @@ def get_model_host() -> ModelHost:
         with _GLOBAL_HOST_LOCK:
             if _GLOBAL_HOST is None:
                 raw_keep = os.environ.get("L3_KEEP_CPU_CACHE", "1").strip().lower()
-                keep_cpu = raw_keep not in ("0", "false", "no", "off")
-                raw_max = os.environ.get("L3_MAX_CPU_CACHE_MODELS", "6").strip()
+                keep_cpu = raw_keep not in ("0", "false", "no", "off", "disabled")
+                raw_max = os.environ.get("L3_MAX_CPU_CACHE_MODELS", "8").strip()
                 try:
                     max_models = max(1, int(raw_max))
                 except ValueError:
-                    max_models = 6
+                    max_models = 8
                 _GLOBAL_HOST = ModelHost(keep_cpu_cache=keep_cpu, max_cpu_cache_models=max_models)
     return _GLOBAL_HOST
 

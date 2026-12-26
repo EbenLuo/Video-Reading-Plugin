@@ -29,6 +29,20 @@ from .model_host import ModelHost, get_model_host
 
 logger = logging.getLogger("video_reader.l3.flow_tracker")
 
+_FLOW_GRID_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _get_flow_coord_grid(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    key = (int(h), int(w))
+    cached = _FLOW_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_FLOW_GRID_CACHE) >= 8:
+        _FLOW_GRID_CACHE.clear()
+    gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
+    _FLOW_GRID_CACHE[key] = (gy, gx)
+    return gy, gx
+
 
 def _save_rgb_jpeg(rgb: np.ndarray, out_path: Path, quality: int = 90) -> Path:
     """Saves an RGB uint8 image via PIL (safe for non-ASCII / CJK paths on Windows)."""
@@ -66,11 +80,11 @@ def _direction_label(dx: float, dy: float, mag_thresh: float = 0.03) -> str:
     return "down-right"
 
 
-def _decouple_camera_flow(
+def _decouple_camera_flow_with_mag(
     flow_hw2: np.ndarray,
     active_mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, float, float]:
-    """Fits a background RANSAC Homography from dense flow and returns `(residual_flow, cam_mag, resid_mag)`."""
+) -> tuple[np.ndarray, float, float, np.ndarray]:
+    """Fits a background RANSAC Homography from dense flow and returns `(resid, cam_mag, resid_mag, rmag_hw)`."""
     h, w = flow_hw2.shape[:2]
     step = max(8, min(h, w) // 24)
     ys, xs = np.mgrid[step // 2 : h : step, step // 2 : w : step]
@@ -99,7 +113,7 @@ def _decouple_camera_flow(
 
     cam_flow: np.ndarray | None = None
     if H is not None and np.isfinite(H).all():
-        grid_y, grid_x = np.mgrid[0:h, 0:w].astype(np.float32)
+        grid_y, grid_x = _get_flow_coord_grid(h, w)
         denom = H[2, 0] * grid_x + H[2, 1] * grid_y + H[2, 2]
         # Guard against projective horizon poles where denom crosses ~0
         if float(np.min(np.abs(denom))) >= 0.05:
@@ -154,11 +168,23 @@ def _decouple_camera_flow(
         # Suppress static UI chrome so stationary panels never show up as fake -cam_flow foreground motion
         resid = resid.copy()
         resid[~active_mask] = 0.0
+        rmag_full = np.hypot(resid[..., 0], resid[..., 1])
+        rmag_full[~active_mask] = 0.0
         cam_mag = float(np.mean(np.hypot(cam_flow[active_mask, 0], cam_flow[active_mask, 1])))
-        resid_mag = float(np.mean(np.hypot(resid[active_mask, 0], resid[active_mask, 1])))
+        resid_mag = float(np.mean(rmag_full[active_mask]))
     else:
+        rmag_full = np.hypot(resid[..., 0], resid[..., 1])
         cam_mag = float(np.mean(np.hypot(cam_flow[..., 0], cam_flow[..., 1])))
-        resid_mag = float(np.mean(np.hypot(resid[..., 0], resid[..., 1])))
+        resid_mag = float(np.mean(rmag_full))
+    return resid, cam_mag, resid_mag, rmag_full
+
+
+def _decouple_camera_flow(
+    flow_hw2: np.ndarray,
+    active_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float]:
+    """Fits a background RANSAC Homography from dense flow and returns `(residual_flow, cam_mag, resid_mag)`."""
+    resid, cam_mag, resid_mag, _ = _decouple_camera_flow_with_mag(flow_hw2, active_mask=active_mask)
     return resid, cam_mag, resid_mag
 
 
@@ -304,6 +330,11 @@ def _park_raft_bundle_to_cpu(bundle: Any) -> Any:
     return bundle
 
 
+def _cleanup_raft_bundle(bundle: Any) -> None:
+    """Clears `CorrBlock.corr_pyramid` (unregistered list of CUDA tensors ~246 MB!) and parks RAFT on CPU."""
+    _park_raft_bundle_to_cpu(bundle)
+
+
 def _load_raft_small(device: str = "cuda") -> Any:
     import torch
     from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
@@ -380,25 +411,32 @@ def compute_dense_residual_flow(
                     lambda: _load_raft_small("cuda"),
                     on_gpu=True,
                     unload_after=True,
+                    cleanup=_cleanup_raft_bundle,
                     park_cpu=_park_raft_bundle_to_cpu,
                 ) as (bundle, rep):
                     model = bundle["model"]
                     tfm = bundle["transforms"]
+                    amp_dtype = mh.get_default_dtype()
+                    use_amp = amp_dtype in (torch.bfloat16, torch.float16)
                     b1 = b2 = t1 = t2 = pred_list = None
                     try:
                         with torch.inference_mode():
-                            # Batch pairs in small chunks of 4 to keep VRAM <= 400 MB
+                            # Batch pairs in chunks of 8 under BF16/FP16 Tensor-Core autocast (VRAM <= 480 MB)
                             n_pairs = len(work_frames) - 1
-                            for bi in range(0, n_pairs, 4):
+                            for bi in range(0, n_pairs, 8):
                                 b1 = torch.stack(
-                                    [torch.from_numpy(work_frames[k]).permute(2, 0, 1) for k in range(bi, min(n_pairs, bi + 4))]
+                                    [torch.from_numpy(work_frames[k]).permute(2, 0, 1) for k in range(bi, min(n_pairs, bi + 8))]
                                 )
                                 b2 = torch.stack(
-                                    [torch.from_numpy(work_frames[k + 1]).permute(2, 0, 1) for k in range(bi, min(n_pairs, bi + 4))]
+                                    [torch.from_numpy(work_frames[k + 1]).permute(2, 0, 1) for k in range(bi, min(n_pairs, bi + 8))]
                                 )
                                 t1, t2 = tfm(b1, b2)
                                 t1, t2 = t1.to("cuda", non_blocking=True), t2.to("cuda", non_blocking=True)
-                                pred_list = model(t1, t2, num_flow_updates=6)
+                                if use_amp:
+                                    with torch.amp.autocast("cuda", dtype=amp_dtype):
+                                        pred_list = model(t1, t2, num_flow_updates=6)
+                                else:
+                                    pred_list = model(t1, t2, num_flow_updates=6)
                                 pred = pred_list[-1].detach().float().cpu().permute(0, 2, 3, 1).numpy()
                                 for j in range(pred.shape[0]):
                                     flows.append(pred[j])
@@ -459,10 +497,8 @@ def compute_dense_residual_flow(
             or frame_lumas[k + 1] < 12.0
             or abs(frame_lumas[k + 1] - frame_lumas[k]) > 28.0
         )
-        resid, c_mag, r_mag = _decouple_camera_flow(fl, active_mask=act_mask)
-        rmag_hw = np.hypot(resid[..., 0], resid[..., 1])
+        resid, c_mag, r_mag, rmag_hw = _decouple_camera_flow_with_mag(fl, active_mask=act_mask)
         if act_mask is not None and act_mask.any():
-            rmag_hw[~act_mask] = 0.0
             vals = rmag_hw[act_mask]
         else:
             vals = rmag_hw.ravel()

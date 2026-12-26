@@ -298,6 +298,9 @@ _BILINGUAL_EQUIVALENT_GROUPS: tuple[tuple[str, ...], ...] = (
     ("3d", "orbit", "3d_orbit", "parallax", "viewport", "3d视口", "三维视口", "视口", "环绕", "视差", "建模"),
     ("reid", "cross_cut_reid", "cross_cut", "跨切镜", "重识别", "跨镜头", "保号"),
     ("occlusion", "occluded", "遮挡", "跨遮挡", "被遮挡"),
+    ("approaching", "approach", "逼近", "靠近", "迎面", "走近", "3d逼近"),
+    ("receding", "recede", "远离", "远去", "退远", "3d远离"),
+    ("camera_zoom_only", "optical_zoom", "镜头变焦", "光学变焦"),
     ("left", "leftward", "向左", "往左", "左移", "左侧"),
     ("right", "rightward", "向右", "往右", "右移", "右侧"),
     ("up", "upward", "向上", "往上", "上移", "跳起"),
@@ -1438,7 +1441,7 @@ def _normalize_action_record(raw: dict[str, Any], *, default_tier: str) -> dict[
             lbl = str(ent.get("label") or ent.get("name") or "").strip()
             if lbl and lbl not in entity_labels:
                 entity_labels.append(lbl)
-            for dk in ("direction", "motion_direction", "dominant_direction", "dir_zh"):
+            for dk in ("direction", "direction_3d", "motion_direction", "dominant_direction", "dir_zh"):
                 dv = str(ent.get(dk) or "").strip()
                 if dv and dv not in directions:
                     directions.append(dv)
@@ -1488,13 +1491,25 @@ def _normalize_action_record(raw: dict[str, Any], *, default_tier: str) -> dict[
                 entity_labels.append(hlbl)
             max_hoi_frames = max(max_hoi_frames, 1)
 
-    for dk in ("dominant_direction", "direction"):
+    for dk in ("dominant_direction", "direction", "direction_3d"):
         dv = str(raw.get(dk) or "").strip()
         if dv and dv not in directions:
             directions.append(dv)
     for dv in raw.get("directions") or []:
         if isinstance(dv, str) and dv.strip() and dv.strip() not in directions:
             directions.append(dv.strip())
+    for k3d in raw.get("entities_3d_kinematics") or []:
+        if isinstance(k3d, dict):
+            klbl = str(k3d.get("label") or "").strip()
+            if klbl and klbl not in entity_labels:
+                entity_labels.append(klbl)
+            kdir = str(k3d.get("direction_3d") or "").strip()
+            if kdir and kdir not in directions:
+                directions.append(kdir)
+    z_kin_raw = raw.get("z_kinematics_summary")
+    if isinstance(z_kin_raw, dict) and str(z_kin_raw.get("camera_zoom_state") or "") == "optical_zoom":
+        if "camera_zoom_only" not in directions:
+            directions.append("camera_zoom_only")
 
     # Event types / tags
     ev_types: list[str] = []

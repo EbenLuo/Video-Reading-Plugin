@@ -132,7 +132,7 @@ if [[ "${ENABLE_L3}" -eq 1 || -n "${L3_PYTHON}" ]]; then
     fi
 
     if [[ "${SKIP_L3_PIP}" -eq 0 && "${SHOULD_REGISTER}" -eq 1 ]]; then
-      PYTHONPATH="${TARGET_DIR}/server" "${RESOLVED_L3}" -m l3.weights_fetch || true
+      PYTHONPATH="${TARGET_DIR}/server" "${RESOLVED_L3}" -m l3.weights_fetch --include-depth || true
     fi
 
     if [[ "${SHOULD_REGISTER}" -eq 1 ]]; then

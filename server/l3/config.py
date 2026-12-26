@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_L3_DATA_DIR = Path(r"D:\video-l3-data")
+DEFAULT_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
+DEPTH_MIN_WEIGHT_BYTES = 20_000_000
 
 
 def _default_l3_root() -> Path:
@@ -86,10 +88,15 @@ def apply_l3_cache_env(
         except OSError:
             pass
 
+    eff_hf_cache = (
+        resolved.hf_cache
+        if should_override
+        else Path(os.environ.get("HF_HOME", "").strip() or str(resolved.hf_cache))
+    )
     env_map = {
         "L3_DATA_DIR": str(resolved.root),
         "HF_HOME": str(resolved.hf_cache),
-        "HUGGINGFACE_HUB_CACHE": str(resolved.hf_cache / "hub"),
+        "HUGGINGFACE_HUB_CACHE": str(eff_hf_cache / "hub"),
         "TORCH_HOME": str(resolved.torch_cache),
         "YOLO_CONFIG_DIR": str(resolved.ultralytics_dir),
         "ULTRALYTICS_SETTINGS_DIR": str(resolved.ultralytics_dir),
@@ -101,3 +108,77 @@ def apply_l3_cache_env(
         else:
             os.environ.setdefault(key, val)
     return resolved
+
+
+def resolve_hf_hub_dir(hf_home: str | Path | None = None, *, create_dirs: bool = False) -> Path:
+    """Resolves the Hugging Face Hub cache directory using pure stdlib."""
+    paths = apply_l3_cache_env(create_dirs=create_dirs)
+    if hf_home is not None:
+        return Path(hf_home) / "hub"
+    hub_env = os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip()
+    if hub_env:
+        return Path(hub_env)
+    hf_env = os.environ.get("HF_HOME", "").strip()
+    if hf_env:
+        return Path(hf_env) / "hub"
+    return paths.hf_cache / "hub"
+
+
+def _is_valid_depth_snapshot_dir(snap_dir: Path) -> bool:
+    """Validates a complete local Depth-Anything-V2 snapshot (configs + >=20MB weights)."""
+    try:
+        if not snap_dir.is_dir():
+            return False
+        cfg = snap_dir / "config.json"
+        if not (cfg.is_file() and cfg.stat().st_size >= 16):
+            return False
+        has_proc_cfg = any(
+            (snap_dir / name).is_file() and (snap_dir / name).stat().st_size >= 16
+            for name in ("preprocessor_config.json", "image_processor_config.json")
+        )
+        if not has_proc_cfg:
+            return False
+        return any(
+            f.suffix.lower() in (".safetensors", ".bin")
+            and f.is_file()
+            and f.stat().st_size >= DEPTH_MIN_WEIGHT_BYTES
+            for f in snap_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def is_depth_model_cached(
+    model_id: str = DEFAULT_DEPTH_MODEL_ID,
+    *,
+    hf_home: str | Path | None = None,
+) -> bool:
+    """Checks offline availability of Depth-Anything-V2 weights & configs using pure stdlib."""
+    raw_id = str(model_id or "").strip()
+    if not raw_id:
+        return False
+    try:
+        local_dir = Path(raw_id)
+        if local_dir.is_dir():
+            return _is_valid_depth_snapshot_dir(local_dir)
+    except OSError:
+        pass
+
+    hub_dir = resolve_hf_hub_dir(hf_home=hf_home, create_dirs=False)
+    repo_dir = hub_dir / ("models--" + raw_id.replace("/", "--"))
+    try:
+        if not repo_dir.is_dir():
+            return False
+        ref_main = repo_dir / "refs" / "main"
+        if ref_main.is_file():
+            rev = ref_main.read_text(encoding="utf-8", errors="ignore").strip()
+            if rev:
+                if "/" in rev or "\\" in rev or rev in (".", ".."):
+                    return False
+                return _is_valid_depth_snapshot_dir(repo_dir / "snapshots" / rev)
+        snaps_dir = repo_dir / "snapshots"
+        if not snaps_dir.is_dir():
+            return False
+        return any(_is_valid_depth_snapshot_dir(sd) for sd in snaps_dir.iterdir() if sd.is_dir())
+    except OSError:
+        return False

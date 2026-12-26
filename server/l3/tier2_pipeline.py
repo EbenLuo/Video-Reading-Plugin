@@ -25,7 +25,7 @@ from .clip_bundle import export_clip_bundle
 from .config import apply_l3_cache_env
 from .entity_tracker import has_explicit_prompts
 from .flow_tracker import build_hybrid_cotracker_queries, compute_dense_residual_flow, track_points_cotracker3
-from .json_utils import dumps_strict_json
+from .json_utils import dumps_strict_json, sanitize_json
 from .media_io import decode_video_rgb_pts
 from .model_host import ModelHost, get_model_host
 
@@ -58,6 +58,8 @@ def run_tier2_window_analysis(
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     mh = host or get_model_host()
+    hist_start = len(mh.history)
+    prior_hist_ids = {id(r) for r in mh.history}
     t_total = time.perf_counter()
 
     # Clamp analysis span safely so GPU memory & latency stay bounded
@@ -186,6 +188,7 @@ def run_tier2_window_analysis(
                 "discovery_mode": entity_res.get("discovery_mode"),
                 "detector_backend": entity_res.get("detector_backend"),
                 "hoi_backend": entity_res.get("hoi_backend"),
+                "depth_backend": entity_res.get("depth_backend"),
                 "reid_backend": entity_res.get("reid_backend"),
                 "hand_interacted_count": int(entity_res.get("hand_interacted_count") or 0),
                 "cross_cut_reid_count": int(entity_res.get("cross_cut_reid_count") or 0),
@@ -198,21 +201,46 @@ def run_tier2_window_analysis(
         bundle_dict = bundle.to_dict()
 
     # Collect process-owned peak VRAM across all GPU stages executed serially
-    # (preferring PyTorch allocator / per-process NVML over OS-wide WDDM device deltas)
+    # (preferring PyTorch allocator / per-process NVML over OS-wide WDDM device deltas,
+    # and reading per-stage `stage_vram_telemetry` rather than merged cross-stage deltas)
+    detection_meta = (entity_res.get("detection_meta") or {}) if isinstance(entity_res, dict) else {}
+    stage_vram_map = (detection_meta.get("stage_vram_telemetry") or {}) if isinstance(detection_meta, dict) else {}
+    stage_vram_subs = (
+        [v for v in stage_vram_map.values() if isinstance(v, dict)]
+        if isinstance(stage_vram_map, dict)
+        else []
+    )
+    recent_hist_subs = [
+        (r.to_dict() if hasattr(r, "to_dict") else r)
+        for idx_r, r in enumerate(mh.history)
+        if idx_r >= hist_start or id(r) not in prior_hist_ids
+    ]
     stage_peaks: list[float] = []
     for sub in (
+        *recent_hist_subs,
         flow_res.get("vram_telemetry") or {},
-        (entity_res.get("detection_meta") or {}).get("vram_telemetry") or {},
+        *stage_vram_subs,
         entity_res.get("vram_telemetry") or {},
         entity_res.get("reid_vram_telemetry") or {},
         tracks_res.get("vram_telemetry") or {},
     ):
+        if not isinstance(sub, dict):
+            continue
+        def _finite_pos(val_raw: Any) -> float:
+            if val_raw is None or isinstance(val_raw, bool):
+                return 0.0
+            try:
+                fv = float(val_raw)
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+            return fv if (fv > 0.0 and math.isfinite(fv)) else 0.0
+
         t_res = max(
-            float(sub.get("torch_peak_reserved_mb") or 0.0),
-            float(sub.get("torch_peak_alloc_mb") or 0.0),
+            _finite_pos(sub.get("torch_peak_reserved_mb")),
+            _finite_pos(sub.get("torch_peak_alloc_mb")),
         )
-        p_proc = float(sub.get("nvml_proc_peak_mb") or 0.0)
-        eff_val = max(t_res, p_proc) if (t_res > 0.0 or p_proc > 0.0) else float(sub.get("nvml_device_delta_mb") or 0.0)
+        p_proc = _finite_pos(sub.get("nvml_proc_peak_mb"))
+        eff_val = max(t_res, p_proc) if (t_res > 0.0 or p_proc > 0.0) else _finite_pos(sub.get("nvml_device_delta_mb"))
         if eff_val > 0.0:
             stage_peaks.append(eff_val)
 
@@ -237,5 +265,6 @@ def run_tier2_window_analysis(
             "max_stage_vram_mb": round(max(stage_peaks, default=0.0), 1),
         },
     }
+    result = sanitize_json(result)
     (out_p / "l3_tier2.json").write_text(dumps_strict_json(result, indent=2), encoding="utf-8")
     return result

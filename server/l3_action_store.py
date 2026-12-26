@@ -179,6 +179,9 @@ _BILINGUAL_EQUIV_GROUPS: tuple[tuple[str, ...], ...] = (
     ("3d", "orbit", "3d_orbit", "parallax", "3d视口", "视口", "环绕", "视差", "建模"),
     ("reid", "cross_cut_reid", "cross_cut", "跨切镜", "重识别", "跨镜头", "保号"),
     ("occlusion", "occluded", "遮挡", "跨遮挡", "被遮挡"),
+    ("approaching", "approach", "逼近", "靠近", "迎面", "走近", "3d逼近"),
+    ("receding", "recede", "远离", "远去", "退远", "3d远离"),
+    ("camera_zoom_only", "optical_zoom", "镜头变焦", "光学变焦"),
 )
 
 _BOILERPLATE_RE = re.compile(r"\b(?:zoom_mode|zoom_timestamps|l3_track|l3_bundle|panorama)\b", re.IGNORECASE)
@@ -1045,6 +1048,8 @@ def upsert_tier2_verified_event(
     entity_labels: list[str] = []
     entity_display_bits: list[str] = []
     hoi_interactions: list[dict[str, Any]] = []
+    kin3d_summaries: list[dict[str, Any]] = []
+    kin3d_extra_tokens: list[str] = []
     per_ent_reid = 0
     per_ent_occ = 0
     first_ent_dir = ""
@@ -1062,6 +1067,26 @@ def upsert_tier2_verified_event(
         ent_dir = str(motion_sub.get("direction") or ent.get("direction") or "").strip()
         if ent_dir and ent_dir != "stationary" and not first_ent_dir:
             first_ent_dir = ent_dir
+
+        ent_dir3d = str(ent.get("direction_3d") or "").strip()
+        if ent_dir3d and ent_dir3d != "in_plane":
+            raw_z_val = ent.get("z_disp_norm")
+            z_norm_f: float | None = None
+            if raw_z_val is not None and not isinstance(raw_z_val, bool):
+                try:
+                    zf = float(raw_z_val)
+                    if math.isfinite(zf):
+                        z_norm_f = round(zf, 4)
+                except (TypeError, ValueError):
+                    z_norm_f = None
+            kin3d_summaries.append(
+                {
+                    "label": base_lbl,
+                    "direction_3d": ent_dir3d,
+                    "z_disp_norm": z_norm_f,
+                }
+            )
+            kin3d_extra_tokens.append(f"{base_lbl} {ent_dir3d}")
 
         disp_lbl = f"{base_lbl} [hand]" if (is_hoi and "hand" not in base_lbl.lower()) else base_lbl
         if disp_lbl not in entity_display_bits:
@@ -1214,6 +1239,7 @@ def upsert_tier2_verified_event(
         "camera_mode": camera_mode,
         "entities": entities_clean,
         "hoi_interactions": hoi_interactions,
+        "entities_3d_kinematics": kin3d_summaries,
         "audio_tags": audio_tags,
         "direction": dom_dir,
         "cross_cut_reid_count": cross_cut_reid_count,
@@ -1230,6 +1256,7 @@ def upsert_tier2_verified_event(
             audio_tags=audio_tags,
             direction=dom_dir,
             summary_zh=summary_zh,
+            extra_text=" ".join(kin3d_extra_tokens),
         ),
     }
 

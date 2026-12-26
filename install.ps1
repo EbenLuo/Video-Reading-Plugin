@@ -210,12 +210,21 @@ if ($EnableL3 -or $L3Python) {
             }
         }
         if ((-not $SkipL3Pip) -and $shouldRegister) {
-            Write-Host "    Ensuring v2.4 open-world & HOI weights (~55.7 MB, optional offline-safe)..." -ForegroundColor Yellow
+            Write-Host "    Ensuring v2.4/v2.5 open-world, HOI & 2.5D depth weights (optional offline-safe)..." -ForegroundColor Yellow
             $prevPythonPath = $env:PYTHONPATH
+            $prevEap = $ErrorActionPreference
             try {
+                $ErrorActionPreference = "Continue"
                 $env:PYTHONPATH = Join-Path $TargetDir "server"
-                & $ResolvedL3 -m l3.weights_fetch
+                & $ResolvedL3 -m l3.weights_fetch --include-depth
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "Optional L3 weight pre-fetch exited with code $LASTEXITCODE (offline/degraded mode remains safe)."
+                }
+            } catch {
+                Write-Warning "Optional L3 weight pre-fetch skipped due to error: $($_.Exception.Message)"
             } finally {
+                $ErrorActionPreference = $prevEap
+                $global:LASTEXITCODE = 0
                 if ($null -eq $prevPythonPath) {
                     Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue
                 } else {
